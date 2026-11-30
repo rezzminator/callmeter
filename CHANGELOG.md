@@ -4,6 +4,10 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ## [Unreleased]
 
+### Added
+
+- An anonymous install count: at session start `callmeter install-ping` sends at most one ping per UTC day (a random id, the version, the OS and CPU architecture) to the project's install counter; `CALLMETER_INSTALL_PING_OFFLINE=1` or `DO_NOT_TRACK=1` turns it off. See README § Install count.
+
 ## [0.5.3] — 2026-11-14
 
 ### Fixed

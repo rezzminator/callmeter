@@ -16,6 +16,7 @@ import (
 	"github.com/rezzminator/callmeter/internal/clock"
 	"github.com/rezzminator/callmeter/internal/faultlog"
 	"github.com/rezzminator/callmeter/internal/hookentry"
+	"github.com/rezzminator/callmeter/internal/installping"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
@@ -23,8 +24,9 @@ import (
 // version is set at build time: -ldflags "-X main.version={v}".
 var version = "dev"
 
-const usage = `usage: callmeter {hook|report|classify|redact|version|help}
+const usage = `usage: callmeter {hook|install-ping|report|classify|redact|version|help}
   hook      record the hook payload on stdin into the call store
+  install-ping  send the anonymous install count, at most once a UTC day; always exits 0
   report    print a report over the call store
   classify  label the tool calls on stdin by what they did (edit, test, git, ...), optionally with a rules file; touches no store
   redact    rewrite the rows already stored under the privacy rules (never automatic)
@@ -51,6 +53,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.
 		switch args[0] {
 		case "hook":
 			return runHook(stdin, stderr, getenv)
+		case "install-ping":
+			return installping.CLI(stdout, stderr, getenv)
 		case "report":
 			return runReport(args, stdout, stderr, getenv)
 		case "classify":

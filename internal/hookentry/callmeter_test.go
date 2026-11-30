@@ -3400,6 +3400,7 @@ func TestHookTimeoutsAgreeWithHooksJSON(t *testing.T) {
 	var config struct {
 		Hooks map[string][]struct {
 			Hooks []struct {
+				Args    []string `json:"args"`
 				Timeout *float64 `json:"timeout"`
 				Async   bool     `json:"async"`
 			} `json:"hooks"`
@@ -3419,6 +3420,13 @@ func TestHookTimeoutsAgreeWithHooksJSON(t *testing.T) {
 	for event, entries := range config.Hooks {
 		for _, entry := range entries {
 			for _, hook := range entry.Hooks {
+				if slices.Equal(hook.Args, []string{"install-ping"}) {
+					// not the `hook` subcommand: it records no event and is always async
+					if !hook.Async || hook.Timeout != nil {
+						t.Errorf("%s: the install-ping hook must be async with no timeout, got async %v timeout %v", event, hook.Async, hook.Timeout)
+					}
+					continue
+				}
 				timeout := asyncHookTimeout
 				if hook.Timeout != nil {
 					timeout = time.Duration(*hook.Timeout * float64(time.Second))
