@@ -40,7 +40,7 @@ if [ "${1-}" = hook ]; then
   mode=hook
 fi
 
-# Cleanup state: the lock directory this run holds and its temp download.
+# Cleanup state: the lock file this run holds and its temp download.
 held=
 lock=
 tmp=
@@ -57,7 +57,7 @@ cleanup() {
     tmp=
   fi
   if [ -n "$held" ]; then
-    rmdir "$lock" 2>/dev/null
+    rm -f "$lock"
     held=
   fi
 }
@@ -275,7 +275,7 @@ if [ -f "$target" ] && [ -x "$target" ]; then
   run_cached "$@"
 fi
 
-# lock_is_stale: the lock directory is older than 120 seconds. An mtime that
+# lock_is_stale: the lock file is older than 120 seconds. An mtime that
 # cannot be read counts as not stale: the waiter times out instead of removing
 # a live holder's lock.
 lock_is_stale() {
@@ -328,11 +328,18 @@ url=${release_base%/}/v${version}/${asset}
 mkdir -p "$bin_dir" 2>/dev/null || fail "cannot create $bin_dir"
 lock=$bin_dir/.lock-$version
 
+# The lock is a file created under noclobber (set -C): an O_EXCL open by the
+# shell itself, atomic, with no process started. Not mkdir: uutils coreutils'
+# mkdir (Ubuntu 26.04) exits 0 on a lost race. The redirection sits on the
+# regular builtin true, never on the special builtin `:`, whose redirection
+# error ends a POSIX shell; -C is off again before any other redirection.
 waited=0
 stale_removed=
 while :; do
-  if mkdir "$lock" 2>/dev/null; then
-    held=1
+  set -C
+  { true >"$lock"; } 2>/dev/null && held=1
+  set +C
+  if [ -n "$held" ]; then
     break
   fi
   # Another run holds the lock: its install is the one we wait for.
@@ -341,7 +348,8 @@ while :; do
   fi
   if [ -z "$stale_removed" ] && lock_is_stale; then
     stale_removed=1
-    rmdir "$lock" 2>/dev/null
+    # A directory is the lock of a wrapper from before the lock file.
+    rm -f "$lock" 2>/dev/null || rmdir "$lock" 2>/dev/null
     continue
   fi
   if [ "$waited" -ge 50 ]; then

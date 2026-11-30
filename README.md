@@ -7,7 +7,7 @@
 **Claude Code plugin for tracking token usage and context growth — every tool call and sub-agent in local SQLite**
 
 [![CI](https://github.com/rezzminator/callmeter/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/rezzminator/callmeter/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.5.3-blue)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey)](#-quick-start)
 [![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-D97757)](https://docs.claude.com/en/docs/claude-code/plugins)
@@ -63,6 +63,8 @@ Start a new Claude Code session: a session already running records nothing until
 ```text
 /callmeter:report files
 ```
+
+Optional: to send no anonymous install count, set `CALLMETER_INSTALL_PING_OFFLINE=1` (or `DO_NOT_TRACK=1`) in the environment Claude Code starts with: your shell profile, or the `env` block of `~/.claude/settings.json`. See [Install count](#-install-count).
 
 <details>
 <summary>Requirements</summary>
@@ -175,7 +177,7 @@ A question no report answers (which sub-agent peaked highest, what a whole agent
 
 ## 🔒 Privacy
 
-The store stays on your machine; callmeter sends nothing anywhere. Its only network use is the one-time binary download.
+The store stays on your machine; callmeter sends nothing anywhere but two things: the one-time binary download and the anonymous [install count](#-install-count).
 
 No prompt, message or file content is ever stored: each becomes a `{name}_bytes` count. A tool input keeps its command with every heredoc body cut out, an unquoted body keeping only the `$(…)` and backquote substitutions the shell runs, then each `git commit` message (also under `sudo`, `env` and the like), every operand an `echo` or `printf` writes to a file, into `tee` or into a pipe that ends in a file, and every `<<<` here-string replaced by the one word `'[cut]'`, the bytes cut stored as `operand_bytes` (a command that cannot be cut safely keeps only its byte count), file paths, search patterns and read range; `content`, `old_string`, `new_string`, an edit's `edits`, an agent's `prompt` and a `description`, `query` or `target` are replaced by their byte length. Event details keep only their shape, numbers, booleans, a short list of enum-like keys (`type`, `status`, `source`, `model`, `file_path`, …; none of them inside an `mcp__` tool's `tool_input`) and the known labels of a stop failure's `error` and a session end's `reason`; every other string becomes its byte count. A failed call keeps only its exit code or an outcome label, and a parse fault only the size of the parser's message. Commit messages given as `git commit` operands, the text an `echo` or `printf` writes to a file, here-strings, patch lines, command output, heredoc bodies and error text are never stored. The rest of a command is stored as written, so text it carries in another form stays: a message assigned to a variable before the commit, a commit inside a `bash -c` or `ssh` script string, a word an `echo` prints to the terminal. `callmeter redact` rewrites rows already stored under these rules.
 
@@ -291,6 +293,23 @@ CALLMETER_E2E=1 go test ./e2e/... -count=1        # real Claude Code, costs toke
 ```
 
 Work lands on `develop`, the default branch; `main` is release-only. A release bumps the version places (`plugins/callmeter/.claude-plugin/plugin.json`, the README badge, the CHANGELOG heading), refreshes `plugins/callmeter/libexec/SHA256SUMS` with `scripts/build-release.sh --write-sums` (the sums bake in the sources, so only the release commit carries a fresh set; a plain `scripts/release-check.sh` leaves them uncompared), passes `make release-check`, and goes to `main` as a `develop` -> `main` pull request; merging it is the release: [`publish.yml`](.github/workflows/publish.yml) tags `v{version}`, builds the four binaries and publishes them. No tag is pushed by hand.
+
+## 🔢 Install count
+
+At session start the plugin runs `callmeter install-ping`, which sends one anonymous ping per UTC day to
+`https://install-ping.rezzminator.workers.dev/v1/ping`, so the project can count real installs. It runs
+async: it never delays or fails a session. The ping carries exactly: a random id (a UUIDv4 generated once and
+kept in `${XDG_STATE_HOME:-$HOME/.local/state}/callmeter/install-id`, or under `CALLMETER_HOME` when that is
+set; never derived from the machine or you), the product `callmeter`, the plugin's version, the OS and CPU
+architecture, an empty plugin list, and the event: `install` until a ping is stored, `daily` after that. The
+day of the last stored ping is kept beside the id in `install-ping-day`. The counter stores one row per day and
+id, with the country Cloudflare places the request in (a two-letter code); it never stores your IP address, user name or request headers. The run that creates the id prints one
+line saying the count is on.
+
+Set `CALLMETER_INSTALL_PING_OFFLINE=1` or `DO_NOT_TRACK=1` (any value but `0` or `false`) to turn it off:
+nothing is sent and no file is created. Nothing is sent under CI (`CI` set to anything but `0` or `false`, or
+`GITHUB_ACTIONS=true`) or inside callmeter's own tests. A failed ping is logged as a warning in the plugin log
+and not retried until the next session start.
 
 ## 🎓 Built with Professor
 

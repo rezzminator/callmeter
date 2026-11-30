@@ -1237,8 +1237,9 @@ func TestHooksJSONSyncOnlyWhereAnExitWouldCancel(t *testing.T) {
 	var file struct {
 		Hooks map[string][]struct {
 			Hooks []struct {
-				Async   *bool `json:"async"`
-				Timeout *int  `json:"timeout"`
+				Args    []string `json:"args"`
+				Async   *bool    `json:"async"`
+				Timeout *int     `json:"timeout"`
 			} `json:"hooks"`
 		} `json:"hooks"`
 	}
@@ -1254,6 +1255,10 @@ func TestHooksJSONSyncOnlyWhereAnExitWouldCancel(t *testing.T) {
 		for _, group := range groups {
 			for _, hook := range group.Hooks {
 				want, sync := syncTimeout[event]
+				if slices.Equal(hook.Args, []string{"install-ping"}) {
+					// not the `hook` subcommand: it records no event, so it is async wherever it sits
+					sync = false
+				}
 				switch {
 				case sync && (hook.Async != nil || hook.Timeout == nil || *hook.Timeout != want):
 					t.Errorf("%s: async %v timeout %v, want sync with timeout %d", event, hook.Async, hook.Timeout, want)

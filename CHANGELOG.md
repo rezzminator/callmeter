@@ -4,6 +4,16 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-01
+
+### Added
+
+- An anonymous install count: at session start `callmeter install-ping` sends at most one ping per UTC day (a random id, the version, the OS and CPU architecture) to the project's install counter. It runs from its own async `SessionStart` hook, so it never delays or fails a session; the session that creates the id prints one line saying the count is on. `CALLMETER_INSTALL_PING_OFFLINE=1` or `DO_NOT_TRACK=1` (any value but `0` or `false`) turns it off: nothing is sent and no file is created. Nothing is sent under CI (`CI` set to anything but `0` or `false`, or `GITHUB_ACTIONS=true`). See README § Install count.
+
+### Fixed
+
+- Hooks starting together on an empty binary cache download the binary once again where `mkdir` reports a lost race as success (uutils coreutils, Ubuntu 26.04): more than one of them could download it. The download lock is now a file the shell creates atomically.
+
 ## [0.5.3] — 2026-11-14
 
 ### Fixed

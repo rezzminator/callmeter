@@ -621,9 +621,7 @@ func TestLockWaitHitIsTheWrappersOwnProcess(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, rigOpts{})
 	lock := filepath.Join(r.home, "bin", ".lock-"+version)
-	if err := os.MkdirAll(lock, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, lock, "", 0o644)
 	dir, env := fakeDir(t)
 	p := r.start("sh", `{"hook_event_name":"Stop"}`, []string{env}, "hook")
 	time.Sleep(1500 * time.Millisecond)
@@ -647,9 +645,7 @@ func TestLockWaitHitIsTheWrappersOwnProcess(t *testing.T) {
 func TestHolderFindingTheInstalledBinaryIsTheWrappersOwnProcess(t *testing.T) {
 	r := newRig(t, rigOpts{})
 	lock := filepath.Join(r.home, "bin", ".lock-"+version)
-	if err := os.MkdirAll(lock, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, lock, "", 0o644)
 	r.age(lock, 300*time.Second)
 	realStat, err := exec.LookPath("stat")
 	if err != nil {
@@ -811,34 +807,55 @@ func TestDownloadFailsUnderReport(t *testing.T) {
 	}
 }
 
-// concurrent first run: 8 wrappers, the asset served once, all 8 run the binary.
+// concurrent first run: 8 wrappers, the asset served once, all 8 run the binary,
+// also where mkdir exits 0 on a lost race (uutils coreutils, Ubuntu 26.04).
 func TestConcurrentFirstRunDownloadsOnce(t *testing.T) {
 	t.Parallel()
-	r := newRig(t, rigOpts{delay: 1500 * time.Millisecond})
-	const runs = 8
-	results := make([]result, runs)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := range results {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			results[i] = r.run("", nil, "report", "files")
-		}()
+	for _, tc := range []struct {
+		name      string
+		mkdirLies bool
+	}{
+		{name: "system path"},
+		{name: "mkdir exits 0 on a lost race", mkdirLies: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, rigOpts{delay: 1500 * time.Millisecond})
+			if tc.mkdirLies {
+				realMkdir, err := exec.LookPath("mkdir")
+				if err != nil {
+					t.Fatalf("mkdir not found: %v", err)
+				}
+				shimDir := t.TempDir()
+				writeFile(t, filepath.Join(shimDir, "mkdir"), "#!/bin/sh\n"+realMkdir+" \"$@\"\nexit 0\n", 0o755)
+				r.pathEnv = shimDir + string(os.PathListSeparator) + r.pathEnv
+			}
+			const runs = 8
+			results := make([]result, runs)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := range results {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					results[i] = r.run("", nil, "report", "files")
+				}()
+			}
+			close(start)
+			wg.Wait()
+			for i, res := range results {
+				if res.code != 0 || res.stdout != "fake-callmeter args=report files stdin=\n" {
+					t.Fatalf("run %d: exit %d stdout %q stderr %q", i, res.code, res.stdout, res.stderr)
+				}
+			}
+			if r.hits.Load() != 1 {
+				t.Fatalf("server served the asset %d times, want 1", r.hits.Load())
+			}
+			r.wantNoLockOrTemp()
+			r.wantStampNow(version)
+		})
 	}
-	close(start)
-	wg.Wait()
-	for i, res := range results {
-		if res.code != 0 || res.stdout != "fake-callmeter args=report files stdin=\n" {
-			t.Fatalf("run %d: exit %d stdout %q stderr %q", i, res.code, res.stdout, res.stderr)
-		}
-	}
-	if r.hits.Load() != 1 {
-		t.Fatalf("server served the asset %d times, want 1", r.hits.Load())
-	}
-	r.wantNoLockOrTemp()
-	r.wantStampNow(version)
 }
 
 // racing downloads: a lock taken over from a holder that is only slow (here
@@ -890,9 +907,7 @@ func TestLockWaiterTimesOutAfterFiftySeconds(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, rigOpts{})
 	lock := filepath.Join(r.home, "bin", ".lock-"+version)
-	if err := os.MkdirAll(lock, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, lock, "", 0o644)
 	res := r.run("", nil, "report", "files")
 	if res.code != 1 || res.stdout != "" {
 		t.Fatalf("exit %d stdout %q, want 1 and empty", res.code, res.stdout)
@@ -911,23 +926,39 @@ func TestLockWaiterTimesOutAfterFiftySeconds(t *testing.T) {
 
 // stale lock: older than 120 s, removed, the download proceeds.
 func TestStaleLockIsRemoved(t *testing.T) {
-	r := newRig(t, rigOpts{})
-	lock := filepath.Join(r.home, "bin", ".lock-"+version)
-	if err := os.MkdirAll(lock, 0o755); err != nil {
-		t.Fatal(err)
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		dir  bool
+	}{
+		{name: "lock file"},
+		{name: "lock directory of a wrapper before the lock file", dir: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, rigOpts{})
+			lock := filepath.Join(r.home, "bin", ".lock-"+version)
+			if tc.dir {
+				if err := os.MkdirAll(lock, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeFile(t, lock, "", 0o644)
+			}
+			old := time.Now().Add(-200 * time.Second)
+			if err := os.Chtimes(lock, old, old); err != nil {
+				t.Fatal(err)
+			}
+			res := r.run("", nil, "report", "files")
+			if res.code != 0 || res.stdout != "fake-callmeter args=report files stdin=\n" || res.stderr != "" {
+				t.Fatalf("exit %d stdout %q stderr %q", res.code, res.stdout, res.stderr)
+			}
+			if r.hits.Load() != 1 {
+				t.Fatalf("server hit %d times, want 1", r.hits.Load())
+			}
+			r.wantNoLockOrTemp()
+		})
 	}
-	old := time.Now().Add(-200 * time.Second)
-	if err := os.Chtimes(lock, old, old); err != nil {
-		t.Fatal(err)
-	}
-	res := r.run("", nil, "report", "files")
-	if res.code != 0 || res.stdout != "fake-callmeter args=report files stdin=\n" {
-		t.Fatalf("exit %d stdout %q stderr %q", res.code, res.stdout, res.stderr)
-	}
-	if r.hits.Load() != 1 {
-		t.Fatalf("server hit %d times, want 1", r.hits.Load())
-	}
-	r.wantNoLockOrTemp()
 }
 
 // A 100 s old lock is a live holder's: it is waited for, never removed.
@@ -935,9 +966,7 @@ func TestFreshEnoughLockIsKept(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, rigOpts{})
 	lock := filepath.Join(r.home, "bin", ".lock-"+version)
-	if err := os.MkdirAll(lock, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, lock, "", 0o644)
 	young := time.Now().Add(-100 * time.Second)
 	if err := os.Chtimes(lock, young, young); err != nil {
 		t.Fatal(err)
@@ -970,9 +999,7 @@ func TestHookKilledBeforeTheBinaryIsMissed(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, rigOpts{})
 	lock := filepath.Join(r.home, "bin", ".lock-"+version)
-	if err := os.MkdirAll(lock, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, lock, "", 0o644)
 	p := r.start("sh", `{"session_id":"s-killed","hook_event_name":"SessionEnd","reason":"other"}`, nil, "hook")
 	time.Sleep(1500 * time.Millisecond)
 	p.signal(syscall.SIGTERM)
