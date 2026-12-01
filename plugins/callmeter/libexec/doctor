@@ -1,0 +1,4 @@
+#!/bin/sh
+# doctor: the plugin doctor contract's entry, the callmeter binary's `doctor` mode.
+case $0 in */*) here=${0%/*} ;; *) here=$(command -v "$0" 2>/dev/null) && [ "${here%/*}" != "$here" ] && here=${here%/*} || here=. ;; esac
+CLAUDE_PLUGIN_ROOT=${CLAUDE_PLUGIN_ROOT:-$here/..} exec "$here/callmeter" doctor "$@"

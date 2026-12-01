@@ -259,12 +259,7 @@ func reportAction(
 	recovery := recoveryNotes(recovered.Skipped)
 	for _, skipped := range recovered.Skipped {
 		fmt.Fprintf(stderr, "callmeter: recover quiet sessions: skipped: %v\n", skipped)
-		row := pluginlog.Row{Level: "warning", Event: "recover-skipped", Where: "internal/callmeter/command/command.go#reportAction", Detail: skippedDetail(skipped)}
-		var read *callmeter.SkippedRead
-		if errors.As(skipped, &read) {
-			row.Session = read.Session
-		}
-		pluginLogRow(stderr, getenv, row)
+		pluginLogRow(stderr, getenv, skippedRow(skipped))
 	}
 	if _, err := report.EnsureParsed(ctx, db, getenv("HOME"), nil); err != nil {
 		fmt.Fprintf(stderr, "callmeter: parse commands: %v\n", err)
@@ -491,6 +486,26 @@ func pluginLogRow(stderr io.Writer, getenv paths.Getenv, row pluginlog.Row) {
 		}
 	}
 	faultlog.Level(stderr, faultlog.ResolveSink(getenv), row)
+}
+
+// skippedRow is the recover-skipped row of one skipped read. A read that lost
+// only undecodable lines (callmeter.LinesSkipped: Claude Code's file, the rest
+// kept) or found no transcript (removed by Claude Code's cleanup) is info: an
+// expected state every report meets again. Any other read failed, its session
+// left unsettled until the operator makes the file readable: a warning.
+func skippedRow(err error) pluginlog.Row {
+	row := pluginlog.Row{Level: "warning", Event: "recover-skipped", Where: "internal/callmeter/command/command.go#reportAction", Detail: skippedDetail(err)}
+	switch {
+	case callmeter.LinesSkipped(err):
+		row.Level, row.Msg = "info", "recovery skipped lines of a quiet session's transcript and kept the rest"
+	case errors.Is(err, fs.ErrNotExist):
+		row.Level, row.Msg = "info", "recovery found no transcript for a quiet session"
+	}
+	var read *callmeter.SkippedRead
+	if errors.As(err, &read) {
+		row.Session = read.Session
+	}
+	return row
 }
 
 // skippedDetail says why recovery skipped a transcript read, in labels only:

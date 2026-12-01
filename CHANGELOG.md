@@ -4,6 +4,22 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-01
+
+### Added
+
+- The plugin ships its own doctor: `"$CLAUDE_PLUGIN_ROOT/libexec/doctor"`, or `callmeter doctor`, prints one `ok`, `WARN` or `FAIL` line per check, read-only: the plugin's log rows of the last day, held locks, the store, its config, missed events and the binary's version. `pfm doctor` runs it too. With no binary cached for the plugin's version it prints one `FAIL binary:` line and never downloads.
+
+### Changed
+
+- The plugin log's rows are classed by what they mean: a busy store during the cost-ledger ingest is a warning (`ledger-store-busy`), because its bytes wait for the next hook, and a spent session-end budget is info; a quiet session whose transcript is gone, or lost only undecodable lines, is info to recovery. A row's message names its event, then its cause.
+
+### Fixed
+
+- A transcript that does not exist (a headless run with session persistence off) no longer logs an unreadable-transcript row on every hook of its session; the faults row still records it.
+- A Read call's `offset` and `limit` sent as a string holding a number are stored as that number, as Claude Code's Read takes them, and a file tool's call naming no path (one Claude Code refused) is no fault.
+- `debug.jsonl` is a bounded ring: when full it moves aside like every level file, its log-capped row stays at debug level in the new file instead of landing in `warnings.jsonl`, and the doctor's log-size check skips it.
+
 ## [0.6.0] — 2026-12-01
 
 ### Added

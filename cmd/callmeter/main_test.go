@@ -338,7 +338,7 @@ func TestReportWithoutStoreSaysSoAndCreatesNothing(t *testing.T) {
 }
 
 func TestUsageErrorsExitTwoWithUsageOnStderr(t *testing.T) {
-	for _, args := range [][]string{{"report"}, {"report", "nope"}, {"bogus"}, {}} {
+	for _, args := range [][]string{{"report"}, {"report", "nope"}, {"doctor", "--bogus"}, {"bogus"}, {}} {
 		code, stdout, stderr := newCLI(t).run("", args...)
 		if code != 2 || stdout != "" || !strings.Contains(stderr, "usage: callmeter") {
 			t.Errorf("callmeter %q = %d, stdout %q, stderr %q; want 2, no stdout, usage on stderr", args, code, stdout, stderr)
@@ -349,7 +349,7 @@ func TestUsageErrorsExitTwoWithUsageOnStderr(t *testing.T) {
 func TestHelpPrintsUsageOnStdout(t *testing.T) {
 	for _, arg := range []string{"help", "-h", "--help"} {
 		code, stdout, stderr := newCLI(t).run("", arg)
-		if code != 0 || stderr != "" || !strings.Contains(stdout, "usage: callmeter {hook|install-ping|report|classify|redact|version|help}") ||
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "usage: callmeter {hook|install-ping|report|classify|redact|doctor|version|help}") ||
 			!strings.Contains(stdout, "usage: callmeter report") {
 			t.Errorf("callmeter %s = %d, stdout %q, stderr %q; want 0 and the usage on stdout", arg, code, stdout, stderr)
 		}

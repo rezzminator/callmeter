@@ -1588,9 +1588,14 @@ func TestCallmeterCLIPluginLogsSkippedRecovery(t *testing.T) {
 	if code != 0 || !strings.Contains(stderr, "recover quiet sessions: skipped:") {
 		t.Fatalf("report=%d, stderr=%q", code, stderr)
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "callmeter", "warnings.jsonl"))
+	// Undecodable lines cost those lines alone: Claude Code's file, the rest
+	// kept, so an info row, never a warning.
+	if raw, err := os.ReadFile(filepath.Join(dir, "callmeter", "warnings.jsonl")); err == nil {
+		t.Fatalf("warnings.jsonl = %s, want no row for skipped lines", raw)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "callmeter", "info.jsonl"))
 	if err != nil {
-		t.Fatalf("recovery warning missing: %v", err)
+		t.Fatalf("recovery row missing: %v", err)
 	}
 	var found bool
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
@@ -1600,7 +1605,7 @@ func TestCallmeterCLIPluginLogsSkippedRecovery(t *testing.T) {
 		}
 		if row["event"] == "recover-skipped" {
 			found = true
-			if row["level"] != "warning" || row["where"] != "internal/callmeter/command/command.go#reportAction" {
+			if row["level"] != "info" || row["msg"] != "recovery skipped lines of a quiet session's transcript and kept the rest" || row["where"] != "internal/callmeter/command/command.go#reportAction" {
 				t.Fatalf("wrong recovery row: %v", row)
 			}
 			detail, _ := row["detail"].(map[string]any)
@@ -1623,20 +1628,25 @@ func TestCallmeterCLIPluginLogsSkippedRecovery(t *testing.T) {
 func TestSkippedDetailNamesOnlyAStageAndAReason(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name string
-		err  error
-		want map[string]string
+		name  string
+		err   error
+		want  map[string]string
+		level string
 	}{
-		{"absent", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: "find tool results", Err: fmt.Errorf("open: %w", fs.ErrNotExist)}, map[string]string{"stage": "find tool results", "reason": "not found"}},
-		{"denied", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: "stat transcript", Err: fmt.Errorf("stat: %w", fs.ErrPermission)}, map[string]string{"stage": "stat transcript", "reason": "permission denied"}},
-		{"malformed", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: "find requests", Err: fmt.Errorf("decode: %w", &json.SyntaxError{})}, map[string]string{"stage": "find requests", "reason": "malformed"}},
-		{"refused input", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: callmeter.StageSanitizeInput, Err: fmt.Errorf("sanitize: %w", &json.SyntaxError{})}, map[string]string{"stage": callmeter.StageSanitizeInput, "reason": "refused"}},
-		{"other", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: "read turn end", Err: errors.New("secret prompt text")}, map[string]string{"stage": "read turn end", "reason": "unreadable"}},
-		{"not a read", errors.New("secret prompt text"), map[string]string{"reason": "unreadable"}},
+		{"absent", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: "find tool results", Err: fmt.Errorf("open: %w", fs.ErrNotExist)}, map[string]string{"stage": "find tool results", "reason": "not found"}, "info"},
+		{"denied", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: "stat transcript", Err: fmt.Errorf("stat: %w", fs.ErrPermission)}, map[string]string{"stage": "stat transcript", "reason": "permission denied"}, "warning"},
+		{"malformed", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: "find requests", Err: fmt.Errorf("decode: %w", &json.SyntaxError{})}, map[string]string{"stage": "find requests", "reason": "malformed"}, "warning"},
+		{"lines skipped", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: "read transcript", Err: &callmeter.BadLines{Count: 2, First: &json.SyntaxError{}}}, map[string]string{"stage": "read transcript", "reason": "malformed"}, "info"},
+		{"refused input", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: callmeter.StageSanitizeInput, Err: fmt.Errorf("sanitize: %w", &json.SyntaxError{})}, map[string]string{"stage": callmeter.StageSanitizeInput, "reason": "refused"}, "warning"},
+		{"other", &callmeter.SkippedRead{Session: "s", Path: "/x/secret.jsonl", Stage: "read turn end", Err: errors.New("secret prompt text")}, map[string]string{"stage": "read turn end", "reason": "unreadable"}, "warning"},
+		{"not a read", errors.New("secret prompt text"), map[string]string{"reason": "unreadable"}, "warning"},
 	} {
 		got := skippedDetail(tc.err)
 		if !maps.Equal(got, tc.want) {
 			t.Errorf("%s: skippedDetail = %v, want %v", tc.name, got, tc.want)
+		}
+		if row := skippedRow(tc.err); row.Level != tc.level {
+			t.Errorf("%s: skippedRow level = %q, want %q", tc.name, row.Level, tc.level)
 		}
 	}
 }

@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"strconv"
+	"strings"
 )
 
 // toolRead is the Read tool's name: its calls carry a line range.
@@ -17,9 +20,12 @@ const toolRead = "Read"
 // (notebook_path); any other tool is left untouched. file_bytes is never set:
 // the hook stats the file, a transcript holds no size. Each field is decoded
 // on its own: one of the wrong type stays NULL (a mistyped offset leaves the
-// start NULL) and is named in the error, the others are set all the same. An
-// input that is no JSON object, or a file tool's input naming no path, is the
-// error with every column NULL; the caller turns it into its own fault.
+// start NULL) and is named in the error, the others are set all the same; a
+// Read's offset and limit sent as a string holding a number are that number,
+// as Claude Code's Read takes them. An input that is no JSON object is the
+// error with every column NULL; the caller turns it into its own fault. A file
+// tool's input naming no path is a call Claude Code refused: every column
+// stays NULL, no error.
 func FileColumnsFromInput(c *Call, tool string, input json.RawMessage, cwd string) error {
 	pathField := "file_path"
 	switch tool {
@@ -39,7 +45,7 @@ func FileColumnsFromInput(c *Call, tool string, input json.RawMessage, cwd strin
 		if len(mistyped) > 0 {
 			return fmt.Errorf("decode %s input (%d bytes): %w", tool, len(input), errors.Join(mistyped...))
 		}
-		return fmt.Errorf("%s input has no %s", tool, pathField)
+		return nil
 	}
 	if !filepath.IsAbs(path) && cwd != "" {
 		path = filepath.Join(cwd, path)
@@ -47,14 +53,16 @@ func FileColumnsFromInput(c *Call, tool string, input json.RawMessage, cwd strin
 	c.FilePath = Ptr(path)
 	if tool == toolRead {
 		before := len(mistyped)
-		offset := decodeField[*float64](object, "offset", &mistyped)
+		offset := decodeField[*inputNumber](object, "offset", &mistyped)
 		if len(mistyped) == before {
 			c.ReadStart = Ptr(int64(1))
 			if offset != nil && *offset >= 1 {
 				c.ReadStart = Ptr(int64(*offset))
 			}
 		}
-		c.ReadLines = wholeOr(decodeField[*float64](object, "limit", &mistyped), nil)
+		if limit := decodeField[*inputNumber](object, "limit", &mistyped); limit != nil {
+			c.ReadLines = Ptr(int64(*limit))
+		}
 	}
 	if len(mistyped) > 0 {
 		return fmt.Errorf("decode %s input (%d bytes): %w", tool, len(input), errors.Join(mistyped...))
@@ -116,6 +124,23 @@ func decodeField[T any](object map[string]json.RawMessage, name string, mistyped
 		return zero
 	}
 	return value
+}
+
+// inputNumber is a number in a tool input: a JSON number, or a string holding
+// one, which Claude Code's tools coerce the same way.
+type inputNumber float64
+
+func (n *inputNumber) UnmarshalJSON(raw []byte) error {
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return json.Unmarshal(raw, (*float64)(n))
+	}
+	value, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return errors.New("a string that holds no number")
+	}
+	*n = inputNumber(value)
+	return nil
 }
 
 // wholeOr is value truncated to a whole number, or fallback when it is absent.

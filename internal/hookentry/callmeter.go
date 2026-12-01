@@ -591,10 +591,14 @@ func (run *callmeterRun) ingestLedger() {
 	sum, err := run.store.IngestLedgerSession(ctx, dir, run.payload.SessionID, time.UnixMilli(run.now))
 	switch {
 	case !run.deadline.IsZero() && errors.Is(err, context.DeadlineExceeded):
-		faultlog.Failure(run.stderr, run.sink, callmeter.StageParse, run.payload.SessionID, "",
-			fmt.Errorf("cost ledger: %s budget spent during the ingest, its bytes wait for the next hook: %w", run.payload.HookEventName, err))
+		faultlog.FailureAt(run.stderr, run.sink, callmeter.StageParse, run.payload.SessionID, "",
+			fmt.Errorf("cost ledger: %s budget spent during the ingest, its bytes wait for the next hook: %w", run.payload.HookEventName, err),
+			pluginlog.Row{Level: "info", Event: "session-end-budget-spent", Where: "internal/hookentry/callmeter.go#ingestLedger"})
 	case err != nil && callmeter.IsBusy(err):
-		faultlog.Failure(run.stderr, run.sink, callmeter.StageParse, run.payload.SessionID, "", fmt.Errorf("cost ledger: %w", err))
+		// The store's lock is another writer's, not a payload fault: the ledger's bytes wait for the next hook.
+		faultlog.FailureAt(run.stderr, run.sink, callmeter.StageParse, run.payload.SessionID, "", fmt.Errorf("cost ledger: %w", err),
+			pluginlog.Row{Level: "warning", Event: "ledger-store-busy", Where: "internal/hookentry/callmeter.go#ingestLedger",
+				Msg: "cost ledger: the store was busy during the ingest, its bytes wait for the next hook: " + err.Error()})
 	case err != nil:
 		run.faultOnce(callmeter.StageParse, "", fmt.Errorf("cost ledger: %w", err))
 	default:
@@ -1854,7 +1858,7 @@ func (run *callmeterRun) giveUpBusy(hold termHold, stage, toolUseID string, caus
 	queued := run.leaveMissedLine(hold, toolUseID, callmeter.TerminatedByStoreBusy)
 	row := pluginlog.Row{Event: "store-busy-gave-up", Where: "internal/hookentry/callmeter.go#giveUpBusy"}
 	if queued {
-		row.Level, row.Msg = "warning", "store busy, event unrecorded, counted as a terminated fault from missed.log"
+		row.Level, row.Msg = "warning", "another writer held the store past this hook's wait; the event went unrecorded and is counted as a terminated fault from missed.log: "+cause.Error()
 	}
 	faultlog.FailureAt(run.stderr, run.sink, stage, run.payload.SessionID, toolUseID, cause, row)
 }

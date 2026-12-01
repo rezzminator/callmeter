@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,17 +183,20 @@ func TestFailureWithNoLogPathWritesOnlyStderr(t *testing.T) {
 
 // TestFailureShowsOnlyErrorLines: a failure whose row is a warning or info
 // (the transcript stage, or a site's own level) is logged, its line never
-// shown; an error's line is.
+// shown; an error's line is. A site renaming the event without a msg of its
+// own gets its event's words, never the stage's.
 func TestFailureShowsOnlyErrorLines(t *testing.T) {
 	for _, tc := range []struct {
 		name, stage string
 		metadata    pluginlog.Row
 		shown       bool
+		file, msg   string
 	}{
-		{"error", "store", pluginlog.Row{}, true},
-		{"transcript warning", "transcript", pluginlog.Row{}, false},
-		{"warning site", "store", pluginlog.Row{Level: "warning", Event: "store-busy-gave-up"}, false},
-		{"info site", "store", pluginlog.Row{Level: "info", Event: "session-end-budget-spent"}, false},
+		{"error", "store", pluginlog.Row{}, true, "errors.jsonl", "store failed: cause"},
+		{"transcript warning", "transcript", pluginlog.Row{}, false, "warnings.jsonl", "transcript unreadable: cause"},
+		{"warning site", "store", pluginlog.Row{Level: "warning", Event: "store-busy-gave-up"}, false, "warnings.jsonl", "store busy gave up: cause"},
+		{"info site", "parse", pluginlog.Row{Level: "info", Event: "session-end-budget-spent"}, false, "info.jsonl", "session end budget spent: cause"},
+		{"site msg", "store", pluginlog.Row{Level: "warning", Event: "ledger-store-busy", Msg: "the site's own words"}, false, "warnings.jsonl", "the site's own words"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -203,6 +208,10 @@ func TestFailureShowsOnlyErrorLines(t *testing.T) {
 			}
 			if got := len(readLines(t, sink.Log)); got != 1 {
 				t.Errorf("callmeter.log has %d lines, want the failure logged either way", got)
+			}
+			rows := levelRecords(t, filepath.Join(dir, tc.file))
+			if len(rows) != 1 || rows[0]["msg"] != tc.msg {
+				t.Errorf("%s rows = %v, want one with msg %q", filepath.Join(dir, tc.file), rows, tc.msg)
 			}
 		})
 	}
@@ -259,22 +268,31 @@ func TestResolveSinkUsesThePluginLogDirectory(t *testing.T) {
 }
 
 func TestFailureKeepsLegacyAndMapsStages(t *testing.T) {
-	for _, tc := range []struct{ name, stage, level, event, cause string }{
-		{"store", "store", "error", "store-failed", "database is locked"},
-		{"seat", "seat", "error", "store-failed", "database is locked"},
-		{"parse", "parse", "error", "payload-unparsable", "invalid payload"},
-		{"payload", "payload", "error", "payload-unparsable", "invalid payload"},
-		{"panic", "panic", "error", "hook-panic", "hook panicked"},
-		{"terminated", "terminated", "error", "hook-terminated", "terminated by signal"},
-		{"transcript", "transcript", "warning", "transcript-unreadable", "transcript unreadable"},
-		{"empty", "store", "error", "store-failed", ""},
-		{"bounded-unicode", "store", "error", "store-failed", strings.Repeat("界<&\"\\", 3000)},
+	missing := fmt.Errorf("read transcript: %w", &fs.PathError{Op: "open", Path: "/tmp/demo-proj/s1.jsonl", Err: fs.ErrNotExist})
+	denied := fmt.Errorf("read transcript: %w", &fs.PathError{Op: "open", Path: "/tmp/demo-proj/s1.jsonl", Err: fs.ErrPermission})
+	for _, tc := range []struct {
+		name, stage, level, event string
+		cause                     error
+		msg                       string
+	}{
+		{"store", "store", "error", "store-failed", errors.New("database is locked"), "store failed: database is locked"},
+		{"seat", "seat", "error", "store-failed", errors.New("database is locked"), "store failed: database is locked"},
+		{"parse", "parse", "error", "payload-unparsable", errors.New("invalid payload"), "payload unparsable: invalid payload"},
+		{"payload", "payload", "error", "payload-unparsable", errors.New("invalid payload"), "payload unparsable: invalid payload"},
+		{"panic", "panic", "error", "hook-panic", errors.New("hook panicked"), "hook panic: hook panicked"},
+		{"terminated", "terminated", "error", "hook-terminated", errors.New("terminated by signal"), "hook terminated: terminated by signal"},
+		{"transcript denied", "transcript", "warning", "transcript-unreadable", denied, "transcript unreadable: read transcript: open /tmp/demo-proj/s1.jsonl: permission denied"},
+		// Claude Code persisted no transcript (a headless run with session
+		// persistence off): a standing state of the session, no level row.
+		{"transcript never written", "transcript", "", "", missing, ""},
+		{"empty", "store", "error", "store-failed", errors.New(""), "store failed"},
+		{"bounded-unicode", "store", "error", "store-failed", errors.New(strings.Repeat("界<&\"\\", 3000)), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			sink := Sink{Log: filepath.Join(dir, "callmeter.log"), Levels: filepath.Join(dir, "lv")}
 			var stderr bytes.Buffer
-			cause := errors.New(tc.cause)
+			cause := tc.cause
 			Failure(&stderr, sink, tc.stage, "s1", "t1", cause)
 			want := ""
 			if tc.level == "error" {
@@ -290,6 +308,12 @@ func TestFailureKeepsLegacyAndMapsStages(t *testing.T) {
 			if legacy["step"] != tc.stage || legacy["level"] != "error" || legacy["err"] != cause.Error() {
 				t.Fatalf("legacy row=%v", legacy)
 			}
+			if tc.level == "" {
+				if entries, err := os.ReadDir(sink.Levels); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("level directory %s = %v (err %v), want none written", sink.Levels, entries, err)
+				}
+				return
+			}
 			file := "errors.jsonl"
 			if tc.level == "warning" {
 				file = "warnings.jsonl"
@@ -297,6 +321,9 @@ func TestFailureKeepsLegacyAndMapsStages(t *testing.T) {
 			row := levelRecords(t, filepath.Join(sink.Levels, file))[0]
 			if row["event"] != tc.event || row["level"] != tc.level || row["where"] != "internal/hookentry/callmeter.go#"+tc.stage || row["session"] != "s1" {
 				t.Fatalf("stage row=%v", row)
+			}
+			if tc.msg != "" && row["msg"] != tc.msg {
+				t.Fatalf("msg = %q, want %q", row["msg"], tc.msg)
 			}
 			detail, ok := row["detail"].(map[string]any)
 			if !ok {
@@ -306,8 +333,8 @@ func TestFailureKeepsLegacyAndMapsStages(t *testing.T) {
 				if detail["truncated"] != true {
 					t.Fatalf("bounded detail=%v, want the truncation marker", detail)
 				}
-			} else if detail["error"] != tc.cause {
-				t.Fatalf("failure detail.error=%v, want %q", detail["error"], tc.cause)
+			} else if detail["error"] != cause.Error() {
+				t.Fatalf("failure detail.error=%v, want %q", detail["error"], cause.Error())
 			}
 		})
 	}
