@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -27,5 +28,58 @@ func TestRecordKeepsARowOfAnUnknownLevel(t *testing.T) {
 	}
 	if screen.Len() != 0 {
 		t.Errorf("screen = %q, want nothing", screen.String())
+	}
+}
+
+// TestRecordCapsAFullLevelFile: a full level file moves to .1 and a log-capped
+// row says so in warnings.jsonl; debug.jsonl is a ring, so its row stays in the
+// fresh debug.jsonl at debug level and warnings.jsonl is untouched.
+func TestRecordCapsAFullLevelFile(t *testing.T) {
+	for _, tc := range []struct{ level, file string }{
+		{"info", "info.jsonl"},
+		{"debug", "debug.jsonl"},
+	} {
+		dir := t.TempDir()
+		var screen bytes.Buffer
+		at := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+		logger := New("callmeter", dir, &screen, func() time.Time { return at })
+		if err := os.WriteFile(filepath.Join(dir, tc.file), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(filepath.Join(dir, tc.file), CapBytes+1); err != nil {
+			t.Fatal(err)
+		}
+		logger.Record(Row{Level: tc.level, Event: "e", Msg: "m", Where: "w"})
+		read := func(name string) string {
+			raw, err := os.ReadFile(filepath.Join(dir, name))
+			if os.IsNotExist(err) {
+				return ""
+			}
+			if err != nil {
+				t.Fatalf("read %s: %v", name, err)
+			}
+			return string(raw)
+		}
+		if st, err := os.Stat(filepath.Join(dir, tc.file+".1")); err != nil || st.Size() != CapBytes+1 {
+			t.Errorf("%s.1 = %v, %v, want size %d", tc.file, st, err, CapBytes+1)
+		}
+		capped := `{"ts":"2026-11-01T12:00:00.000Z","plugin":"callmeter","level":"LVL","event":"log-capped","msg":"level file exceeded 20971520 bytes; moved aside","where":"internal/pluginlog/pluginlog.go#Logger.write","detail":{"file":"FILE"}}` + "\n"
+		row := `{"ts":"2026-11-01T12:00:00.000Z","plugin":"callmeter","level":"LVL","event":"e","msg":"m","where":"w"}` + "\n"
+		if tc.level == "debug" {
+			want := strings.NewReplacer("LVL", "debug", "FILE", "debug.jsonl").Replace(capped + row)
+			if got := read("debug.jsonl"); got != want {
+				t.Errorf("debug.jsonl = %q, want %q", got, want)
+			}
+			if got := read("warnings.jsonl"); got != "" {
+				t.Errorf("warnings.jsonl = %q, want it untouched", got)
+			}
+			continue
+		}
+		if got, want := read("info.jsonl"), strings.NewReplacer("LVL", "info").Replace(row); got != want {
+			t.Errorf("info.jsonl = %q, want %q", got, want)
+		}
+		if got, want := read("warnings.jsonl"), strings.NewReplacer("LVL", "warning", "FILE", "info.jsonl").Replace(capped); got != want {
+			t.Errorf("warnings.jsonl = %q, want %q", got, want)
+		}
 	}
 }

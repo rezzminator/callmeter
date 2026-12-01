@@ -381,6 +381,10 @@ func sizeLines(dir string) []Line {
 	var largest string
 	var largestSize int64 = -1
 	for _, name := range []string{"errors.jsonl", "warnings.jsonl", "info.jsonl", "debug.jsonl"} {
+		// debug.jsonl is a bounded ring; its size is no finding.
+		if name == "debug.jsonl" {
+			continue
+		}
 		path := filepath.Join(dir, name)
 		info, err := os.Stat(path)
 		if errors.Is(err, fs.ErrNotExist) {

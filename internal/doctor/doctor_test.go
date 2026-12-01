@@ -123,6 +123,10 @@ func TestRunPrintsEveryCheck(t *testing.T) {
 			if err := os.Truncate(info, pluginlog.CapBytes*8/10+1); err != nil {
 				t.Fatal(err)
 			}
+			debug := lab.write(filepath.Join(lab.logs, "debug.jsonl"), "")
+			if err := os.Truncate(debug, pluginlog.CapBytes+1); err != nil {
+				t.Fatal(err)
+			}
 			lock := lab.write(filepath.Join(lab.home, "bin", ".lock-0.6.0"), "")
 			lab.age(lock, now.Add(-61*time.Second))
 			fresh := lab.write(filepath.Join(lab.home, "bin", ".lock-0.5.9"), "")
@@ -181,7 +185,6 @@ func TestRunPrintsEveryCheck(t *testing.T) {
 			"WARN log-size: could not read {logs}/errors.jsonl: stat {logs}/errors.jsonl: not a directory",
 			"WARN log-size: could not read {logs}/warnings.jsonl: stat {logs}/warnings.jsonl: not a directory",
 			"WARN log-size: could not read {logs}/info.jsonl: stat {logs}/info.jsonl: not a directory",
-			"WARN log-size: could not read {logs}/debug.jsonl: stat {logs}/debug.jsonl: not a directory",
 			"ok store: no store yet: {home} absent; the first hook creates it",
 			"ok config: every row kept (retention_days unset or 0)",
 			"WARN missed: could not read {logs}/missed.log: open {logs}/missed.log: not a directory",
