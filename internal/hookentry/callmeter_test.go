@@ -21,6 +21,7 @@ import (
 	"github.com/rezzminator/callmeter/internal/callmeter/cmdparse"
 	"github.com/rezzminator/callmeter/internal/callmeter/report"
 	"github.com/rezzminator/callmeter/internal/clock"
+	"github.com/rezzminator/callmeter/internal/faultlog"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/sqlitedb"
 )
@@ -594,7 +595,7 @@ func TestCallmeterPayloadGapsKeepTheRest(t *testing.T) {
 					map[string]any{"cwd": lab.root})
 			},
 			calls:  map[string]map[string]any{"toolu_badoffset": {"tool": "Read", "file_bytes": 6}},
-			faults: "[payload toolu_badoffset decode Read input (35 bytes): offset: json: cannot unmarshal string into Go value of type float64]",
+			faults: "[payload toolu_badoffset decode Read input (35 bytes): offset: a string that holds no number]",
 		},
 		{
 			name:    "batch entries without an id or with a mistyped name",
@@ -3971,6 +3972,11 @@ func TestCallmeterSessionEndIngestStaysInsideItsBudget(t *testing.T) {
 		if logged, err := os.ReadFile(lab.logPath); err != nil || !strings.Contains(string(logged), "budget spent during the ingest") {
 			t.Errorf("callmeter.log lacks the budget expiry (read error %v)", err)
 		}
+		// Its bytes wait for the next hook: an info row, never an error.
+		assertPluginEvent(t, filepath.Dir(lab.logPath), "info.jsonl", "info", "session-end-budget-spent", "internal/hookentry/callmeter.go#ingestLedger")
+		if raw, err := os.ReadFile(filepath.Join(filepath.Dir(lab.logPath), "errors.jsonl")); err == nil {
+			t.Errorf("errors.jsonl holds rows, want none:\n%s", raw)
+		}
 
 		// The next hook has no deadline and reads the same bytes.
 		currentStall.Store(nil)
@@ -4009,6 +4015,18 @@ func TestCallmeterPluginLogRows(t *testing.T) {
 			assertPluginEvent(t, dir, "errors.jsonl", "error", "payload-unparsable", "internal/hookentry/callmeter.go#payload")
 			lab.env = env
 			lab.logPath = paths.Log(dir)
+			// A transcript Claude Code never wrote is a faults row and no
+			// plugin log row: every later hook of the session meets it again.
+			if err := os.Remove(lab.transcript(cmSessionB)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+			lab.feed(lab.payloads("probe5.jsonl")[3])
+			if n := lab.count("SELECT count(*) FROM faults WHERE stage = ? AND instr(error, 'no such file') > 0", callmeter.StageTranscript); n == 0 {
+				t.Fatalf("no transcript fault for the absent transcript: %v", lab.row("SELECT stage, error FROM faults"))
+			}
+			if raw, err := os.ReadFile(filepath.Join(dir, "warnings.jsonl")); err == nil {
+				t.Fatalf("warnings.jsonl after an absent transcript = %s, want no row", raw)
+			}
 			lab.write(lab.transcript(cmSessionB), []byte("this line is not JSON, yet names "+cmBatchLead+"\n"))
 			lab.feed(lab.payloads("probe5.jsonl")[3])
 			assertPluginEvent(t, dir, "warnings.jsonl", "warning", "transcript-unreadable", "internal/hookentry/callmeter.go#transcript")
@@ -4079,5 +4097,68 @@ func TestCallmeterEntryLogsLiveInThePluginLogDirectory(t *testing.T) {
 				t.Errorf("binary faults = %d, want the plugin log directory's missed.log line ingested", n)
 			}
 		})
+	}
+}
+
+// TestCallmeterLedgerIngestOnABusyStoreIsAWarningNotAnUnparsablePayload: a
+// store another writer holds when the cost-ledger ingest runs leaves the
+// ledger's bytes for the next hook, so it is the `ledger-store-busy` warning
+// naming the cost ledger and its cause, never an `error` `payload-unparsable`.
+func TestCallmeterLedgerIngestOnABusyStoreIsAWarningNotAnUnparsablePayload(t *testing.T) {
+	lab := newCallmeterLab(t)
+	dir := filepath.Join(lab.root, "cost-ledger")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lab.write(filepath.Join(dir, cmSessionA+".jsonl"), []byte(ledgerLine(1, 1111)+"\n"))
+	lab.feedAt(1790125140000, hookPayload(t, callmeter.EventSessionStart, nil))
+	holder, err := sqlitedb.OpenReadWrite(lab.storePath, time.Second)
+	if err != nil {
+		t.Fatalf("open the store to hold it: %v", err)
+	}
+	conn, err := holder.Conn(lab.ctx)
+	if err != nil {
+		t.Fatalf("take a connection: %v", err)
+	}
+	// A write lock another writer keeps: reads still answer, the ingest's write waits.
+	if _, err := conn.ExecContext(lab.ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("hold the store's write lock: %v", err)
+	}
+	store, err := callmeter.OpenDBWaiting(lab.ctx, lab.storePath, 300*time.Millisecond)
+	if err != nil {
+		t.Fatalf("open the store beside the holder: %v", err)
+	}
+	defer store.Close()
+	defer func() {
+		if err := errors.Join(conn.Close(), holder.Close()); err != nil {
+			t.Errorf("release the exclusive store: %v", err)
+		}
+	}()
+
+	levels := filepath.Join(lab.root, "levels")
+	run := &callmeterRun{
+		ctx: lab.ctx, stderr: &bytes.Buffer{}, sink: faultlog.Sink{Log: lab.logPath, Levels: levels},
+		getenv: func(key string) string { return lab.env[key] }, now: 1790125140000, store: store,
+	}
+	run.payload.HookEventName, run.payload.SessionID = eventStop, cmSessionA
+	lab.env[paths.EnvCostLedgerDir] = dir
+	run.ingestLedger()
+
+	assertPluginEvent(t, levels, "warnings.jsonl", "warning", "ledger-store-busy", "internal/hookentry/callmeter.go#ingestLedger")
+	raw, err := os.ReadFile(filepath.Join(levels, "warnings.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &row); err != nil {
+		t.Fatal(err)
+	}
+	want := "cost ledger: the store was busy during the ingest, its bytes wait for the next hook: callmeter store " + lab.storePath +
+		": begin transaction: database is locked (5) (SQLITE_BUSY)"
+	if msg, _ := row["msg"].(string); msg != want {
+		t.Errorf("msg = %q, want %q", msg, want)
+	}
+	if _, err := os.Stat(filepath.Join(levels, "errors.jsonl")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("errors.jsonl: stat error %v, want none written", err)
 	}
 }

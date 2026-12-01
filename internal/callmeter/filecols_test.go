@@ -77,12 +77,13 @@ func TestFileColumns(t *testing.T) {
 			"<NULL> <NULL> <NULL> <NULL> <NULL>", "",
 		},
 		{
+			// A call naming no path is one Claude Code refused: nothing to read.
 			"no path", "Edit", `{"old_string":"a"}`, "/tmp/demo-proj", "",
-			"<NULL> <NULL> <NULL> <NULL> <NULL>", "Edit input has no file_path",
+			"<NULL> <NULL> <NULL> <NULL> <NULL>", "",
 		},
 		{
 			"notebook naming file_path only", "NotebookEdit", `{"file_path":"n.ipynb"}`, "", "",
-			"<NULL> <NULL> <NULL> <NULL> <NULL>", "NotebookEdit input has no notebook_path",
+			"<NULL> <NULL> <NULL> <NULL> <NULL>", "",
 		},
 		{
 			"undecodable input", "Read", `{"file_path":7}`, "", "",
@@ -93,10 +94,28 @@ func TestFileColumns(t *testing.T) {
 			"<NULL> <NULL> <NULL> <NULL> <NULL>", "decode Write input",
 		},
 		{
+			// Claude Code's Read takes a number sent as a string and runs it.
+			"a range sent as numeric strings is read as numbers", "Read",
+			`{"file_path":"/tmp/demo-proj/a.md","offset":"7","limit":" 3 "}`, "", "",
+			"/tmp/demo-proj/a.md 7 3 <NULL> <NULL>", "",
+		},
+		{
 			"a mistyped offset leaves only the start unknown", "Read",
-			`{"file_path":"/tmp/demo-proj/a.md","offset":"7","limit":3}`, "", "",
+			`{"file_path":"/tmp/demo-proj/a.md","offset":"seven","limit":3}`, "", "",
 			"/tmp/demo-proj/a.md <NULL> 3 <NULL> <NULL>",
-			"decode Read input (58 bytes): offset: json: cannot unmarshal string into Go value of type float64",
+			"decode Read input (62 bytes): offset: a string that holds no number",
+		},
+		{
+			"a string naming no finite number stays unknown", "Read",
+			`{"file_path":"/tmp/demo-proj/a.md","limit":"NaN"}`, "", "",
+			"/tmp/demo-proj/a.md 1 <NULL> <NULL> <NULL>",
+			"decode Read input (49 bytes): limit: a string that holds no number",
+		},
+		{
+			"a range of another JSON type stays unknown", "Read",
+			`{"file_path":"/tmp/demo-proj/a.md","limit":true}`, "", "",
+			"/tmp/demo-proj/a.md 1 <NULL> <NULL> <NULL>",
+			"decode Read input (48 bytes): limit: json: cannot unmarshal bool into Go value of type float64",
 		},
 		{
 			"a mistyped result field keeps the others", "Read", `{"file_path":"/tmp/demo-proj/a.md"}`, "",

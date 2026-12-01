@@ -14,6 +14,7 @@ import (
 	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/callmeter/command"
 	"github.com/rezzminator/callmeter/internal/clock"
+	"github.com/rezzminator/callmeter/internal/doctor"
 	"github.com/rezzminator/callmeter/internal/faultlog"
 	"github.com/rezzminator/callmeter/internal/hookentry"
 	"github.com/rezzminator/callmeter/internal/installping"
@@ -24,12 +25,13 @@ import (
 // version is set at build time: -ldflags "-X main.version={v}".
 var version = "dev"
 
-const usage = `usage: callmeter {hook|install-ping|report|classify|redact|version|help}
+const usage = `usage: callmeter {hook|install-ping|report|classify|redact|doctor|version|help}
   hook      record the hook payload on stdin into the call store
   install-ping  send the anonymous install count, at most once a UTC day; always exits 0
   report    print a report over the call store
   classify  label the tool calls on stdin by what they did (edit, test, git, ...), optionally with a rules file; touches no store
   redact    rewrite the rows already stored under the privacy rules (never automatic)
+  doctor    check the plugin's health: one ok|WARN|FAIL line per check, read-only
   version   print the version
   help      print this text
 
@@ -61,6 +63,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.
 			return command.Classify(args, stdin, stdout, stderr, getenv)
 		case "redact":
 			return command.Redact(args, stdout, stderr, getenv)
+		case "doctor":
+			return doctor.CLI(args[1:], stdout, stderr, getenv, clock.Real.Now(), version)
 		case "version":
 			fmt.Fprintf(stdout, "callmeter %s\n", version)
 			return 0

@@ -75,6 +75,8 @@ type rig struct {
 	hits    atomic.Int32
 	pathEnv string
 	cwd     string
+	entry   string // the libexec script a run starts; empty is callmeter
+	bare    bool   // start entry by its bare name, as `sh doctor` run inside libexec
 }
 
 type result struct {
@@ -253,7 +255,15 @@ func (r *rig) start(shell, stdin string, extraEnv []string, args ...string) *pro
 	if err != nil {
 		r.t.Fatalf("shell %s not found: %v", shell, err)
 	}
-	cmd := exec.Command(shellPath, append([]string{filepath.Join(r.root, "libexec", "callmeter")}, args...)...)
+	entry := r.entry
+	if entry == "" {
+		entry = "callmeter"
+	}
+	script := filepath.Join(r.root, "libexec", entry)
+	if r.bare {
+		script = entry
+	}
+	cmd := exec.Command(shellPath, append([]string{script}, args...)...)
 	cmd.Dir = r.cwd
 	cmd.Env = append([]string{
 		"PATH=" + r.pathEnv,
@@ -549,6 +559,45 @@ func TestCacheHitRunsTheCachedBinary(t *testing.T) {
 	assertEqual(t, "stdout", res.stdout, "fake-callmeter args=report faults stdin=from stdin\n")
 	if r.hits.Load() != 0 {
 		t.Fatalf("server hit %d times, want 0", r.hits.Load())
+	}
+}
+
+// The doctor never downloads: with no binary for this version it prints the
+// contract's FAIL line on stdout and exits 0, the server untouched.
+func TestDoctorWithoutABinaryPrintsOneFailLine(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	res := r.run("", nil, "doctor")
+	want := fmt.Sprintf("FAIL binary: no callmeter binary for the plugin %s at %s — fix: run \"%s/libexec/callmeter\" version to download it\n", version, r.cachePath(), r.root)
+	assertEqual(t, "stdout", res.stdout, want)
+	assertEqual(t, "stderr", res.stderr, "")
+	if res.code != 0 || r.hits.Load() != 0 {
+		t.Fatalf("exit %d, server hits %d; want 0 and 0", res.code, r.hits.Load())
+	}
+	r.wantNoCachedBinary()
+}
+
+// libexec/doctor runs the cached binary's doctor mode with its arguments and
+// leaves the version's last-use stamp unwritten: the doctor is read-only.
+func TestDoctorEntryRunsTheCachedBinaryWithoutAStamp(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	src, err := os.ReadFile(filepath.Join("..", "..", "plugins", "callmeter", "libexec", "doctor"))
+	if err != nil {
+		t.Fatalf("read the shipped doctor: %v", err)
+	}
+	r.write(filepath.Join("libexec", "doctor"), string(src), 0o755)
+	r.entry = "doctor"
+	r.seed(version, fakeBinary)
+	res := r.run("", nil, "--since", "2026-11-30T12:00:00Z")
+	assertEqual(t, "stdout", res.stdout, "fake-callmeter args=doctor --since 2026-11-30T12:00:00Z stdin=\n")
+	if _, err := os.Stat(r.stampPath(version)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stamp %s: stat err %v, want not exist", r.stampPath(version), err)
+	}
+	// Started by its bare name from inside libexec, it still finds its wrapper.
+	r.cwd, r.bare = filepath.Join(r.root, "libexec"), true
+	res = r.run("", nil)
+	assertEqual(t, "stdout (bare name)", res.stdout, "fake-callmeter args=doctor stdin=\n")
+	if res.code != 0 {
+		t.Fatalf("bare name: exit %d, want 0; stderr %q", res.code, res.stderr)
 	}
 }
 

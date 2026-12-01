@@ -135,6 +135,11 @@ func (names *transcriptNames) storedTitle(sessionID string) (string, error) {
 		return "", fmt.Errorf("transcript %s is not a regular file", path.String)
 	}
 	found, err := readTitles(path.String)
+	if errors.Is(err, fs.ErrNotExist) {
+		// shortcut: a transcript removed between the stat and the open is gone
+		// like one the stat missed; untested, as no seam can place that race.
+		return "", nil
+	}
 	if err != nil {
 		return "", err
 	}

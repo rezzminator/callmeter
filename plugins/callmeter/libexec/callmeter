@@ -32,13 +32,17 @@
 # $HOME/.local/state/callmeter/logs), which the binary counts on its next run. A line
 # that cannot be appended goes to stderr as `callmeter: missed: {event} {reason}`
 # plus ` {session}` when there is one; the exit stays 0.
+# Under `doctor` this script never downloads and never writes a stamp: no
+# binary for this version is one `FAIL binary: {reason}` line on stdout, exit 0,
+# the plugin doctor contract's form for a check that could not run.
 # Under any other subcommand a failure is `callmeter: binary unavailable: {reason}`
 # on stderr and exit 1. There is no `set -e`: every failure goes through fail().
 
 mode=run
-if [ "${1-}" = hook ]; then
-  mode=hook
-fi
+case ${1-} in
+  hook) mode=hook ;;
+  doctor) mode=doctor ;;
+esac
 
 # Cleanup state: the lock file this run holds and its temp download.
 held=
@@ -170,6 +174,11 @@ fail() {
     log_missed "$1"
     exit 0
   fi
+  if [ "$mode" = doctor ]; then
+    # One line, control characters removed: the contract's grammar.
+    printf 'FAIL binary: %s\n' "$(printf '%s' "$1" | tr -d '\000-\037\177')"
+    exit 0
+  fi
   printf 'callmeter: binary unavailable: %s\n' "$1" >&2
   exit 1
 }
@@ -266,13 +275,20 @@ stamp_version() {
 # run_cached ARGS...: runs the installed binary of this version after
 # refreshing its stamp; it does not return.
 run_cached() {
-  stamp_version
+  if [ "$mode" != doctor ]; then
+    stamp_version
+  fi
   run_bin "$target" "$@"
 }
 
 # 2. the cache
 if [ -f "$target" ] && [ -x "$target" ]; then
   run_cached "$@"
+fi
+
+# The doctor is read-only: it never downloads.
+if [ "$mode" = doctor ]; then
+  fail "no callmeter binary for the plugin $version at $target — fix: run \"$script\" version to download it"
 fi
 
 # lock_is_stale: the lock file is older than 120 seconds. An mtime that

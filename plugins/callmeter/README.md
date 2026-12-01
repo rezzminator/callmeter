@@ -22,6 +22,10 @@ Topics: `files`, `writes`, `commands`, `context`, `sequences`, `faults`, `sessio
 
 `${CALLMETER_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/callmeter}/callmeter.db`: one store per machine, shared by every Claude Code config dir, never the plugin's per-seat data directory. The binary is downloaded on first use into `bin/` beside it and checked against `libexec/SHA256SUMS`.
 
+## Is it healthy?
+
+`"$CLAUDE_PLUGIN_ROOT/libexec/doctor"` prints one `ok`, `WARN` or `FAIL` line per check, read-only: the plugin's log rows of the last day, held locks, the store, its config, missed events and the binary's version. `pfm doctor` runs it too.
+
 Source, design and issues: [github.com/rezzminator/callmeter](https://github.com/rezzminator/callmeter).
 
 Built and maintained with [Professor](https://github.com/rezzminator/professor).

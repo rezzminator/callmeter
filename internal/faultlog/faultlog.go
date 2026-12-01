@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,6 +66,7 @@ func FailureAt(stderr io.Writer, sink Sink, stage, session, target string, cause
 	}
 	if metadata.Event != "" {
 		row.Event = metadata.Event
+		row.Msg = eventMsg(metadata.Event, cause)
 	}
 	if metadata.Msg != "" {
 		row.Msg = metadata.Msg
@@ -78,7 +80,9 @@ func FailureAt(stderr io.Writer, sink Sink, stage, session, target string, cause
 	if pluginlog.OnScreen(row.Level) {
 		fmt.Fprintf(stderr, "callmeter: %s: session %q call %q: %v\n", stage, session, target, cause)
 	}
-	defer Level(stderr, sink, row)
+	if row.Event != "" {
+		defer Level(stderr, sink, row)
+	}
 	logPath := sink.Log
 	if logPath == "" {
 		return
@@ -129,8 +133,24 @@ func appendLine(logPath string, record line) error {
 	return nil
 }
 
-// failureRow maps a legacy stage to its level row.
+// eventMsg is a level row's msg: the event in words, then the cause.
+func eventMsg(event string, cause error) string {
+	msg := strings.ReplaceAll(event, "-", " ")
+	if text := cause.Error(); text != "" {
+		msg += ": " + text
+	}
+	return msg
+}
+
+// failureRow maps a legacy stage to its level row; its msg is the event in
+// words, then the cause. A transcript that does not exist is no row (an empty
+// Event): Claude Code named a transcript it never wrote (a headless run with
+// session persistence off), a state of the session that every later hook of it
+// meets again; the faults row and callmeter.log still record it.
 func failureRow(stage, session, target string, cause error) pluginlog.Row {
+	if stage == "transcript" && errors.Is(cause, fs.ErrNotExist) {
+		return pluginlog.Row{}
+	}
 	level, event := "error", stage+"-failed"
 	switch stage {
 	case "panic", "report":
@@ -144,5 +164,5 @@ func failureRow(stage, session, target string, cause error) pluginlog.Row {
 	case "transcript":
 		level, event = "warning", "transcript-unreadable"
 	}
-	return pluginlog.Row{Level: level, Event: event, Msg: strings.ReplaceAll(event, "-", " "), Where: "internal/hookentry/callmeter.go#" + stage, Session: session, Detail: map[string]string{"error_type": fmt.Sprintf("%T", cause), "target": target, "error": cause.Error()}}
+	return pluginlog.Row{Level: level, Event: event, Msg: eventMsg(event, cause), Where: "internal/hookentry/callmeter.go#" + stage, Session: session, Detail: map[string]string{"error_type": fmt.Sprintf("%T", cause), "target": target, "error": cause.Error()}}
 }
