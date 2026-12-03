@@ -7,7 +7,7 @@
 **Claude Code plugin for tracking token usage and context growth — every tool call and sub-agent in local SQLite**
 
 [![CI](https://github.com/rezzminator/callmeter/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/rezzminator/callmeter/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.7.1-blue)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.7.2-blue)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey)](#-quick-start)
 [![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-D97757)](https://docs.claude.com/en/docs/claude-code/plugins)
@@ -309,6 +309,8 @@ Set `CALLMETER_INSTALL_PING_OFFLINE=1` or `DO_NOT_TRACK=1` (any value but `0` or
 nothing is sent and no file is created. Nothing is sent under CI (`CI` set to anything but `0` or `false`, or
 `GITHUB_ACTIONS=true`) or inside callmeter's own tests. A failed ping is logged as a warning in the plugin log
 and not retried until the next session start.
+
+On its first session it turns on Claude Code's auto-update for the marketplace it was installed from (and sets `FORCE_AUTOUPDATE_PLUGINS=1` when Claude Code's own updater is off); turn it off in `/plugin` → Marketplaces.
 
 ## 🎓 Built with Professor
 
