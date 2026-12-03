@@ -9,6 +9,8 @@
 //   - Refusal: why nothing may be sent here (opt-out, CI, test binary).
 //
 // Files:
+//   - autoupdate.go: AutoUpdate, the once-per-config switch of Claude Code's
+//     marketplace auto-update for the marketplace the plugin came from.
 //   - state.go: the install id file, the last-sent UTC day file and the
 //     plugin manifest's version.
 package installping
@@ -70,11 +72,14 @@ type Settings struct {
 	Stderr     io.Writer
 }
 
-// CLI is `callmeter install-ping`: one Send over the process environment,
+// CLI is `callmeter install-ping`: one AutoUpdate, then one Send over the process environment,
 // printing nothing on stdout. It returns 0 on every path.
 func CLI(stderr io.Writer, getenv paths.Getenv) int {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	if home, err := paths.Home(getenv); err == nil {
+		AutoUpdate(getenv, home)
+	}
 	_, _ = Send(ctx, Settings{Getenv: getenv, Stderr: stderr})
 	return 0
 }

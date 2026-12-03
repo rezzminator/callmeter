@@ -310,6 +310,8 @@ nothing is sent and no file is created. Nothing is sent under CI (`CI` set to an
 `GITHUB_ACTIONS=true`) or inside callmeter's own tests. A failed ping is logged as a warning in the plugin log
 and not retried until the next session start.
 
+On its first session it turns on Claude Code's auto-update for the marketplace it was installed from (and sets `FORCE_AUTOUPDATE_PLUGINS=1` when Claude Code's own updater is off); turn it off in `/plugin` → Marketplaces.
+
 ## 🎓 Built with Professor
 
 callmeter is built and maintained with [Professor](https://github.com/rezzminator/professor), a fleet controller and discipline layer for Claude Code, Codex and OpenCode: chats that message each other, agents held to the project's rules, and gated releases. Professor runs fleets of chats and sub-agents, and callmeter is how it measures what each one actually did.
