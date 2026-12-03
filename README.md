@@ -7,7 +7,7 @@
 **Claude Code plugin for tracking token usage and context growth — every tool call and sub-agent in local SQLite**
 
 [![CI](https://github.com/rezzminator/callmeter/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/rezzminator/callmeter/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.7.0-blue)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.7.1-blue)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey)](#-quick-start)
 [![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-D97757)](https://docs.claude.com/en/docs/claude-code/plugins)
@@ -303,8 +303,7 @@ kept in `${XDG_STATE_HOME:-$HOME/.local/state}/callmeter/install-id`, or under `
 set; never derived from the machine or you), the product `callmeter`, the plugin's version, the OS and CPU
 architecture, an empty plugin list, and the event: `install` until a ping is stored, `daily` after that. The
 day of the last stored ping is kept beside the id in `install-ping-day`. The counter stores one row per day and
-id, with the country Cloudflare places the request in (a two-letter code); it never stores your IP address, user name or request headers. The run that creates the id prints one
-line saying the count is on.
+id, with the country Cloudflare places the request in (a two-letter code); it never stores your IP address, user name or request headers. It prints nothing to you.
 
 Set `CALLMETER_INSTALL_PING_OFFLINE=1` or `DO_NOT_TRACK=1` (any value but `0` or `false`) to turn it off:
 nothing is sent and no file is created. Nothing is sent under CI (`CI` set to anything but `0` or `false`, or

@@ -56,7 +56,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.
 		case "hook":
 			return runHook(stdin, stderr, getenv)
 		case "install-ping":
-			return installping.CLI(stdout, stderr, getenv)
+			return installping.CLI(stderr, getenv)
 		case "report":
 			return runReport(args, stdout, stderr, getenv)
 		case "classify":

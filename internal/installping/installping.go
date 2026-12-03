@@ -36,9 +36,7 @@ const (
 	// Product is the contract's product name: the manifest's name.
 	Product = "callmeter"
 	// EnvOffline turns the install count off.
-	EnvOffline = "CALLMETER_INSTALL_PING_OFFLINE"
-	// Notice is the systemMessage of the run that creates the id file.
-	Notice             = "callmeter: anonymous install count on (random id, version, OS, arch); set CALLMETER_INSTALL_PING_OFFLINE=1 to turn it off"
+	EnvOffline         = "CALLMETER_INSTALL_PING_OFFLINE"
 	productionEndpoint = "https://install-ping.rezzminator.workers.dev/v1/ping"
 	timeout            = 5 * time.Second
 	// Event values the contract accepts.
@@ -63,22 +61,21 @@ type Payload struct {
 
 // Settings is what one Send needs; a zero field takes the process default
 // (Getenv os.Getenv, Clock clock.Real, Home paths.Home, PluginRoot
-// $CLAUDE_PLUGIN_ROOT, Stdout and Stderr io.Discard).
+// $CLAUDE_PLUGIN_ROOT, Stderr io.Discard).
 type Settings struct {
 	Home       string
 	PluginRoot string
 	Getenv     paths.Getenv
 	Clock      clock.Clock
-	Stdout     io.Writer
 	Stderr     io.Writer
 }
 
 // CLI is `callmeter install-ping`: one Send over the process environment,
-// the notice on stdout as a hook systemMessage. It returns 0 on every path.
-func CLI(stdout, stderr io.Writer, getenv paths.Getenv) int {
+// printing nothing on stdout. It returns 0 on every path.
+func CLI(stderr io.Writer, getenv paths.Getenv) int {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, _ = Send(ctx, Settings{Getenv: getenv, Stdout: stdout, Stderr: stderr})
+	_, _ = Send(ctx, Settings{Getenv: getenv, Stderr: stderr})
 	return 0
 }
 
@@ -94,9 +91,6 @@ func Send(ctx context.Context, settings Settings) (string, error) {
 	}
 	if settings.Clock == nil {
 		settings.Clock = clock.Real
-	}
-	if settings.Stdout == nil {
-		settings.Stdout = io.Discard
 	}
 	if settings.Stderr == nil {
 		settings.Stderr = io.Discard
@@ -125,10 +119,6 @@ func Send(ctx context.Context, settings Settings) (string, error) {
 	id, created, err := loadID(sink, settings.Stderr, settings.Home)
 	if err != nil {
 		return "", warn("id", idPath(settings.Home), err)
-	}
-	if created {
-		notice, _ := json.Marshal(map[string]string{"systemMessage": Notice})
-		fmt.Fprintln(settings.Stdout, string(notice))
 	}
 	today := settings.Clock.Now().UTC().Format(time.DateOnly)
 	last, err := lastDay(settings.Home)
