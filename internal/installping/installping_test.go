@@ -94,9 +94,17 @@ func env(values map[string]string) func(string) string {
 	return func(name string) string { return values[name] }
 }
 
+// withLogDir copies values and points the plugin log at dir, so a logged warning reaches the file, not stderr.
+func withLogDir(values map[string]string, dir string) map[string]string {
+	merged := map[string]string{"PLUGIN_LOG_DIR": dir}
+	for k, v := range values {
+		merged[k] = v
+	}
+	return merged
+}
+
 func TestSend(t *testing.T) {
 	day17 := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
-	const notice = `{"systemMessage":"callmeter: anonymous install count on (random id, version, OS, arch); set CALLMETER_INSTALL_PING_OFFLINE=1 to turn it off"}` + "\n"
 	for _, tc := range []struct {
 		name      string
 		version   string // the manifest's version; "" no manifest
@@ -105,13 +113,13 @@ func TestSend(t *testing.T) {
 		now       time.Time
 		want      string
 		wantEvent string // the event of the one request sent; "" means none
-		wantNew   bool   // a new id was created, so the notice is printed
+		wantNew   bool   // a new id was created
 		wantDay   string // the day file after the run; "" means no file
 	}{
-		{name: "first run sends install and prints the notice", version: "0.5.3", now: day17, want: "sent install", wantEvent: "install", wantNew: true, wantDay: "2026-11-17\n"},
+		{name: "first run sends install and prints nothing", version: "0.5.3", now: day17, want: "sent install", wantEvent: "install", wantNew: true, wantDay: "2026-11-17\n"},
 		{name: "the same UTC day sends nothing", version: "0.5.3", id: storedID + "\n", day: "2026-11-17\n", now: day17, want: "skipped: sent 2026-11-17", wantDay: "2026-11-17\n"},
 		{name: "the next day sends daily with the same id", version: "0.5.3", id: storedID + "\n", day: "2026-11-16\n", now: day17, want: "sent daily", wantEvent: "daily", wantDay: "2026-11-17\n"},
-		{name: "a stored id with no day file sends install without the notice", version: "0.5.3", id: storedID + "\n", now: day17, want: "sent install", wantEvent: "install", wantDay: "2026-11-17\n"},
+		{name: "a stored id with no day file sends install", version: "0.5.3", id: storedID + "\n", now: day17, want: "sent install", wantEvent: "install", wantDay: "2026-11-17\n"},
 		{name: "a malformed id file is replaced", version: "0.5.3", id: "not-an-id\n", day: "2026-11-16\n", now: day17, want: "sent install", wantEvent: "install", wantNew: true, wantDay: "2026-11-17\n"},
 		{name: "an uppercase id is replaced", version: "0.5.3", id: strings.ToUpper(storedID) + "\n", now: day17, want: "sent install", wantEvent: "install", wantNew: true, wantDay: "2026-11-17\n"},
 		{name: "offline 1 refuses", version: "0.5.3", env: map[string]string{EnvOffline: "1"}, now: day17, want: "refused: CALLMETER_INSTALL_PING_OFFLINE"},
@@ -135,8 +143,8 @@ func TestSend(t *testing.T) {
 			if tc.day != "" {
 				writeState(t, dayPath(home), tc.day)
 			}
-			var stdout bytes.Buffer
-			got, err := Send(context.Background(), Settings{Home: home, PluginRoot: plugin(t, tc.version), Getenv: env(tc.env), Clock: clock.NewFake(tc.now), Stdout: &stdout})
+			var stderr bytes.Buffer
+			got, err := Send(context.Background(), Settings{Home: home, PluginRoot: plugin(t, tc.version), Getenv: env(withLogDir(tc.env, filepath.Join(t.TempDir(), "log"))), Clock: clock.NewFake(tc.now), Stderr: &stderr})
 			if err != nil || got != tc.want {
 				t.Fatalf("Send = %q, %v; want %q, nil", got, err, tc.want)
 			}
@@ -151,12 +159,8 @@ func TestSend(t *testing.T) {
 			if tc.id != "" && (id == strings.TrimSpace(tc.id)) == tc.wantNew {
 				t.Fatalf("id = %q, prior %q, wantNew %v", id, tc.id, tc.wantNew)
 			}
-			wantStdout := ""
-			if tc.wantNew {
-				wantStdout = notice
-			}
-			if stdout.String() != wantStdout {
-				t.Fatalf("stdout = %q, want %q", stdout.String(), wantStdout)
+			if stderr.String() != "" {
+				t.Fatalf("stderr = %q, want nothing", stderr.String())
 			}
 			var wantRequests []string
 			if tc.wantEvent != "" {
@@ -237,9 +241,9 @@ func TestRefusalGuardsTheRealEndpointInTests(t *testing.T) {
 }
 
 func TestCLIAlwaysExitsZero(t *testing.T) {
-	var stdout, stderr bytes.Buffer
-	if code := CLI(&stdout, &stderr, env(nil)); code != 0 || stdout.String() != "" {
-		t.Fatalf("CLI = %d, stdout %q; want 0 and nothing (the test binary refuses the real endpoint)", code, stdout.String())
+	var stderr bytes.Buffer
+	if code := CLI(&stderr, env(nil)); code != 0 || stderr.String() != "" {
+		t.Fatalf("CLI = %d, stderr %q; want 0 and nothing (the test binary refuses the real endpoint)", code, stderr.String())
 	}
 }
 
@@ -249,12 +253,12 @@ func TestSendRacingFirstStartsShareOneID(t *testing.T) {
 	root := plugin(t, "0.5.3")
 	const starts = 8
 	var wait sync.WaitGroup
-	var stdout [starts]bytes.Buffer
+	var stderr [starts]bytes.Buffer
 	for i := range starts {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			if _, err := Send(context.Background(), Settings{Home: home, PluginRoot: root, Getenv: env(nil), Clock: clock.NewFake(time.Date(2026, 11, 17, 9, 0, 0, 0, time.UTC)), Stdout: &stdout[i]}); err != nil {
+			if _, err := Send(context.Background(), Settings{Home: home, PluginRoot: root, Getenv: env(nil), Clock: clock.NewFake(time.Date(2026, 11, 17, 9, 0, 0, 0, time.UTC)), Stderr: &stderr[i]}); err != nil {
 				t.Errorf("start %d: %v", i, err)
 			}
 		}()
@@ -264,14 +268,10 @@ func TestSendRacingFirstStartsShareOneID(t *testing.T) {
 	if !idPattern.MatchString(id) {
 		t.Fatalf("id file %s = %q, want a lowercase UUIDv4", idPath(home), id)
 	}
-	notices := 0
 	for i := range starts {
-		if stdout[i].Len() != 0 {
-			notices++
+		if stderr[i].Len() != 0 {
+			t.Fatalf("start %d: stderr = %q, want nothing", i, stderr[i].String())
 		}
-	}
-	if notices != 1 {
-		t.Fatalf("notices printed = %d, want 1", notices)
 	}
 	for _, seen := range server.seen() {
 		if seen != request(id, "install") {
