@@ -4,6 +4,12 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-03
+
+### Fixed
+
+- The install count is sent silently: the session that creates the install id no longer prints or logs a line saying the count is on. The ping, its opt-out variables (`CALLMETER_INSTALL_PING_OFFLINE`, `DO_NOT_TRACK`) and its failure warnings are unchanged.
+
 ## [0.7.0] — 2026-12-01
 
 ### Added
