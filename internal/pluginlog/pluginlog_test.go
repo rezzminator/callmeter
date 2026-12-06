@@ -15,14 +15,14 @@ func TestRecordKeepsARowOfAnUnknownLevel(t *testing.T) {
 	dir := t.TempDir()
 	var screen bytes.Buffer
 	at := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
-	New("callmeter", dir, &screen, func() time.Time { return at }).
+	New("callmeter", "1.2.3", dir, &screen, func() time.Time { return at }).
 		Record(Row{Level: "notice", Event: "probe", Msg: "kept", Where: "internal/pluginlog/pluginlog_test.go"})
 	path := filepath.Join(dir, "errors.jsonl")
 	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v; screen %q", path, err, screen.String())
 	}
-	want := `{"ts":"2026-11-01T12:00:00.000Z","plugin":"callmeter","level":"notice","event":"probe","msg":"kept","where":"internal/pluginlog/pluginlog_test.go"}` + "\n"
+	want := `{"ts":"2026-11-01T12:00:00.000Z","plugin":"callmeter","version":"1.2.3","level":"notice","event":"probe","msg":"kept","where":"internal/pluginlog/pluginlog_test.go"}` + "\n"
 	if string(got) != want {
 		t.Errorf("%s = %q, want %q", path, got, want)
 	}
@@ -42,7 +42,7 @@ func TestRecordCapsAFullLevelFile(t *testing.T) {
 		dir := t.TempDir()
 		var screen bytes.Buffer
 		at := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
-		logger := New("callmeter", dir, &screen, func() time.Time { return at })
+		logger := New("callmeter", "1.2.3", dir, &screen, func() time.Time { return at })
 		if err := os.WriteFile(filepath.Join(dir, tc.file), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -63,8 +63,8 @@ func TestRecordCapsAFullLevelFile(t *testing.T) {
 		if st, err := os.Stat(filepath.Join(dir, tc.file+".1")); err != nil || st.Size() != CapBytes+1 {
 			t.Errorf("%s.1 = %v, %v, want size %d", tc.file, st, err, CapBytes+1)
 		}
-		capped := `{"ts":"2026-11-01T12:00:00.000Z","plugin":"callmeter","level":"LVL","event":"log-capped","msg":"level file exceeded 20971520 bytes; moved aside","where":"internal/pluginlog/pluginlog.go#Logger.write","detail":{"file":"FILE"}}` + "\n"
-		row := `{"ts":"2026-11-01T12:00:00.000Z","plugin":"callmeter","level":"LVL","event":"e","msg":"m","where":"w"}` + "\n"
+		capped := `{"ts":"2026-11-01T12:00:00.000Z","plugin":"callmeter","version":"1.2.3","level":"LVL","event":"log-capped","msg":"level file exceeded 20971520 bytes; moved aside","where":"internal/pluginlog/pluginlog.go#Logger.write","detail":{"file":"FILE"}}` + "\n"
+		row := `{"ts":"2026-11-01T12:00:00.000Z","plugin":"callmeter","version":"1.2.3","level":"LVL","event":"e","msg":"m","where":"w"}` + "\n"
 		if tc.level == "debug" {
 			want := strings.NewReplacer("LVL", "debug", "FILE", "debug.jsonl").Replace(capped + row)
 			if got := read("debug.jsonl"); got != want {

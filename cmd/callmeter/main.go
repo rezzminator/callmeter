@@ -51,6 +51,7 @@ func main() {
 // after the program name. It returns the exit code: `hook` always 0, `report`
 // 0, 1 (a failure or a panic) or 2 (a usage error). Other usage errors return 2.
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.Getenv) int {
+	faultlog.SetVersion(version)
 	if len(args) > 0 {
 		switch args[0] {
 		case "hook":
