@@ -505,7 +505,7 @@ func assertMainPluginEvent(t *testing.T, logs, event, where string) {
 		}
 		if row["event"] == event {
 			count++
-			if row["level"] != "error" || row["where"] != where {
+			if row["version"] != "dev" || row["level"] != "error" || row["where"] != where {
 				t.Fatalf("panic row=%v", row)
 			}
 		}

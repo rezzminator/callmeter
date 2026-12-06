@@ -22,6 +22,12 @@ import (
 // plugin is callmeter's name in its level rows and its plugin log directory.
 const plugin = "callmeter"
 
+// version is the running binary's version, stamped on every row this package writes; "" reads as "unknown".
+var version string
+
+// SetVersion hands the binary's version to every row written after it; main calls it once, first.
+func SetVersion(v string) { version = v }
+
 // maxLogBytes is the size past which the log is renamed aside before the next
 // append.
 const maxLogBytes = 10 << 20
@@ -40,6 +46,7 @@ func ResolveSink(getenv paths.Getenv) Sink {
 // line is one log record; the field order is the order the JSON is written in.
 type line struct {
 	TS      string `json:"ts"`
+	Version string `json:"version"`
 	Level   string `json:"level"`
 	Msg     string `json:"msg"`
 	Step    string `json:"step"`
@@ -89,6 +96,7 @@ func FailureAt(stderr io.Writer, sink Sink, stage, session, target string, cause
 	}
 	if err := appendLine(logPath, line{
 		TS:      clock.Real.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00"),
+		Version: rowVersion(),
 		Level:   "error",
 		Msg:     "callmeter.record",
 		Step:    stage,
@@ -104,7 +112,14 @@ func FailureAt(stderr io.Writer, sink Sink, stage, session, target string, cause
 // Level writes one row to the plugin log and never changes the caller's
 // result; the library says a failing streak once on stderr.
 func Level(stderr io.Writer, sink Sink, row pluginlog.Row) {
-	pluginlog.For(plugin, sink.Levels, stderr).Record(row)
+	pluginlog.For(plugin, rowVersion(), sink.Levels, stderr).Record(row)
+}
+
+func rowVersion() string {
+	if version == "" {
+		return "unknown"
+	}
+	return version
 }
 
 func appendLine(logPath string, record line) error {

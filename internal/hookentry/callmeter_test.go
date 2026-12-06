@@ -4054,7 +4054,7 @@ func assertPluginEvent(t *testing.T, dir, file, level, event, where string) {
 			continue
 		}
 		found++
-		if row["plugin"] != "callmeter" || row["level"] != level || row["where"] != where {
+		if row["plugin"] != "callmeter" || row["version"] != "unknown" || row["level"] != level || row["where"] != where {
 			t.Fatalf("wrong plugin row: %v", row)
 		}
 	}

@@ -27,6 +27,8 @@ func readLines(t *testing.T, path string) []string {
 func TestFailureWritesTheStderrLineAndOneJSONLine(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "state", "callmeter.log")
 	var stderr bytes.Buffer
+	SetVersion("9.9.9")
+	t.Cleanup(func() { SetVersion("") })
 	Failure(&stderr, Sink{Log: logPath, Levels: filepath.Dir(logPath)}, "store", "sess-1", "toolu_9", errors.New("disk full"))
 
 	want := `callmeter: store: session "sess-1" call "toolu_9": disk full` + "\n"
@@ -42,7 +44,7 @@ func TestFailureWritesTheStderrLineAndOneJSONLine(t *testing.T) {
 		t.Fatalf("log line is not JSON: %v: %s", err, lines[0])
 	}
 	for key, want := range map[string]string{
-		"level": "error", "msg": "callmeter.record", "step": "store",
+		"version": "9.9.9", "level": "error", "msg": "callmeter.record", "step": "store",
 		"session": "sess-1", "target": "toolu_9", "err": "disk full",
 	} {
 		if record[key] != want {
@@ -55,6 +57,13 @@ func TestFailureWritesTheStderrLineAndOneJSONLine(t *testing.T) {
 	}
 	if !strings.HasSuffix(record["ts"], "Z") || time.Since(ts) > time.Minute {
 		t.Errorf("ts = %q, want a UTC time from now", record["ts"])
+	}
+	if !strings.Contains(lines[0], `","version":"9.9.9","level":"error","msg":"callmeter.record"`) {
+		t.Errorf("line = %s, want version right after ts", lines[0])
+	}
+	levels := readLines(t, filepath.Join(filepath.Dir(logPath), "errors.jsonl"))
+	if len(levels) != 1 || !strings.Contains(levels[0], `"plugin":"callmeter","version":"9.9.9","level":"error"`) {
+		t.Errorf("errors.jsonl = %q, want one row with version after plugin", levels)
 	}
 	if !strings.HasPrefix(lines[0], `{"ts":`) {
 		t.Errorf("line = %s, want ts first", lines[0])
