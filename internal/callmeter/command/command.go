@@ -27,7 +27,7 @@ import (
 )
 
 // Usage is the report action's usage text.
-const Usage = `usage: callmeter report {files|writes|commands|context|sequences|faults|sessions|prompts|effort|tokens|agents|outcomes|coverage|events|compactions|cost|hooks|turns|resumes|waiting|cache} [--since D] [--project P]
+const Usage = `usage: callmeter report {files|writes|commands|context|sequences|faults|sessions|prompts|effort|tokens|agents|outcomes|coverage|events|compactions|cost|hooks|turns|resumes|waiting|cache|meter} [--since D] [--project P]
                        [--agent-type T] [--session S] [--limit N] [--view V] [--json]
   --since D         a duration (7d, 24h) or a date (2026-09-01); default: the whole store, or with retention_days set in config.json its retention window, which also floors it
   --view V          cost only: chat (default), agent or call
@@ -41,7 +41,7 @@ var topics = map[string]topicFunc{
 	"sessions": report.Sessions, "prompts": report.Prompts, "effort": report.Effort, "tokens": report.Tokens,
 	"agents": report.Agents, "outcomes": report.Outcomes, "coverage": report.Coverage, "events": report.Events,
 	"compactions": report.Compactions, "cost": report.Cost, "hooks": report.Hooks, "turns": report.Turns,
-	"resumes": report.Resumes, "waiting": report.Waiting, "cache": report.Cache,
+	"resumes": report.Resumes, "waiting": report.Waiting, "cache": report.Cache, "meter": report.Meter,
 }
 
 // CLI is `callmeter {args}` for the report action: the reports over the call

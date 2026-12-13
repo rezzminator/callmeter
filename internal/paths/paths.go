@@ -101,6 +101,24 @@ func SeatDir(getenv Getenv) (string, error) {
 	return abs, nil
 }
 
+// AccountFile is the file Claude Code keeps the seat's signed-in account in:
+// $CLAUDE_CONFIG_DIR/.claude.json when that is set, else $HOME/.claude.json
+// (beside $HOME/.claude, never inside it).
+func AccountFile(getenv Getenv) (string, error) {
+	if getenv("CLAUDE_CONFIG_DIR") != "" {
+		seat, err := SeatDir(getenv)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(seat, ".claude.json"), nil
+	}
+	user, err := userHome(getenv)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(user, ".claude.json"), nil
+}
+
 // ConfigDir is the user's own Claude Code directory, $HOME/.claude.
 func ConfigDir(getenv Getenv) (string, error) {
 	user, err := userHome(getenv)

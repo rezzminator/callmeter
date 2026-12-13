@@ -124,6 +124,7 @@ Point the plugin's wrapper at your build with `CALLMETER_BIN=/path/to/callmeter`
 | `resumes` | the cost of resuming a session cold: idle time, context size, whether the prompt cache expired, the estimated cache write |
 | `waiting` | time spent waiting on you: idle prompts and permission prompts, total, median and longest |
 | `cache` | prompt-cache hits, partial hits and misses per main chat and sub-agent and per cache TTL, with the cause the store proves (expired, compacted, model changed) |
+| `meter` | what a subscription's usage meters are worth in API list dollars: per account and reset window, the spend per 1 % and for the whole 100 %; needs `callmeter meter` in the status line command ([design](docs/design.md#the-usage-meters)) |
 
 | Flag | Meaning |
 | --- | --- |

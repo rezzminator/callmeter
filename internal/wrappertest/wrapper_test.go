@@ -576,6 +576,22 @@ func TestDoctorWithoutABinaryPrintsOneFailLine(t *testing.T) {
 	r.wantNoCachedBinary()
 }
 
+// The status line pass-through never downloads: with no binary for this
+// version it copies stdin to stdout unchanged, names the reason on stderr and
+// exits 0, so the status line command piped after it still draws.
+func TestMeterWithoutABinaryPassesStdinThrough(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	status := `{"rate_limits":{"five_hour":{"used_percentage":4,"resets_at":1765620000}}}` + "\n"
+	res := r.run(status, nil, "meter")
+	assertEqual(t, "stdout", res.stdout, status)
+	want := fmt.Sprintf("callmeter: binary unavailable: no callmeter binary for the plugin %s at %s\n", version, r.cachePath())
+	assertEqual(t, "stderr", res.stderr, want)
+	if res.code != 0 || r.hits.Load() != 0 {
+		t.Fatalf("exit %d, server hits %d; want 0 and 0", res.code, r.hits.Load())
+	}
+	r.wantNoCachedBinary()
+}
+
 // libexec/doctor runs the cached binary's doctor mode with its arguments and
 // leaves the version's last-use stamp unwritten: the doctor is read-only.
 func TestDoctorEntryRunsTheCachedBinaryWithoutAStamp(t *testing.T) {

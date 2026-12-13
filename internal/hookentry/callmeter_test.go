@@ -51,6 +51,8 @@ type callmeterLab struct {
 	store     *callmeter.Store
 	env       map[string]string // the hook's environment beyond the seat
 	seatDir   *string           // the seat the hook runs from; nil = unresolved
+	// accountFile is the seat's account file; nil = unresolved (signIn sets it)
+	accountFile *string
 }
 
 // logs is the plugin log directory the lab's HOME gives the Callmeter entry.
@@ -127,12 +129,24 @@ func (lab *callmeterLab) feed(payloads ...string) {
 			&stderr,
 			lab.files(),
 			lab.clock,
-			callmeterSeat{dir: lab.seatDir, configDir: &shared},
+			callmeterSeat{dir: lab.seatDir, configDir: &shared, accountFile: lab.accountFile},
 			mapEnv(lab.env),
 		); code != 0 {
 			lab.t.Fatalf("exit code = %d, want 0 on every path; stderr = %q", code, stderr.String())
 		}
 	}
+}
+
+// signIn writes the seat's account file signed in to account and points the
+// lab's seat at it.
+func (lab *callmeterLab) signIn(account string) {
+	lab.t.Helper()
+	path := filepath.Join(lab.root, "seat.claude.json")
+	content := fmt.Sprintf(`{"oauthAccount":{"accountUuid":%q,"organizationUuid":"org-demo"}}`, account)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		lab.t.Fatalf("write account file: %v", err)
+	}
+	lab.accountFile = &path
 }
 
 // files are the lab's store, log and missed.log.
@@ -297,7 +311,7 @@ func TestCallmeterCapturedPayloads(t *testing.T) {
 	lab.feed(subBatch("toolu_01PjfJjL3jCooHMyVrkf8UxA", `"151 fixture.go"`))
 	expect(t, "sub-agent pending request", lab.row(
 		"SELECT * FROM requests WHERE request_id = ?", callmeter.ProvisionalKey("toolu_01PjfJjL3jCooHMyVrkf8UxA"),
-	), map[string]any{"pending": 1, "agent_id": cmSubagent, "calls": 1})
+	), map[string]any{"pending": 1, "agent_id": cmSubagent, "calls": 1, "account_uuid": nil})
 	lab.write(subTranscript, full)
 	lab.feed(scripted[8:]...)
 
@@ -365,6 +379,8 @@ func TestCallmeterCapturedPayloads(t *testing.T) {
 
 	// Three parallel calls in one batch, then one call whose request is not
 	// on disk yet: pending until the Stop.
+	// From here the seat is signed in: every request the hook writes carries its account.
+	lab.signIn("acct-demo")
 	probe5 := lab.payloads("probe5.jsonl")
 	fullB := lab.truncate(lab.transcript(cmSessionB), 7)
 	lab.feed(probe5[:6]...)
@@ -375,12 +391,12 @@ func TestCallmeterCapturedPayloads(t *testing.T) {
 		t,
 		"pending request",
 		lab.row("SELECT * FROM requests WHERE request_id = ?", callmeter.ProvisionalKey(cmEchoCall)),
-		map[string]any{"pending": 1, "calls": 1, "agent_id": nil, "session_id": cmSessionB},
+		map[string]any{"pending": 1, "calls": 1, "agent_id": nil, "session_id": cmSessionB, "account_uuid": "acct-demo"},
 	)
 	lab.write(lab.transcript(cmSessionB), fullB)
 	lab.feed(probe5[6])
 	expect(t, "three-call request", lab.row("SELECT * FROM requests WHERE request_id = 'msg_demo_B1'"),
-		map[string]any{"pending": 0, "calls": 3, "context_tokens": 4 + 11200 + 1850, "output_tokens": 210})
+		map[string]any{"pending": 0, "calls": 3, "context_tokens": 4 + 11200 + 1850, "output_tokens": 210, "account_uuid": "acct-demo"})
 	for id, delivered := range map[string]int{
 		cmBatchLead: 17, "toolu_014w33S7y4Hmv2iQj3NzzEWV": 19, "toolu_01LV57SCFxiU1LaMWZm3ixg6": 17,
 	} {
@@ -393,7 +409,7 @@ func TestCallmeterCapturedPayloads(t *testing.T) {
 	}
 	expect(t, "echo call after Stop", lab.call(cmEchoCall), map[string]any{"request_id": "msg_demo_B2"})
 	expect(t, "Stop-resolved request", lab.row("SELECT * FROM requests WHERE request_id = 'msg_demo_B2'"),
-		map[string]any{"pending": 0, "calls": 1, "context_tokens": 2 + 13050 + 120})
+		map[string]any{"pending": 0, "calls": 1, "context_tokens": 2 + 13050 + 120, "account_uuid": "acct-demo"})
 
 	// seq 1 7000: real 33,893 bytes, persisted, delivered as the preview.
 	probe6 := lab.payloads("probe6.jsonl")

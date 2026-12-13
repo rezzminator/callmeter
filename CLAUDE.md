@@ -8,7 +8,7 @@ Every hook of every live session on the host runs the binary cache: a bad binary
 - manifest: the plugin's version and author · `plugins/callmeter/.claude-plugin/plugin.json`
 - hooks: every registered event runs the wrapper with `hook`, async · `plugins/callmeter/hooks/hooks.json`
 - wrapper: the POSIX sh entry every hook and both skills run; resolves the binary as `$CALLMETER_BIN`, then the binary cache, then a checksum-verified download pinned in `plugins/callmeter/libexec/SHA256SUMS` · `plugins/callmeter/libexec/callmeter` · design `docs/design.md` § The wrapper
-- binary: the Go program behind `callmeter {hook|install-ping|report|classify|redact|doctor|version|help}` · `cmd/callmeter/main.go`
+- binary: the Go program behind `callmeter {hook|meter|install-ping|report|classify|redact|doctor|version|help}` · `cmd/callmeter/main.go`
 - `CALLMETER_HOME`: the store's directory, `${XDG_STATE_HOME:-$HOME/.local/state}/callmeter` when unset; it places the store, settings and binary cache, never the logs · `internal/paths/paths.go`
 - settings file: the one optional config, `retention_days` alone; absent keeps every row forever, and `callmeter report` and `callmeter doctor` read it · `{CALLMETER_HOME}/config.json`, `internal/config/config.go` · design `docs/design.md` § Where the store lives
 - option variable: `CALLMETER_{OPTION}`, a settings-file option in upper snake (`CALLMETER_RETENTION_DAYS`), read over `config.json` by `config.Resolve`, the single reader, which `callmeter report` and `callmeter doctor` call · `internal/config/config.go`

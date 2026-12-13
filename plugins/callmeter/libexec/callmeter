@@ -35,6 +35,10 @@
 # Under `doctor` this script never downloads and never writes a stamp: no
 # binary for this version is one `FAIL binary: {reason}` line on stdout, exit 0,
 # the plugin doctor contract's form for a check that could not run.
+# Under `meter`, the status line's pass-through, this script never downloads:
+# a status line redraws often and must not wait on a fetch. Any failure copies
+# stdin to stdout unchanged, so the status line command piped after it still
+# draws, writes `callmeter: binary unavailable: {reason}` to stderr and exits 0.
 # Under any other subcommand a failure is `callmeter: binary unavailable: {reason}`
 # on stderr and exit 1. There is no `set -e`: every failure goes through fail().
 
@@ -42,6 +46,7 @@ mode=run
 case ${1-} in
   hook) mode=hook ;;
   doctor) mode=doctor ;;
+  meter) mode=meter ;;
 esac
 
 # Cleanup state: the lock file this run holds and its temp download.
@@ -180,6 +185,10 @@ fail() {
     exit 0
   fi
   printf 'callmeter: binary unavailable: %s\n' "$1" >&2
+  if [ "$mode" = meter ]; then
+    cat
+    exit 0
+  fi
   exit 1
 }
 
@@ -284,6 +293,11 @@ run_cached() {
 # 2. the cache
 if [ -f "$target" ] && [ -x "$target" ]; then
   run_cached "$@"
+fi
+
+# The status line pass-through never downloads.
+if [ "$mode" = meter ]; then
+  fail "no callmeter binary for the plugin $version at $target"
 fi
 
 # The doctor is read-only: it never downloads.
