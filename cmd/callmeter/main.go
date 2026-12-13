@@ -18,6 +18,7 @@ import (
 	"github.com/rezzminator/callmeter/internal/faultlog"
 	"github.com/rezzminator/callmeter/internal/hookentry"
 	"github.com/rezzminator/callmeter/internal/installping"
+	"github.com/rezzminator/callmeter/internal/meterentry"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
@@ -25,8 +26,9 @@ import (
 // version is set at build time: -ldflags "-X main.version={v}".
 var version = "dev"
 
-const usage = `usage: callmeter {hook|install-ping|report|classify|redact|doctor|version|help}
+const usage = `usage: callmeter {hook|meter|install-ping|report|classify|redact|doctor|version|help}
   hook      record the hook payload on stdin into the call store
+  meter     pass the status line payload on stdin through to stdout and record its usage meters; always exits 0
   install-ping  send the anonymous install count, at most once a UTC day; always exits 0
   report    print a report over the call store
   classify  label the tool calls on stdin by what they did (edit, test, git, ...), optionally with a rules file; touches no store
@@ -56,6 +58,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.
 		switch args[0] {
 		case "hook":
 			return runHook(stdin, stderr, getenv)
+		case "meter":
+			return runMeter(stdin, stdout, stderr, getenv)
 		case "install-ping":
 			return installping.CLI(stderr, getenv)
 		case "report":
@@ -92,6 +96,22 @@ func runReport(args []string, stdout, stderr io.Writer, getenv paths.Getenv) (co
 		}
 	}()
 	return report(args, stdout, stderr, getenv)
+}
+
+// runMeter is the meter entry with a net under it: a status line command
+// exits 0 on every path, a recovered panic leaving its stack on stderr and one
+// log line.
+func runMeter(stdin io.Reader, stdout, stderr io.Writer, getenv paths.Getenv) (code int) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			stack := debug.Stack()
+			fmt.Fprintf(stderr, "callmeter: meter panicked: %v\n%s", recovered, stack)
+			faultlog.FailureAt(stderr, faultlog.ResolveSink(getenv), "meter", "", "",
+				fmt.Errorf("meter panicked: %v\n%s", recovered, stack), pluginlog.Row{Event: "meter-panic", Where: "cmd/callmeter/main.go#runMeter"})
+			code = 0
+		}
+	}()
+	return meterentry.CLI(stdin, stdout, stderr, getenv)
 }
 
 // runHook is the hook entry with a net under it: a hook exits 0 on every path,

@@ -2,6 +2,12 @@
 
 Every release of callmeter. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `v<version>`, with a GitHub release carrying the section below and the four platform binaries.
 
+## [0.8.0] — 2026-12-13
+
+### Added
+
+- `callmeter meter` records the status line's usage meters: it sits first in a seat's status line command, passes the payload through unchanged, and stores each distinct meter value, stamped with the seat's account id (never a name or email). Requests now carry that account id, and the new `meter` report topic divides an account's API-list spend in each reset window by the meter's percentage: USD per 1%, the whole 100%, and the slope between readings. The mode never downloads and, on any failure, copies stdin to stdout and exits 0, so a status line never breaks.
+
 ## [0.7.3] — 2026-12-06
 
 ### Fixed

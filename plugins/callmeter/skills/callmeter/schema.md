@@ -31,6 +31,7 @@ One row per model request (one assistant message). Key `request_id`: the API mes
 - `cost_usd_micros`: the request's price in USD millionths (divide by 1e6), `cost_source` where it came from, set when the row is written: `ledger` is Claude Code's own price of the call, taken from the cost ledger by `api_request_id` (it wins, and stays once present); `table` is callmeter's embedded price list applied to the row's own tokens (the 5 m / 1 h cache split when it has one, else every cache write at the 5-minute rate; Haiku 5.5 above 100 000 context tokens at its long-context rates; no server-tool fee such as a web search, and no advisor iteration); both NULL for a pending row or a model the list does not name: an unknown price, never a zero. A `table` price is set when the request is written and changes only when the row is written again with other tokens: a row written before this existed keeps its price or its NULL as it was. Sum with `COALESCE(SUM(cost_usd_micros), 0)` only after counting the NULL rows.
 - A GPT request (`model` starting `gpt-`) is priced from the list too, but its price is a list-equivalent, never a bill: the GPT route runs on a ChatGPT subscription, so there is no per-token charge, and the cost ledger holds no GPT call. For GPT, `input_tokens` is the uncached input and `cache_read_tokens` the cached part; cache-write tokens are priced at the input rate; above 272 000 context tokens (`input + cache read + cache creation`) the long-tier rates apply. GPT rows written before the list named these models stay NULL. Say "list-equivalent" when quoting a GPT sum, and split it from the Claude sum with `lower(model) LIKE 'gpt-%'`.
 - There is no per-agent cost column: `agents` holds no price. An agent's spend is the sum of its requests, `SUM(requests.cost_usd_micros) GROUP BY agent_id` (NULL `agent_id`: the main chat), its own side calls included and its sub-agents' requests not.
+- `account_uuid`: the seat's signed-in Claude account id when the request was written (`.claude.json` `oauthAccount.accountUuid`); NULL for an API-key seat, a `ledger` side call, or a row written before the column existed. Join to `meter_readings` on it.
 - `query_source`: what the call was for, as the cost ledger reported it (`repl_main_thread`, `agent:builtin:general-purpose`, `web_search_tool`, `web_fetch_apply`, `agent_summary`, `prompt_suggestion`, `compact`, …); NULL when no ledger row priced it.
 - `source = 'ledger'`: a call no stored transcript request holds: usually a side call, spend Claude Code made that no transcript records (a WebSearch or WebFetch helper call, an agent summary tick, a prompt suggestion), but also, until the transcript request is written (its write adopts the row) or a report run classifies it, a call whose request the hooks have not stored yet; written from the cost ledger (`$CALLMETER_COST_LEDGER_DIR`; unset, there is none) by the Stop, SubagentStop and SessionEnd hooks (the new bytes of the session's file, `sessions.ledger_offset`) or by a report run with its `session_id`, `agent_id` (NULL: the main chat; `?`: the ledger could not learn the agent), tokens and price; it has no `stop_reason`, `prompt_id` or `calls`, and a transcript analysis (`request_cache`, `context`, `waiting`, a session's model) leaves it out. When a transcript request later turns up for the same `api_request_id` its write adopts the ledger row's price and `query_source` and drops the ledger row (a report run does the same for any left over); the transcript row is the call. Without a ledger directory a store has no such rows: a chat's request sum then leaves its side calls out, and `session_costs.cost_usd` (Claude Code's own total) is the figure that includes them. A ledger line with a field missing or unreadable is still written: its tokens, ts or cost NULL where the line lacked them; a table price needs all four token counts.
 - `calls`: how many tool calls the request issued. A request with none (a final text answer) has no `calls` row pointing at it, so a filter that goes through `calls` drops it.
@@ -118,6 +119,17 @@ One row per session: Claude Code's latest cumulative cost snapshot. Key `session
 
 One row per turn wall time Claude Code measured. Key `entry_id`. `session_id`, `agent_id`, `prompt_id`, `ts` (NULL: the entry's timestamp could not be read), `duration_ms`, `message_count`, `background_agents`. Join to prompts by `prompt_id`.
 
+## meter_readings
+
+One row per distinct usage-meter value an account's status line reported, written by `callmeter meter` in the seat's status line command; a redraw repeating a value adds nothing. Key `reading_id`: `{account_uuid, else seat:{seat_dir}}|{meter}|{resets_at}|{used_percentage}`.
+
+- `ts`: when that value was first seen; `resets_at`: the meter window's reset, Unix ms (`five_hour` windows start 5 h before it, `seven_day*` and `weekly*` 7 days).
+- `meter`: `five_hour`, `seven_day`, `seven_day_{model}` (that model alone), or a model-scoped limit as `{kind}:{model}` (`weekly_scoped:fable`).
+- `used_percentage`: 0–100 as Claude Code reported it.
+- `account_uuid`, `organization_uuid`, `rate_limit_tier` (`default_claude_max_20x`, …): from the seat's `.claude.json`; never a name or email. NULL account: a seat with no subscription sign-in.
+- `seat_dir`, `host`, `session_id`: where the reading came from; the meter itself is the account's, whatever seat or chat read it.
+- Dollars per 1 % of a meter = the account's `SUM(requests.cost_usd_micros)/1e6` from the window's start (`resets_at` minus its length) to a reading's `ts`, over that reading's `used_percentage`; the `meter` report topic does this.
+
 ## Joins
 
 | From | To | On |
@@ -130,4 +142,5 @@ One row per turn wall time Claude Code measured. Key `entry_id`. `session_id`, `
 | `calls`, `requests`, `turns`, `events`, `turn_durations` | one user prompt | `prompt_id` |
 | `command_parts` | `calls` | `tool_use_id` |
 | `stop_hook_runs` | `stop_hooks` | `entry_id` |
+| `meter_readings` | `requests` | `requests.account_uuid = meter_readings.account_uuid` and `requests.ts` inside the meter's window |
 | `agent_turns` | `events` | `start_event_id`, `stop_event_id` = `events.event_id` |

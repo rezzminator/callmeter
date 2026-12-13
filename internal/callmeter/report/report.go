@@ -288,6 +288,8 @@ var inapplicable = map[string][]string{
 	// the six topics over the transcript metrics carry no agent type
 	"compactions": {"agent-type"}, "cost": {"agent-type"}, "hooks": {"agent-type"},
 	"turns": {"agent-type"}, "resumes": {"agent-type"}, "waiting": {"agent-type"},
+	// a meter is an account's, whatever chat or project read it
+	"meter": {"project", "agent-type", "session"},
 }
 
 // InapplicableNotes names every flag set on the command line that topic
@@ -299,7 +301,8 @@ func InapplicableNotes(topic string, f Filter) []string {
 		notes = append(notes, fmt.Sprintf("--view does not apply to %s", topic))
 	}
 	for _, flag := range inapplicable[topic] {
-		if (flag == "project" && f.Project != "") || (flag == "agent-type" && f.AgentType != "") {
+		if (flag == "project" && f.Project != "") || (flag == "agent-type" && f.AgentType != "") ||
+			(flag == "session" && f.Session != "") {
 			notes = append(notes, fmt.Sprintf("--%s does not apply to %s", flag, topic))
 		}
 	}

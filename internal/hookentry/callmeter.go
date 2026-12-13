@@ -169,6 +169,10 @@ type callmeterRun struct {
 	payload  callmeterPayload
 	seat     callmeterSeat
 	effort   *string // the effort rule of the store's schema (effortOf)
+	// account is the seat's signed-in account id, read once per run on the
+	// first request it writes (accountUUID); accountRead says it was read.
+	account     *string
+	accountRead bool
 
 	// The rows every write of this run carries beside its own (runRows).
 	event      *callmeter.Event
@@ -1184,12 +1188,13 @@ func (run *callmeterRun) recordBatch() {
 func (run *callmeterRun) request(key string) *callmeter.Request {
 	p := run.payload
 	request := &callmeter.Request{
-		RequestID: key,
-		SessionID: callmeter.Ptr(p.SessionID),
-		PromptID:  presentString(p.PromptID),
-		Source:    callmeter.Ptr(callmeter.SourceHook),
-		ConfigDir: run.seat.configDir,
-		SeatDir:   run.seat.dir,
+		RequestID:   key,
+		SessionID:   callmeter.Ptr(p.SessionID),
+		PromptID:    presentString(p.PromptID),
+		Source:      callmeter.Ptr(callmeter.SourceHook),
+		ConfigDir:   run.seat.configDir,
+		SeatDir:     run.seat.dir,
+		AccountUUID: run.accountUUID(),
 	}
 	if p.AgentID != "" {
 		request.AgentID = callmeter.Ptr(p.AgentID)
@@ -1523,13 +1528,14 @@ func (run *callmeterRun) sweepRequests(agentID, transcript string, settle bool) 
 	run.write("", func(tx *callmeter.Tx) error {
 		for _, read := range requests {
 			request := callmeter.Request{
-				RequestID: read.MessageID,
-				SessionID: callmeter.Ptr(p.SessionID),
-				PromptID:  presentString(read.PromptID),
-				Pending:   callmeter.Ptr(false),
-				Source:    callmeter.Ptr(callmeter.SourceHook),
-				ConfigDir: run.seat.configDir,
-				SeatDir:   run.seat.dir,
+				RequestID:   read.MessageID,
+				SessionID:   callmeter.Ptr(p.SessionID),
+				PromptID:    presentString(read.PromptID),
+				Pending:     callmeter.Ptr(false),
+				Source:      callmeter.Ptr(callmeter.SourceHook),
+				ConfigDir:   run.seat.configDir,
+				SeatDir:     run.seat.dir,
+				AccountUUID: run.accountUUID(),
 			}
 			if agentID != "" {
 				request.AgentID = callmeter.Ptr(agentID)
@@ -1729,6 +1735,26 @@ func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) {
 // for, a fault with no store or one the store refuses leaves the run's
 // missed.log line instead (giveUp); after it, such a fault is logged only, and
 // so is every fault of a run that gave up.
+// accountUUID is the account the seat is signed in to as this run writes a
+// request: nil for a seat with no subscription sign-in or an unresolved account
+// file. An unreadable file is a fault, once per run, and the request lands
+// without its account.
+func (run *callmeterRun) accountUUID() *string {
+	if run.accountRead || run.seat.accountFile == nil {
+		return run.account
+	}
+	run.accountRead = true
+	account, err := callmeter.ReadAccount(*run.seat.accountFile)
+	if err != nil {
+		run.fault(callmeter.StagePayload, "", err)
+		return nil
+	}
+	if account.UUID != "" {
+		run.account = &account.UUID
+	}
+	return run.account
+}
+
 func (run *callmeterRun) fault(stage, toolUseID string, cause error) {
 	run.faultRow(false, stage, toolUseID, cause)
 }
@@ -1880,8 +1906,9 @@ func wholeNumber(value *float64) *int64 {
 // callmeterSeat keeps the seat a hook ran from and the user's own Claude Code
 // directory distinct.
 type callmeterSeat struct {
-	dir       *string // CLAUDE_CONFIG_DIR, absolute and clean, symlinks unresolved; nil = not resolved
-	configDir *string // $HOME/.claude; nil = not resolved
+	dir         *string // CLAUDE_CONFIG_DIR, absolute and clean, symlinks unresolved; nil = not resolved
+	configDir   *string // $HOME/.claude; nil = not resolved
+	accountFile *string // the seat's account file (paths.AccountFile); nil = not resolved
 }
 
 // resolveCallmeterSeat reads the process seat without resolving symlinks. A
@@ -1896,6 +1923,9 @@ func resolveCallmeterSeat(getenv paths.Getenv) (callmeterSeat, error) {
 	configDir, configErr := paths.ConfigDir(getenv)
 	if configErr == nil {
 		seat.configDir = &configDir
+	}
+	if accountFile, err := paths.AccountFile(getenv); err == nil {
+		seat.accountFile = &accountFile // its error is dirErr's or configErr's, named below
 	}
 	switch {
 	case dirErr != nil && configErr != nil:

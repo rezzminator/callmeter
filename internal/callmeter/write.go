@@ -104,6 +104,7 @@ type Request struct {
 	Source                *string
 	ConfigDir             *string
 	SeatDir               *string
+	AccountUUID           *string // the seat's signed-in account when the hook wrote the row (ReadAccount)
 	// Iterations go to request_iterations, keyed by the request and each one's
 	// Seq, once the request's row is written; none for a provisional key.
 	Iterations []Iteration
@@ -230,7 +231,8 @@ func (r Request) columns() []column {
 	cs = add(cs, "pending", r.Pending)
 	cs = add(cs, "source", r.Source)
 	cs = add(cs, "config_dir", r.ConfigDir)
-	return add(cs, "seat_dir", r.SeatDir)
+	cs = add(cs, "seat_dir", r.SeatDir)
+	return add(cs, "account_uuid", r.AccountUUID)
 }
 
 func (a Agent) columns() []column {
@@ -386,7 +388,7 @@ func (t *Tx) upsertCall(ctx context.Context, c Call, mode Mode) error {
 // iterations (writeIterations).
 func (t *Tx) UpsertRequest(ctx context.Context, r Request, mode Mode) error {
 	if !t.complete {
-		r.ThinkingTokens, r.APIRequestID = nil, nil
+		r.ThinkingTokens, r.APIRequestID, r.AccountUUID = nil, nil, nil
 	}
 	if err := t.upsert(ctx, "requests", "request_id", r.RequestID, r.columns(), mode); err != nil {
 		return err
@@ -618,8 +620,8 @@ func (t *Tx) ResolveRequest(ctx context.Context, provisionalID string, r Request
 			r.RequestID,
 		)
 	}
-	merge := `INSERT INTO requests (request_id, session_id, agent_id, prompt_id, ts, model, stop_reason, input_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, context_tokens, output_tokens, %[1]scalls, pending, source, config_dir, seat_dir)
-		SELECT ?, session_id, agent_id, prompt_id, ts, model, stop_reason, input_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, context_tokens, output_tokens, %[1]scalls, pending, source, config_dir, seat_dir
+	merge := `INSERT INTO requests (request_id, session_id, agent_id, prompt_id, ts, model, stop_reason, input_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, context_tokens, output_tokens, %[1]scalls, pending, source, config_dir, seat_dir%[3]s)
+		SELECT ?, session_id, agent_id, prompt_id, ts, model, stop_reason, input_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, context_tokens, output_tokens, %[1]scalls, pending, source, config_dir, seat_dir%[3]s
 		FROM requests WHERE request_id = ?
 		ON CONFLICT(request_id) DO UPDATE SET
 			session_id = COALESCE(requests.session_id, excluded.session_id),
@@ -637,13 +639,15 @@ func (t *Tx) ResolveRequest(ctx context.Context, provisionalID string, r Request
 			output_tokens = COALESCE(requests.output_tokens, excluded.output_tokens),%[2]s
 			source = COALESCE(requests.source, excluded.source),
 			config_dir = COALESCE(requests.config_dir, excluded.config_dir),
-			seat_dir = COALESCE(requests.seat_dir, excluded.seat_dir)`
-	thinkingColumn, thinkingMerge := "", ""
+			seat_dir = COALESCE(requests.seat_dir, excluded.seat_dir)%[4]s`
+	thinkingColumn, thinkingMerge, accountColumn, accountMerge := "", "", "", ""
 	if t.complete {
 		thinkingColumn = "thinking_tokens, "
 		thinkingMerge = "\n\t\t\tthinking_tokens = COALESCE(requests.thinking_tokens, excluded.thinking_tokens),"
+		accountColumn = ", account_uuid"
+		accountMerge = ",\n\t\t\taccount_uuid = COALESCE(requests.account_uuid, excluded.account_uuid)"
 	}
-	merge = fmt.Sprintf(merge, thinkingColumn, thinkingMerge)
+	merge = fmt.Sprintf(merge, thinkingColumn, thinkingMerge, accountColumn, accountMerge)
 	if _, err := t.tx.ExecContext(ctx, merge, r.RequestID, provisionalID); err != nil {
 		return fmt.Errorf("callmeter store %s: merge request %q into %q: %w", t.path, provisionalID, r.RequestID, err)
 	}

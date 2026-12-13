@@ -153,11 +153,13 @@ CREATE TABLE IF NOT EXISTS requests (
 	api_request_id TEXT,
 	cost_usd_micros INTEGER,
 	cost_source TEXT,
-	query_source TEXT
+	query_source TEXT,
+	account_uuid TEXT
 );
 CREATE INDEX IF NOT EXISTS requests_session_agent_pending ON requests(session_id, agent_id, pending);
 CREATE INDEX IF NOT EXISTS requests_session_agent_ts ON requests(session_id, agent_id, ts);
 CREATE INDEX IF NOT EXISTS requests_api_request_id ON requests(api_request_id);
+CREATE INDEX IF NOT EXISTS requests_account_ts ON requests(account_uuid, ts) WHERE account_uuid IS NOT NULL;
 CREATE TABLE IF NOT EXISTS agents (
 	agent_id TEXT PRIMARY KEY,
 	session_id TEXT,
@@ -334,6 +336,20 @@ CREATE TABLE IF NOT EXISTS turn_durations (
 	seat_dir TEXT
 );
 CREATE INDEX IF NOT EXISTS turn_durations_session_ts ON turn_durations(session_id, ts);
+CREATE TABLE IF NOT EXISTS meter_readings (
+	reading_id TEXT PRIMARY KEY,
+	ts INTEGER,
+	meter TEXT,
+	used_percentage REAL,
+	resets_at INTEGER,
+	account_uuid TEXT,
+	organization_uuid TEXT,
+	rate_limit_tier TEXT,
+	seat_dir TEXT,
+	host TEXT,
+	session_id TEXT
+);
+CREATE INDEX IF NOT EXISTS meter_readings_account_window ON meter_readings(account_uuid, meter, resets_at);
 CREATE TABLE IF NOT EXISTS request_iterations (
 	request_id TEXT NOT NULL,
 	seq INTEGER NOT NULL,
@@ -854,6 +870,7 @@ var pruneTables = []pruneTable{
 		archived: "request_id NOT IN (SELECT request_id FROM requests) OR request_id IN (SELECT request_id FROM requests WHERE ts < ?)",
 	},
 	{name: "turns", verb: "IGNORE", key: []string{"event_id"}, expired: "ts < ?"},
+	{name: "meter_readings", verb: "IGNORE", key: []string{"reading_id"}, expired: "ts < ?"},
 	{name: "events", verb: "IGNORE", key: []string{"event_id"}, expired: "ts < ?"},
 	// A recreated store can reuse fault_id; inArchive checks the entire copy
 	// before deletion, while phase 1 leaves the original archived fact intact.

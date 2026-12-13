@@ -222,7 +222,7 @@ var storeColumns = map[string]string{
 		"commit_branch,test_runner,source,config_dir,seat_dir,result_tokens,result_basis,result_write_micros",
 	"requests": "request_id,session_id,agent_id,prompt_id,ts,model,stop_reason,input_tokens,cache_read_tokens," +
 		"cache_creation_tokens,cache_creation_5m_tokens,cache_creation_1h_tokens,context_tokens,output_tokens," +
-		"calls,pending,source,config_dir,seat_dir,thinking_tokens,api_request_id,cost_usd_micros,cost_source,query_source",
+		"calls,pending,source,config_dir,seat_dir,thinking_tokens,api_request_id,cost_usd_micros,cost_source,query_source,account_uuid",
 	"agents": "agent_id,session_id,agent_type,prompt_id,parent_tool_use_id,started,stopped,transcript_path," +
 		"total_tokens,tool_uses,model,source,config_dir,seat_dir",
 	"agent_turns": "agent_id,seq,session_id,agent_type,prompt_id,started,stopped,start_event_id,stop_event_id",
@@ -244,6 +244,8 @@ var storeColumns = map[string]string{
 	"turn_durations": "entry_id,session_id,agent_id,prompt_id,ts,duration_ms,message_count,background_agents,seat_dir",
 	"request_iterations": "request_id,seq,ts,type,model,input_tokens,cache_read_tokens,cache_creation_tokens," +
 		"cache_creation_5m_tokens,cache_creation_1h_tokens,output_tokens",
+	"meter_readings": "reading_id,ts,meter,used_percentage,resets_at,account_uuid,organization_uuid,rate_limit_tier,seat_dir," +
+		"host,session_id",
 }
 
 // TestOpenFreshStoreCreatesTheVersionOneTables pins the on-disk schema a new
@@ -257,14 +259,14 @@ func TestOpenFreshStoreCreatesTheVersionOneTables(t *testing.T) {
 		}
 	}
 	gotTables := keys(t, store.DB(), "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-	if want := "agent_turns,agents,calls,command_parts,compactions,events,faults,request_iterations,requests,session_costs," +
+	if want := "agent_turns,agents,calls,command_parts,compactions,events,faults,meter_readings,request_iterations,requests,session_costs," +
 		"sessions,stop_hook_runs,stop_hooks,turn_durations,turns"; gotTables != want {
 		t.Errorf("tables = %s, want %s", gotTables, want)
 	}
 	gotIndexes := keys(t, store.DB(),
 		"SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
 	wantIndexes := "calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
-		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
+		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,meter_readings_account_window,requests_account_ts,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
 		"turn_durations_session_ts,turns_session_ts"
 	if gotIndexes != wantIndexes {
 		t.Errorf("indexes = %s, want %s", gotIndexes, wantIndexes)
@@ -632,6 +634,11 @@ func seedEveryTable(t *testing.T, store *Store, tag string, ts int64) {
 		if _, err := tx.InsertTurn(ctx, Turn{EventID: "turn_" + tag, Event: "Stop", TS: ts, SessionID: Ptr("sess_" + tag)}); err != nil {
 			return err
 		}
+		if err := tx.InsertReading(ctx, Reading{
+			TS: ts, Meter: "seven_day", UsedPercentage: 40, ResetsAt: ts + 1, Account: Account{UUID: "acct_" + tag},
+		}); err != nil {
+			return err
+		}
 		for _, statement := range []string{
 			"INSERT OR REPLACE INTO compactions (entry_id, session_id, ts) VALUES ('comp_%[1]s', 'sess_%[1]s', %[2]d)",
 			"INSERT OR REPLACE INTO session_costs (session_id, ts, cost_usd) VALUES ('sess_%[1]s', %[2]d, 0.5)",
@@ -688,14 +695,9 @@ func TestPruneArchivesEveryTableBeforeDeleting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
 	}
-	perTable := map[string]int{
-		"calls": 1, "requests": 1, "turns": 1, "events": 3, "faults": 1, "agents": 1, "agent_turns": 1,
-		"sessions": 1, "command_parts": 1, "compactions": 1, "session_costs": 1, "stop_hooks": 1, "stop_hook_runs": 1,
-		"turn_durations": 1, "request_iterations": 1,
-	}
 	want := 0
 	archive := openArchive(t, store)
-	for table, n := range perTable {
+	for table, n := range seededRowsPerTable {
 		want += n
 		if got := countIn(t, archive, table); got != n {
 			t.Errorf("archive %s holds %d rows, want %d", table, got, n)
@@ -773,7 +775,7 @@ func setPruneAfterArchive(t *testing.T, f func() error) {
 var seededRowsPerTable = map[string]int{
 	"calls": 1, "requests": 1, "turns": 1, "events": 3, "faults": 1, "agents": 1, "agent_turns": 1, "sessions": 1,
 	"command_parts": 1, "compactions": 1, "session_costs": 1, "stop_hooks": 1, "stop_hook_runs": 1, "turn_durations": 1,
-	"request_iterations": 1,
+	"request_iterations": 1, "meter_readings": 1,
 }
 
 // stopPruneBetweenPhases seeds an expired row into every table and runs a
@@ -881,7 +883,7 @@ func TestPruneLeavesAnExpiredRowTheArchiveLacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
 	}
-	if want := 15; int(removed) != want { // the 17 seeded rows less the call and its part
+	if want := 16; int(removed) != want { // the 18 seeded rows less the call and its part
 		t.Errorf("Prune removed %d rows, want %d", removed, want)
 	}
 	archive := openArchive(t, store)
@@ -1045,11 +1047,11 @@ func makeVersionOneStore(t *testing.T, path string) {
 	if err != nil {
 		t.Fatalf("OpenDB: %v", err)
 	}
-	for _, column := range []string{"thinking_tokens", "api_request_id", "cost_usd_micros", "cost_source", "query_source"} {
+	for _, column := range []string{"thinking_tokens", "api_request_id", "cost_usd_micros", "cost_source", "query_source", "account_uuid"} {
 		if got := keys(t, old.DB(), "SELECT name FROM pragma_table_info('requests') WHERE name = '"+column+"'"); got != "" {
-			if column == "api_request_id" {
-				if _, err := old.DB().Exec("DROP INDEX IF EXISTS requests_api_request_id"); err != nil {
-					t.Fatalf("drop requests_api_request_id: %v", err)
+			if index := map[string]string{"api_request_id": "requests_api_request_id", "account_uuid": "requests_account_ts"}[column]; index != "" {
+				if _, err := old.DB().Exec("DROP INDEX IF EXISTS " + index); err != nil {
+					t.Fatalf("drop %s: %v", index, err)
 				}
 			}
 			if _, err := old.DB().Exec("ALTER TABLE requests DROP COLUMN " + column); err != nil {
@@ -1060,6 +1062,7 @@ func makeVersionOneStore(t *testing.T, path string) {
 	for _, statement := range []string{
 		"DROP TABLE IF EXISTS compactions", "DROP TABLE IF EXISTS session_costs", "DROP TABLE IF EXISTS stop_hooks",
 		"DROP TABLE IF EXISTS stop_hook_runs", "DROP TABLE IF EXISTS turn_durations", "DROP INDEX IF EXISTS calls_request",
+		"DROP TABLE IF EXISTS meter_readings",
 		"DROP VIEW IF EXISTS request_cache", "DROP TABLE IF EXISTS request_iterations", "DROP INDEX IF EXISTS requests_session_agent_ts",
 		"DROP INDEX IF EXISTS events_agent_ts", "DROP INDEX IF EXISTS faults_tool_use",
 		"INSERT INTO requests (request_id, session_id, ts, model, output_tokens) VALUES ('msg_old', 'sess_old', 5, 'm', 9)",
@@ -1089,7 +1092,7 @@ func TestOpenCompletesAVersionOneStore(t *testing.T) {
 	gotIndexes := keys(t, store.DB(),
 		"SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
 	wantIndexes := "calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
-		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
+		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,meter_readings_account_window,requests_account_ts,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
 		"turn_durations_session_ts,turns_session_ts"
 	if gotIndexes != wantIndexes {
 		t.Errorf("indexes after the reopen = %s, want %s", gotIndexes, wantIndexes)
@@ -1202,6 +1205,7 @@ func TestPruneAddsMissingColumnsToAnOlderArchive(t *testing.T) {
 		"ALTER TABLE requests DROP COLUMN cost_usd_micros",
 		"ALTER TABLE requests DROP COLUMN cost_source",
 		"ALTER TABLE requests DROP COLUMN query_source",
+		"ALTER TABLE requests DROP COLUMN account_uuid",
 		"PRAGMA user_version=1",
 	} {
 		if _, err := older.Exec(statement); err != nil {

@@ -390,12 +390,12 @@ func TestCallmeterCLIUnreadableTranscriptShowsAQuestionMarkAndOneNote(t *testing
 	}
 }
 
-// allTopics are the 21 report topics: the six ported, the eight of 5-b, the six
-// over the transcript metrics, then cache.
+// allTopics are the 22 report topics: the six ported, the eight of 5-b, the six
+// over the transcript metrics, then cache and meter.
 var allTopics = []string{
 	"files", "writes", "commands", "context", "sequences", "faults",
 	"sessions", "prompts", "effort", "tokens", "agents", "outcomes", "coverage", "events",
-	"compactions", "cost", "hooks", "turns", "resumes", "waiting", "cache",
+	"compactions", "cost", "hooks", "turns", "resumes", "waiting", "cache", "meter",
 }
 
 // seedEverything records something every one of the new topics reports, and an
@@ -466,6 +466,7 @@ func (fixture lab) seedEverything(t *testing.T) {
 		`INSERT INTO turn_durations (entry_id, session_id, prompt_id, ts, duration_ms) VALUES ('td1', 'sess-1', 'p1', {ts}, 4000)`,
 		`INSERT INTO events (event_id, event, ts, session_id, source, detail) VALUES ('rs1', 'SessionStart', {ts}, 'sess-1', 'resume', '{}')`,
 		`INSERT INTO events (event_id, event, ts, session_id, detail) VALUES ('nt1', 'Notification', {ts}, 'sess-1', '{"notification_type":"idle_prompt"}')`,
+		`INSERT INTO meter_readings (reading_id, ts, meter, used_percentage, resets_at, account_uuid) VALUES ('mr1', {ts}, 'five_hour', 10, {ts} + 3600000, 'acct-1')`,
 	} {
 		if _, err := store.DB().ExecContext(ctx, strings.ReplaceAll(statement, "{ts}", fmt.Sprint(ts))); err != nil {
 			t.Fatalf("seed %s: %v", statement, err)
@@ -700,6 +701,7 @@ func TestCallmeterCLIFiltersNarrowEveryTopicOrSayTheyCannot(t *testing.T) {
 		"turns":       {"--agent-type does not apply to turns"},
 		"resumes":     {"--agent-type does not apply to resumes"},
 		"waiting":     {"--agent-type does not apply to waiting"},
+		"meter":       {"--project does not apply to meter", "--agent-type does not apply to meter", "--session does not apply to meter"},
 	}
 	for _, topic := range allTopics {
 		code, stdout, stderr := fixture.run("report", topic, "--since", "7d", "--project", "/work", "--session", "sess-1",
@@ -795,7 +797,7 @@ func TestCallmeterCLIReportWithoutStoreNamesAnUnreadableMissedLog(t *testing.T) 
 
 // TestCallmeterCLIReportIngestsMissedLogBeforeEveryTopic: a missed.log present
 // when a report runs is turned into faults first, so the note counts it on all
-// 21 topics, and the file is consumed.
+// 22 topics, and the file is consumed.
 func TestCallmeterCLIReportIngestsMissedLogBeforeEveryTopic(t *testing.T) {
 	fixture := newLab(t)
 	fixture.seedEverything(t)
