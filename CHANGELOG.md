@@ -2,6 +2,12 @@
 
 Every release of callmeter. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `v<version>`, with a GitHub release carrying the section below and the four platform binaries.
 
+## [Unreleased]
+
+### Fixed
+
+- A prompt the user typed while the chat was busy and then pulled back is no longer counted as a delivered prompt: the next Stop, prompt or SessionEnd hook reads the transcript's queue records and removes its row, so it neither ends a wait nor stands as an unanswered prompt, and the re-sent copy counts once.
+
 ## [0.8.0] — 2026-12-13
 
 ### Added

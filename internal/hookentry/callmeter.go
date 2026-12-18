@@ -188,6 +188,8 @@ type callmeterRun struct {
 	// line, and it writes nothing more.
 	accounted bool
 	gaveUp    bool
+	// withdrawn are the prompts the transcript shows pulled back from the queue (readWithdrawn), dropped from the store in the run's first write.
+	withdrawn []callmeter.WithdrawnPrompt
 }
 
 // AccountedPanic carries a panic after the run's event was accounted for.
@@ -688,6 +690,9 @@ func (run *callmeterRun) record() {
 	if p.SessionID == "" {
 		run.fault(callmeter.StagePayload, p.ToolUseID, fmt.Errorf("%s payload carries no session_id", faultEventName(p.HookEventName)))
 		return
+	}
+	if p.HookEventName == "UserPromptSubmit" || p.HookEventName == eventStop || p.HookEventName == callmeter.EventSessionEnd {
+		run.readWithdrawn()
 	}
 	switch p.HookEventName {
 	case "PreToolUse":
@@ -1714,6 +1719,11 @@ func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) {
 	err := run.store.BatchHeld(run.ctx, func() { hold, held = run.state.hold(), true }, func(tx *callmeter.Tx) error {
 		if fn != nil {
 			if err := fn(tx); err != nil {
+				return err
+			}
+		}
+		if len(run.withdrawn) > 0 {
+			if err := tx.DropWithdrawnPrompts(run.ctx, run.payload.SessionID, run.withdrawn); err != nil {
 				return err
 			}
 		}
