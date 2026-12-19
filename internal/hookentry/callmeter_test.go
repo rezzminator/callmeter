@@ -4178,3 +4178,44 @@ func TestCallmeterLedgerIngestOnABusyStoreIsAWarningNotAnUnparsablePayload(t *te
 		t.Errorf("errors.jsonl: stat error %v, want none written", err)
 	}
 }
+
+// TestCallmeterDropsAPromptTheUserPulledBackFromTheQueue: a prompt typed over a
+// running turn is recorded when it is typed; the transcript's popAll of the
+// same words says the user took it back, and the next settling or prompt hook
+// removes its row, so the re-sent copy is the one prompt, while a prompt the
+// queue delivered (remove) stays.
+func TestCallmeterDropsAPromptTheUserPulledBackFromTheQueue(t *testing.T) {
+	const words = "rename the widget" // 17 bytes
+	const at = 1790125140000          // 2026-09-23T00:59:00Z
+	stamp := func(ms int64) string { return time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z") }
+	queue := func(operation string, ms int64) string {
+		return fmt.Sprintf(`{"type":"queue-operation","operation":%q,"timestamp":%q,"content":%q}`+"\n", operation, stamp(ms), words)
+	}
+	prompts := func(lab *callmeterLab) string {
+		return fmt.Sprint(lab.row("SELECT group_concat(ts) AS ts FROM (SELECT ts FROM events WHERE event = 'UserPromptSubmit' ORDER BY ts)")["ts"])
+	}
+	for _, tc := range []struct {
+		name, ending, want string
+	}{
+		{"pulled back then re-sent", queue("popAll", at+1600), fmt.Sprint(at + 60000)},
+		{"delivered", queue("remove", at+1600), fmt.Sprint(at, ",", at+60000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lab := newCallmeterLab(t)
+			main := lab.transcript(cmSessionA)
+			submit := func(ms int64) {
+				lab.feedAt(ms, hookPayload(t, "UserPromptSubmit", map[string]any{"transcript_path": main, "prompt": words}))
+			}
+			lab.write(main, []byte(queue("enqueue", at+500)))
+			submit(at) // hook stamped just before the enqueue record
+			if got := prompts(lab); got != fmt.Sprint(at) {
+				t.Fatalf("prompt rows before the queue is read = %q, want %d", got, at)
+			}
+			lab.write(main, []byte(queue("enqueue", at+500)+tc.ending+queue("enqueue", at+60500)))
+			submit(at + 60000) // the re-sent copy
+			if got := prompts(lab); got != tc.want {
+				t.Errorf("prompt rows in %s = %q, want %q", main, got, tc.want)
+			}
+		})
+	}
+}

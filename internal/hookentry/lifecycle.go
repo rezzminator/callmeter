@@ -217,6 +217,28 @@ func (run *callmeterRun) recoverTurnEnd() {
 	})
 }
 
+// readWithdrawn reads the prompts the user queued over a running turn and then
+// pulled back: their UserPromptSubmit rows were written when they were typed,
+// before the queue held them, and the transcript is the only record that they
+// never reached the model. Each hook that settles or starts a turn drops them
+// (callmeter.DropWithdrawnPrompts, in the run's first write). A transcript that
+// is not there is no fault, as at recoverTurnEnd.
+func (run *callmeterRun) readWithdrawn() {
+	path := run.payload.TranscriptPath
+	if path == "" {
+		return
+	}
+	if info, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
+		return
+	}
+	withdrawn, err := callmeter.ReadWithdrawnPrompts(path)
+	if err != nil {
+		run.fault(callmeter.StageTranscript, "", err)
+		return
+	}
+	run.withdrawn = withdrawn
+}
+
 // sanitizedList is a payload list as stored; absent or null is NULL, and one
 // that does not sanitize is a payload fault and NULL.
 func (run *callmeterRun) sanitizedList(name string, raw json.RawMessage) *string {
