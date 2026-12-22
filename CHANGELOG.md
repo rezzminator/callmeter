@@ -2,6 +2,12 @@
 
 Every release of callmeter. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `v<version>`, with a GitHub release carrying the section below and the four platform binaries.
 
+## [0.8.2] — 2026-12-22
+
+### Fixed
+
+- The leak check reads and skips the shared terms file's `!identity` lines instead of refusing them as an unknown directive, so the scan runs with that file.
+
 ## [0.8.1] — 2026-12-19
 
 ### Fixed
