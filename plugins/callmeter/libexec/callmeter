@@ -1,5 +1,5 @@
 #!/bin/sh
-# callmeter: the plugin's one entry point. Every hook and the report skill run
+# callmeter: the plugin's one entry point. Every hook and the report and weekly-limit skills run
 # this POSIX sh script; it finds the callmeter binary for this plugin version,
 # downloads and checksum-verifies it on first use, and runs it with its own
 # arguments and untouched stdin.

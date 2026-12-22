@@ -350,6 +350,27 @@ CREATE TABLE IF NOT EXISTS meter_readings (
 	session_id TEXT
 );
 CREATE INDEX IF NOT EXISTS meter_readings_account_window ON meter_readings(account_uuid, meter, resets_at);
+CREATE TABLE IF NOT EXISTS unhooked_requests (
+	request_id TEXT PRIMARY KEY,
+	session_id TEXT,
+	ts INTEGER,
+	model TEXT,
+	input_tokens INTEGER,
+	cache_read_tokens INTEGER,
+	cache_creation_tokens INTEGER,
+	cache_creation_5m_tokens INTEGER,
+	cache_creation_1h_tokens INTEGER,
+	output_tokens INTEGER,
+	account_uuid TEXT,
+	home_dir TEXT,
+	api_request_id TEXT
+);
+CREATE INDEX IF NOT EXISTS unhooked_requests_api_request_id ON unhooked_requests(api_request_id);
+CREATE TABLE IF NOT EXISTS unhooked_files (
+	path TEXT PRIMARY KEY,
+	ts INTEGER,
+	size INTEGER
+);
 CREATE TABLE IF NOT EXISTS request_iterations (
 	request_id TEXT NOT NULL,
 	seq INTEGER NOT NULL,
@@ -871,6 +892,8 @@ var pruneTables = []pruneTable{
 	},
 	{name: "turns", verb: "IGNORE", key: []string{"event_id"}, expired: "ts < ?"},
 	{name: "meter_readings", verb: "IGNORE", key: []string{"reading_id"}, expired: "ts < ?"},
+	{name: "unhooked_requests", verb: "REPLACE", key: []string{"request_id"}, expired: "ts < ?"},
+	{name: "unhooked_files", verb: "REPLACE", key: []string{"path"}, expired: "ts < ?"},
 	{name: "events", verb: "IGNORE", key: []string{"event_id"}, expired: "ts < ?"},
 	// A recreated store can reuse fault_id; inArchive checks the entire copy
 	// before deletion, while phase 1 leaves the original archived fact intact.
@@ -1051,8 +1074,8 @@ var pruneAfterArchive func() error
 
 // Prune removes every row older than before from the store and keeps its copy
 // in archive.db beside the store (see archiveTables): calls, requests, turns,
-// events, faults, compactions, stop_hooks, stop_hook_runs and turn_durations by
-// ts; session_costs by the ts of its snapshot; agents and agent_turns by
+// events, faults, compactions, stop_hooks, stop_hook_runs, turn_durations,
+// meter_readings, unhooked_requests and unhooked_files by ts; session_costs by the ts of its snapshot; agents and agent_turns by
 // COALESCE(stopped, started); sessions by last_ts; every request_iterations
 // row whose request is gone, and then every command_parts row whose call is
 // gone. It returns how many store rows went.

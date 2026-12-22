@@ -92,7 +92,10 @@ var events = map[string]event{
 	"missed-ingest-failed":    {Warn, "the missed.log lines wait for the next run; see the store line"},
 	"missed-count-failed":     {Warn, "see the store line"},
 	"config-failed":           {Warn, "correct or remove config.json under CALLMETER_HOME; reports refuse to run until then"},
-	"config-env-invalid":      {Warn, "set CALLMETER_RETENTION_DAYS to an integer from 0 to 36500, or unset it"},
+	"config-env-invalid":      {Warn, envFix},
+	"import-failed":           {Warn, "nothing was imported: fix what the msg names and run `callmeter import-readings` again"},
+	"host-unread":             {Warn, "a machine named for the weekly-limit report did not answer; the report names it and its figures read low"},
+	"unhooked-failed":         {Warn, "the homes the hooks do not cover were not read; the next weekly-limit report reads them again"},
 	"report-failed":           {Warn, "the msg names the cause; rerun the report once it is fixed"},
 	"parse-failed":            {Warn, "the msg names the cause; the next report parses again"},
 	"price-failed":            {Warn, "the msg names the cause; the next report prices again"},
@@ -472,6 +475,10 @@ func storeLine(home string, homeErr error) Line {
 	return Line{Status: OK, Check: "store", Text: db + " readable and writable" + size}
 }
 
+// envFix is the fix of an option variable a report refused.
+const envFix = "set " + paths.EnvRetentionDays + " to an integer from 0 to 36500, " + paths.EnvHosts + " and " +
+	paths.EnvUnhookedRoots + " to a JSON array of strings, or unset the one named"
+
 // configLine is the config check: the settings file and option variable a
 // report runs under (config.Resolve).
 func configLine(home string, homeErr error, getenv paths.Getenv) Line {
@@ -484,7 +491,7 @@ func configLine(home string, homeErr error, getenv paths.Getenv) Line {
 	case err != nil:
 		return Line{Warn, "config", err.Error(), "correct or remove " + path + "; reports refuse to run until then"}
 	case envErr != nil:
-		return Line{Warn, "config", envErr.Error() + "; every row is kept", "set " + paths.EnvRetentionDays + " to an integer from 0 to 36500, or unset it"}
+		return Line{Warn, "config", envErr.Error(), envFix}
 	case cfg.RetentionDays == 0:
 		return Line{Status: OK, Check: "config", Text: "every row kept (retention_days unset or 0)"}
 	}

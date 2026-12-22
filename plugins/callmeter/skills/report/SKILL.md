@@ -9,12 +9,12 @@ allowed-tools: Bash
 
 Show one callmeter report over the local store the hooks fill.
 
-The topics are `files`, `writes`, `commands`, `context`, `sequences`, `faults`, `sessions`, `prompts`, `effort`, `tokens`, `agents`, `outcomes`, `coverage`, `events`, `compactions`, `cost`, `hooks`, `turns`, `resumes`, `waiting`, `cache` and `meter`. The flags are `--since D` (a duration such as `7d` or `24h`, or a date such as `2026-09-01`), `--project P`, `--agent-type T`, `--session S`, `--limit N`, `--view V` (`cost` only: `chat`, `agent` or `call`) and `--json`.
+The topics are `files`, `writes`, `commands`, `context`, `sequences`, `faults`, `sessions`, `prompts`, `effort`, `tokens`, `agents`, `outcomes`, `coverage`, `events`, `compactions`, `cost`, `hooks`, `turns`, `resumes`, `waiting`, `cache`, `meter` and `weekly-limit` (which has its own command, `/callmeter:weekly-limit`). The flags are `--since D` (a duration such as `7d` or `24h`, or a date such as `2026-09-01`), `--project P`, `--agent-type T`, `--session S`, `--limit N`, `--view V` (`cost` only: `chat`, `agent` or `call`) and `--json`.
 
 ## Steps
 
 1. The user's arguments are: `$ARGUMENTS`
-2. With no argument, list the 22 topics above with their flags and run nothing.
+2. With no argument, list the 23 topics above with their flags and run nothing.
 3. Arguments that open with no topic are a question: load `/callmeter:callmeter`, which reads the store directly, and answer it there; run nothing here.
 4. Otherwise run this with the Bash tool, the arguments passed through as given:
 

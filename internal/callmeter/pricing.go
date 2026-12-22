@@ -8,7 +8,8 @@ import (
 
 // The price table below is Anthropic's published list in USD per million
 // tokens, as fetched 2026-10-08 (https://platform.claude.com/docs/en/about-claude/pricing.md;
-// claude-fable-5-2 from the same page as fetched 2026-11-10),
+// claude-fable-5-2 from the same page as fetched 2026-11-10, claude-opus-5-6
+// and claude-sonnet-5-6 as fetched 2026-12-22),
 // and the OpenAI list of the models a Claude Code session can reach through a
 // gateway. It prices a request whose cost Claude Code's own ledger did not give
 // (cost_source 'table'): the request's own usage only, so a server-tool fee
@@ -68,11 +69,13 @@ var priceTable = []priceRow{
 	{"claude-opus-4-8", rates{5, 25, 0.5, 6.25, 10}, nil},
 	{"claude-opus-5", rates{5, 25, 0.5, 6.25, 10}, nil},
 	{"claude-opus-5-5", rates{4, 20, 0.2, 5, 8}, nil},
+	{"claude-opus-5-6", rates{4, 20, 0.2, 5, 8}, nil},
 	{"claude-sonnet-4", rates{3, 15, 0.3, 3.75, 6}, nil},
 	{"claude-sonnet-4-5", rates{3, 15, 0.3, 3.75, 6}, nil},
 	{"claude-sonnet-4-6", rates{3, 15, 0.3, 3.75, 6}, nil},
 	{"claude-sonnet-5", rates{2, 10, 0.2, 2.5, 4}, nil},
 	{"claude-sonnet-5-5", rates{2, 10, 0.1, 2.5, 4}, nil},
+	{"claude-sonnet-5-6", rates{2, 10, 0.1, 2.5, 4}, nil},
 	openAIRow("gpt-5.6-luna", 0.2, 1.2, 0.02, 0.4, 1.8, 0.04),
 	openAIRow("gpt-5.6-sol", 4, 20, 0.4, 8, 30, 0.8),
 	openAIRow("gpt-5.6-terra", 2, 12, 0.2, 4, 18, 0.4),

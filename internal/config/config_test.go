@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -58,17 +59,20 @@ func TestLoadReadsRetentionDays(t *testing.T) {
 // naming the file, never the defaults: a typo must not read as "keep forever".
 func TestLoadRefusesAFileItCannotTrust(t *testing.T) {
 	for name, c := range map[string]struct{ json, want string }{
-		"empty":            {"", "is empty"},
-		"blank":            {" \n\t", "is empty"},
-		"not json":         {"retention_days = 90", "invalid character"},
-		"an array":         {"[90]", "cannot unmarshal array"},
-		"a string":         {`{"retention_days": "90"}`, "cannot unmarshal string"},
-		"a fraction":       {`{"retention_days": 30.5}`, "cannot unmarshal number 30.5"},
-		"unknown key":      {`{"retention_day": 90}`, `unknown field "retention_day"`},
-		"negative":         {`{"retention_days": -1}`, "outside 0 (keep forever) to 36500"},
-		"too long":         {`{"retention_days": 36501}`, "outside 0 (keep forever) to 36500"},
-		"trailing value":   {`{"retention_days": 90} {"retention_days": 1}`, "more than one JSON value"},
-		"trailing garbage": {`{"retention_days": 90} x`, "more than one JSON value"},
+		"empty":                    {"", "is empty"},
+		"blank":                    {" \n\t", "is empty"},
+		"not json":                 {"retention_days = 90", "invalid character"},
+		"an array":                 {"[90]", "cannot unmarshal array"},
+		"a string":                 {`{"retention_days": "90"}`, "cannot unmarshal string"},
+		"a fraction":               {`{"retention_days": 30.5}`, "cannot unmarshal number 30.5"},
+		"unknown key":              {`{"retention_day": 90}`, `unknown field "retention_day"`},
+		"negative":                 {`{"retention_days": -1}`, "outside 0 (keep forever) to 36500"},
+		"too long":                 {`{"retention_days": 36501}`, "outside 0 (keep forever) to 36500"},
+		"trailing value":           {`{"retention_days": 90} {"retention_days": 1}`, "more than one JSON value"},
+		"a host that is an option": {`{"hosts": ["-oProxyCommand=x"]}`, `"-oProxyCommand=x" is not an ssh host name`},
+		"a host a shell reads":     {`{"hosts": ["box;id"]}`, `"box;id" is not an ssh host name`},
+		"a relative root":          {`{"unhooked_roots": ["sandboxes"]}`, `"sandboxes" is not an absolute path`},
+		"trailing garbage":         {`{"retention_days": 90} x`, "more than one JSON value"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := writeConfig(t, c.json)
@@ -158,5 +162,40 @@ func TestResolveKeepsAnUntrustedFileAnError(t *testing.T) {
 	path := writeConfig(t, `{"retention_day": 90}`)
 	if _, _, err := Resolve(path, envOf("30", true)); err == nil || !strings.Contains(err.Error(), path) {
 		t.Fatalf("Resolve over a misspelled file = %v, want an error naming %s", err, path)
+	}
+}
+
+// TestResolveListOptions: the hosts and unhooked_roots options take their
+// variables over the file, in the file's own grammar, and one bad variable
+// costs its option alone.
+func TestResolveListOptions(t *testing.T) {
+	const file = `{"retention_days": 9, "hosts": ["filed"], "unhooked_roots": ["/filed"]}`
+	for name, c := range map[string]struct {
+		hosts, roots string // the variables; "" is unset
+		want         Config
+		envErr       string
+	}{
+		"the file alone":     {"", " ", Config{9, []string{"filed"}, []string{"/filed"}}, ""},
+		"variables over it":  {`["one","two"]`, `["/r"]`, Config{9, []string{"one", "two"}, []string{"/r"}}, ""},
+		"an empty list":      {`[]`, "", Config{9, []string{}, []string{"/filed"}}, ""},
+		"a bare word":        {"one", "", Config{9, nil, []string{"/filed"}}, `CALLMETER_HOSTS "one": invalid character 'o' looking for beginning of value; using the default, this machine alone`},
+		"null":               {"null", "", Config{9, nil, []string{"/filed"}}, `CALLMETER_HOSTS "null": want a JSON array of strings; using the default, this machine alone`},
+		"a relative root":    {"", `["r"]`, Config{9, []string{"filed"}, nil}, `CALLMETER_UNHOOKED_ROOTS "[\"r\"]": unhooked_roots: "r" is not an absolute path; using the default, no added root`},
+		"a host with spaces": {`["a b"]`, "", Config{9, nil, []string{"/filed"}}, `CALLMETER_HOSTS "[\"a b\"]": hosts: "a b" is not an ssh host name; using the default, this machine alone`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := map[string]string{paths.EnvHosts: c.hosts, paths.EnvUnhookedRoots: c.roots}
+			got, envErr, err := Resolve(writeConfig(t, file), func(name string) string { return env[name] })
+			if err != nil || !reflect.DeepEqual(got, c.want) {
+				t.Errorf("Resolve = %+v, %v; want %+v", got, err, c.want)
+			}
+			text := ""
+			if envErr != nil {
+				text = envErr.Error()
+			}
+			if text != c.envErr {
+				t.Errorf("env error = %q, want %q", text, c.envErr)
+			}
+		})
 	}
 }

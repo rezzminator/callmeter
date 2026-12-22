@@ -27,11 +27,15 @@ import (
 )
 
 // Usage is the report action's usage text.
-const Usage = `usage: callmeter report {files|writes|commands|context|sequences|faults|sessions|prompts|effort|tokens|agents|outcomes|coverage|events|compactions|cost|hooks|turns|resumes|waiting|cache|meter} [--since D] [--project P]
+const Usage = `usage: callmeter report {files|writes|commands|context|sequences|faults|sessions|prompts|effort|tokens|agents|outcomes|coverage|events|compactions|cost|hooks|turns|resumes|waiting|cache|meter|weekly-limit} [--since D] [--project P]
                        [--agent-type T] [--session S] [--limit N] [--view V] [--json]
   --since D         a duration (7d, 24h) or a date (2026-09-01); default: the whole store, or with retention_days set in config.json its retention window, which also floors it
   --view V          cost only: chat (default), agent or call
-  --json            one JSON object on stdout instead of the text table`
+  --json            one JSON object on stdout instead of the text table
+  weekly-limit [HOST ...] [--from FILE] [--export]
+                    HOST: another machine to count, by its ssh name, beside those in config.json's hosts; --since defaults to 10 weeks
+  --from FILE       weekly-limit only: count another machine's saved export; repeatable
+  --export          weekly-limit only: print this machine's usage for another one's report instead of the table`
 
 type topicFunc func(context.Context, *callmeter.Store, report.Filter, report.NameOf) (*report.Table, error)
 
@@ -42,6 +46,7 @@ var topics = map[string]topicFunc{
 	"agents": report.Agents, "outcomes": report.Outcomes, "coverage": report.Coverage, "events": report.Events,
 	"compactions": report.Compactions, "cost": report.Cost, "hooks": report.Hooks, "turns": report.Turns,
 	"resumes": report.Resumes, "waiting": report.Waiting, "cache": report.Cache, "meter": report.Meter,
+	weeklyTopic: report.WeeklyLimit,
 }
 
 // CLI is `callmeter {args}` for the report action: the reports over the call
@@ -64,7 +69,8 @@ type flagValues struct {
 	since, project, agentType, session string
 	limit                              int
 	view                               string
-	json                               bool
+	json, export                       bool
+	from                               []string
 }
 
 func newFlags(name string, stderr io.Writer) (*flag.FlagSet, *flagValues) {
@@ -79,6 +85,11 @@ func newFlags(name string, stderr io.Writer) (*flag.FlagSet, *flagValues) {
 	flags.IntVar(&values.limit, "limit", report.DefaultLimit, "rows per table")
 	flags.StringVar(&values.view, "view", "", "cost only: chat (default), agent or call")
 	flags.BoolVar(&values.json, "json", false, "one JSON object on stdout instead of the text table")
+	flags.BoolVar(&values.export, "export", false, "weekly-limit only: print this machine's usage for another one's report")
+	flags.Func("from", "weekly-limit only: count another machine's saved export; repeatable", func(path string) error {
+		values.from = append(values.from, path)
+		return nil
+	})
 	return flags, values
 }
 
@@ -144,13 +155,20 @@ func reportAction(
 		return code
 	}
 	var topic topicFunc
-	if len(positional) == 1 {
+	if len(positional) == 1 || (len(positional) > 1 && positional[0] == weeklyTopic) {
 		topic = topics[positional[0]]
 	}
 	if topic == nil {
 		fmt.Fprintf(stderr, "callmeter report: want one topic, got %q\n", positional)
 		flags.Usage()
 		pluginLog(stderr, getenv, "info", "usage-refused", "internal/callmeter/command/command.go#reportAction", "report requires one known topic")
+		return 2
+	}
+	weekly := positional[0] == weeklyTopic
+	if err := weeklyFlags(weekly, positional[1:], values); err != nil {
+		fmt.Fprintf(stderr, "callmeter report: %v\n", err)
+		flags.Usage()
+		pluginLog(stderr, getenv, "info", "usage-refused", "internal/callmeter/command/command.go#reportAction", "invalid weekly-limit flags or hosts")
 		return 2
 	}
 	now := clock.Real.Now()
@@ -180,7 +198,7 @@ func reportAction(
 	}
 	if envErr != nil {
 		// A bad variable never stops the report: the default (keep every row) stands.
-		fmt.Fprintf(stderr, "callmeter: %v; using the default, keeping every row\n", envErr)
+		fmt.Fprintf(stderr, "callmeter: %v\n", envErr)
 		pluginLog(stderr, getenv, "error", "config-env-invalid", "internal/callmeter/command/command.go#reportAction", envErr.Error())
 	}
 	before := filter.Since
@@ -188,10 +206,19 @@ func reportAction(
 	if !before.IsZero() && !before.Equal(filter.Since) {
 		pluginLog(stderr, getenv, "info", "retention-clamped", "internal/callmeter/command/command.go#windowSince", "report window clamped to configured retention")
 	}
+	if weekly {
+		filter.Since = weeklySince(filter.Since, now)
+	}
 	path := paths.Store(home)
 	// No plugin log directory: logging is off, so no missed.log can exist to count or ingest.
 	missed := paths.Missed(paths.LogDir(getenv))
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+	// Another machine's use is reported all the same: the open then makes the store.
+	others := weekly && !values.export && len(cfg.Hosts)+len(positional[1:])+len(values.from) > 0
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) && !others {
+		if values.export {
+			fmt.Fprintf(stderr, "callmeter: no store at %s: nothing recorded yet\n", path)
+			return 1
+		}
 		// No store to ingest into: the lines still waiting in missed.log and its
 		// claims are lost events, counted read-only and named as a failure.
 		counts := map[string]int{}
@@ -250,8 +277,18 @@ func reportAction(
 	// Sessions gone quiet are settled from their transcripts before the topic
 	// reads the store: a call a killed session left in flight, a request no
 	// hook swept.
-	recovered, err := db.RecoverQuiet(ctx, now, quiet)
-	if err != nil {
+	recoverCtx, cancel := ctx, context.CancelFunc(func() {})
+	if weekly {
+		recoverCtx, cancel = context.WithTimeout(ctx, recoverBudget)
+	}
+	recovered, err := db.RecoverQuiet(recoverCtx, now, quiet)
+	stopped := recoverCtx.Err() != nil && ctx.Err() == nil
+	cancel()
+	if stopped {
+		// The next report goes on from here; what is still pending is counted as a gap.
+		recovered.Skipped = nil
+		upkeep = append(upkeep, noteRecoverStopped)
+	} else if err != nil {
 		fmt.Fprintf(stderr, "callmeter: recover quiet sessions: %v\n", err)
 		pluginLog(stderr, getenv, "warning", "recover-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
 		upkeep = append(upkeep, noteRecoverFailed)
@@ -261,7 +298,10 @@ func reportAction(
 		fmt.Fprintf(stderr, "callmeter: recover quiet sessions: skipped: %v\n", skipped)
 		pluginLogRow(stderr, getenv, skippedRow(skipped))
 	}
-	if _, err := report.EnsureParsed(ctx, db, getenv("HOME"), nil); err != nil {
+	// weekly-limit reads no command: it leaves the parse, slow over a store no
+	// report has read yet, to the next topic that does.
+	if weekly {
+	} else if _, err := report.EnsureParsed(ctx, db, getenv("HOME"), nil); err != nil {
 		fmt.Fprintf(stderr, "callmeter: parse commands: %v\n", err)
 		pluginLog(stderr, getenv, "error", "parse-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
 		upkeep = append(upkeep, noteParseFailed)
@@ -276,6 +316,30 @@ func reportAction(
 	filter.Ledger = ingestLedger(ctx, db, getenv, now, stderr)
 	// An own seat that cannot be resolved stays empty: coverage names it in a note.
 	filter.OwnSeat, _ = paths.SeatDir(getenv)
+	if weekly {
+		usage, err := localUsage(ctx, db, cfg, filter.Since, getenv, stderr)
+		if err == nil {
+			for _, note := range upkeep {
+				usage.Gaps = append(usage.Gaps, report.Gap{Text: note, Low: slices.Contains(lowNotes, note)})
+			}
+			for _, note := range recovery {
+				usage.Gaps = append(usage.Gaps, report.Gap{Text: note, Low: true})
+			}
+			if values.export {
+				err = usage.Export(stdout)
+			}
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "callmeter: report %s: %v\n", positional[0], err)
+			pluginLog(stderr, getenv, "error", "report-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+			return 1
+		}
+		if values.export {
+			return 0
+		}
+		upkeep, recovery = nil, nil // named in the usage's gaps
+		filter.WeeklyLimit = gatherUsage(ctx, usage, append(cfg.Hosts, positional[1:]...), values.from, filter.Since, now, getenv, stderr)
+	}
 	table, err := topic(ctx, db, filter, names.nameOf)
 	if err == nil {
 		table.Notes = append(table.Notes, report.InapplicableNotes(positional[0], filter)...)
@@ -314,6 +378,7 @@ const (
 	noteMissedUnreadable  = "missed.log could not be read: events it holds are not counted"
 	noteMissedNotIngested = "missed.log not ingested: unrecorded event counts may be low"
 	notePruneFailed       = "prune failed: rows past retention kept"
+	noteRecoverStopped    = "quiet chats not all recovered in the time given: run the topic again to settle more of them"
 	noteRecoverFailed     = "quiet sessions not recovered: calls and requests they left open stay as their hooks wrote them"
 	noteParseFailed       = "commands not parsed: command, file and write counts may be low"
 	notePriceFailed       = "prices not refreshed: requests priced since the last report show no cost"
@@ -335,6 +400,10 @@ func ingestLedger(ctx context.Context, db *callmeter.Store, getenv paths.Getenv,
 	}
 	return &summary
 }
+
+// lowNotes are the upkeep notes of a step whose failure can leave requests or
+// their dollars out of the store.
+var lowNotes = []string{noteMissedUnreadable, noteMissedNotIngested, noteRecoverStopped, noteRecoverFailed, notePriceFailed}
 
 // recoveryNotes summarizes skipped transcripts without exposing paths or OS
 // errors, counting a transcript skipped by more than one read once.
@@ -418,6 +487,26 @@ func printNoStore(stdout io.Writer, asJSON bool, topic, path string, notes []str
 		Rows    [][]string `json:"rows"`
 		Notes   []string   `json:"notes"`
 	}{topic, "absent", path, []string{}, [][]string{}, notes})
+}
+
+// weeklyFlags refuses the weekly-limit topic's own flags on another topic, a
+// word that is no host name, and an export of other machines' usage.
+func weeklyFlags(weekly bool, hosts []string, values *flagValues) error {
+	if !weekly {
+		if values.export || len(values.from) > 0 {
+			return errors.New("--export and --from belong to weekly-limit alone")
+		}
+		return nil
+	}
+	if values.export && (len(hosts) > 0 || len(values.from) > 0 || values.json) {
+		return errors.New("--export prints this machine's usage alone: give it no host, --from or --json")
+	}
+	for _, host := range hosts {
+		if err := config.ValidHost(host); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // buildFilter turns the flags into a report.Filter: --since a time or, unset,

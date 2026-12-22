@@ -246,6 +246,9 @@ var storeColumns = map[string]string{
 		"cache_creation_5m_tokens,cache_creation_1h_tokens,output_tokens",
 	"meter_readings": "reading_id,ts,meter,used_percentage,resets_at,account_uuid,organization_uuid,rate_limit_tier,seat_dir," +
 		"host,session_id",
+	"unhooked_requests": "request_id,session_id,ts,model,input_tokens,cache_read_tokens,cache_creation_tokens," +
+		"cache_creation_5m_tokens,cache_creation_1h_tokens,output_tokens,account_uuid,home_dir,api_request_id",
+	"unhooked_files": "path,ts,size",
 }
 
 // TestOpenFreshStoreCreatesTheVersionOneTables pins the on-disk schema a new
@@ -260,14 +263,14 @@ func TestOpenFreshStoreCreatesTheVersionOneTables(t *testing.T) {
 	}
 	gotTables := keys(t, store.DB(), "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
 	if want := "agent_turns,agents,calls,command_parts,compactions,events,faults,meter_readings,request_iterations,requests,session_costs," +
-		"sessions,stop_hook_runs,stop_hooks,turn_durations,turns"; gotTables != want {
+		"sessions,stop_hook_runs,stop_hooks,turn_durations,turns,unhooked_files,unhooked_requests"; gotTables != want {
 		t.Errorf("tables = %s, want %s", gotTables, want)
 	}
 	gotIndexes := keys(t, store.DB(),
 		"SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
 	wantIndexes := "calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
 		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,meter_readings_account_window,requests_account_ts,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
-		"turn_durations_session_ts,turns_session_ts"
+		"turn_durations_session_ts,turns_session_ts,unhooked_requests_api_request_id"
 	if gotIndexes != wantIndexes {
 		t.Errorf("indexes = %s, want %s", gotIndexes, wantIndexes)
 	}
@@ -634,7 +637,7 @@ func seedEveryTable(t *testing.T, store *Store, tag string, ts int64) {
 		if _, err := tx.InsertTurn(ctx, Turn{EventID: "turn_" + tag, Event: "Stop", TS: ts, SessionID: Ptr("sess_" + tag)}); err != nil {
 			return err
 		}
-		if err := tx.InsertReading(ctx, Reading{
+		if _, err := tx.InsertReading(ctx, Reading{
 			TS: ts, Meter: "seven_day", UsedPercentage: 40, ResetsAt: ts + 1, Account: Account{UUID: "acct_" + tag},
 		}); err != nil {
 			return err
@@ -645,6 +648,8 @@ func seedEveryTable(t *testing.T, store *Store, tag string, ts int64) {
 			"INSERT OR REPLACE INTO stop_hooks (entry_id, session_id, ts) VALUES ('stop_%[1]s', 'sess_%[1]s', %[2]d)",
 			"INSERT OR REPLACE INTO stop_hook_runs (entry_id, seq, ts, name) VALUES ('stop_%[1]s', 0, %[2]d, 'hook')",
 			"INSERT OR REPLACE INTO turn_durations (entry_id, session_id, ts) VALUES ('dur_%[1]s', 'sess_%[1]s', %[2]d)",
+			"INSERT OR REPLACE INTO unhooked_requests (request_id, ts) VALUES ('unh_%[1]s', %[2]d)",
+			"INSERT OR REPLACE INTO unhooked_files (path, ts, size) VALUES ('/unh/%[1]s.jsonl', %[2]d, 1)",
 		} {
 			if _, err := tx.tx.ExecContext(ctx, fmt.Sprintf(statement, tag, ts)); err != nil {
 				return err
@@ -775,7 +780,7 @@ func setPruneAfterArchive(t *testing.T, f func() error) {
 var seededRowsPerTable = map[string]int{
 	"calls": 1, "requests": 1, "turns": 1, "events": 3, "faults": 1, "agents": 1, "agent_turns": 1, "sessions": 1,
 	"command_parts": 1, "compactions": 1, "session_costs": 1, "stop_hooks": 1, "stop_hook_runs": 1, "turn_durations": 1,
-	"request_iterations": 1, "meter_readings": 1,
+	"request_iterations": 1, "meter_readings": 1, "unhooked_requests": 1, "unhooked_files": 1,
 }
 
 // stopPruneBetweenPhases seeds an expired row into every table and runs a
@@ -883,7 +888,7 @@ func TestPruneLeavesAnExpiredRowTheArchiveLacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
 	}
-	if want := 16; int(removed) != want { // the 18 seeded rows less the call and its part
+	if want := 18; int(removed) != want { // the 20 seeded rows less the call and its part
 		t.Errorf("Prune removed %d rows, want %d", removed, want)
 	}
 	archive := openArchive(t, store)
@@ -1062,7 +1067,7 @@ func makeVersionOneStore(t *testing.T, path string) {
 	for _, statement := range []string{
 		"DROP TABLE IF EXISTS compactions", "DROP TABLE IF EXISTS session_costs", "DROP TABLE IF EXISTS stop_hooks",
 		"DROP TABLE IF EXISTS stop_hook_runs", "DROP TABLE IF EXISTS turn_durations", "DROP INDEX IF EXISTS calls_request",
-		"DROP TABLE IF EXISTS meter_readings",
+		"DROP TABLE IF EXISTS meter_readings", "DROP TABLE IF EXISTS unhooked_requests", "DROP TABLE IF EXISTS unhooked_files",
 		"DROP VIEW IF EXISTS request_cache", "DROP TABLE IF EXISTS request_iterations", "DROP INDEX IF EXISTS requests_session_agent_ts",
 		"DROP INDEX IF EXISTS events_agent_ts", "DROP INDEX IF EXISTS faults_tool_use",
 		"INSERT INTO requests (request_id, session_id, ts, model, output_tokens) VALUES ('msg_old', 'sess_old', 5, 'm', 9)",
@@ -1093,7 +1098,7 @@ func TestOpenCompletesAVersionOneStore(t *testing.T) {
 		"SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
 	wantIndexes := "calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
 		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,meter_readings_account_window,requests_account_ts,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
-		"turn_durations_session_ts,turns_session_ts"
+		"turn_durations_session_ts,turns_session_ts,unhooked_requests_api_request_id"
 	if gotIndexes != wantIndexes {
 		t.Errorf("indexes after the reopen = %s, want %s", gotIndexes, wantIndexes)
 	}

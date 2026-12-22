@@ -125,6 +125,7 @@ Point the plugin's wrapper at your build with `CALLMETER_BIN=/path/to/callmeter`
 | `waiting` | time spent waiting on you: idle prompts and permission prompts, total, median and longest |
 | `cache` | prompt-cache hits, partial hits and misses per main chat and sub-agent and per cache TTL, with the cause the store proves (expired, compacted, model changed) |
 | `meter` | what a subscription's usage meters are worth in API list dollars: per account and reset window, the spend per 1 % and for the whole 100 %; needs `callmeter meter` in the status line command ([design](docs/design.md#the-usage-meters)) |
+| `weekly-limit` | the hidden weekly limit in API list dollars: per account the usual limit, the running week against it and what is left, over every machine you name; also as [`/callmeter:weekly-limit`](#-your-weekly-limit-in-dollars) |
 
 | Flag | Meaning |
 | --- | --- |
@@ -150,6 +151,29 @@ Every report, column and note is specified in [docs/design.md § Reports](./docs
 
 `callmeter classify` is not a report: it labels tool calls fed on stdin as JSON lines (`edit`, `test`, `git`, `housekeeping`, `search`, `read`, `capture`, `wait`, `spawn`, `other`) from the commands the calls ran, for a script that counts reading against editing. `--rules FILE` adds a project's own tool names, wrapper programs and test programs to the built-in defaults. It touches no store. See [docs/design.md § Classifying a call](./docs/design.md#classifying-a-call).
 
+## 💵 Your weekly limit in dollars
+
+```text
+/callmeter:weekly-limit [HOST ...] [--from FILE] [--since D] [--json]
+```
+
+A subscription's weekly limit is published only as a percentage. This command sets the meter's readings beside what your requests would cost at API list prices:
+
+```text
+ACCOUNT            WHAT           VALUE
+1a2b3c4d (seat-1)  usual limit    $1,000 a week, range $900 to $1,100, from 3 weeks
+                   this week      75% used at 2026-09-21 16:00, resets 2026-09-24 12:00
+                   spent          $1,000 so far
+                   earlier        $1,000 a week, range $980 to $1,020, from 0% to 50%, 2026-09-17 12:00 to 2026-09-19 14:00, $500 (since the week began)
+                   limit now      $2,000 a week, range $1,923 to $2,083, from 50% to 75%, 2026-09-19 14:00 to 2026-09-21 16:00, $500 (since the dollars per point changed)
+                   against usual  2.00x the usual limit
+                   left           about $500 at the present rate
+```
+
+- It needs readings: put `callmeter meter` in the status line command ([how](docs/design.md#the-usage-meters)), and bring past readings in with `callmeter import-readings FILE` ([format](docs/design.md#importing-past-readings)).
+- An account used on several machines needs all of them: name each by its ssh name, or once and for all in `hosts` ([Configuration](#️-configuration)). Each needs callmeter and a login that asks no password. Without ssh, run `callmeter report weekly-limit --export > usage.jsonl` there and pass the file with `--from`.
+- `at least` and the `note:` lines say what is missing from a figure: a machine that did not answer, requests with no price or account, homes that could not be read.
+
 ## 🔎 Ask the store your own questions
 
 A question no report answers (which sub-agent peaked highest, what a whole agent tree cost, what one agent spent its time on) goes to the store itself. The `callmeter` skill teaches Claude to read it safely: read-only with a busy timeout, millisecond UTC times, the main chat as `agent_id IS NULL`, content stored only as byte counts, and tested SQL and Python recipes over every table. Ask in plain words, or load it yourself:
@@ -174,11 +198,13 @@ A question no report answers (which sub-agent peaked highest, what a whole agent
 - `command_parts`: every simple command inside a Bash call, with the files it read or wrote, parsed at report time.
 - `faults`: every event that could not be recorded and every command part that could not be parsed, by stage; a parse fault keeps the byte count of the parser's message, never its text.
 - `request_iterations`: one row per entry of a request's usage `iterations` other than the message itself, such as a fallback model's answer, with its own token counts.
+- `meter_readings`: one row per distinct usage-meter value the status line reported or an import brought.
+- `unhooked_requests`, `unhooked_files`: the model, tokens and account of requests found in the transcripts of config homes no hook covers, and which transcripts were read; only `weekly-limit` counts them.
 - `request_cache`, a view computed when read: each request's cache outcome against the previous request of its chat or sub-agent: the gap, the cache TTL it could read, hit, partial or miss, and the proven cause.
 
 ## 🔒 Privacy
 
-The store stays on your machine; callmeter sends nothing anywhere but two things: the one-time binary download and the anonymous [install count](#-install-count).
+The store stays on your machine; callmeter sends nothing anywhere but two things: the one-time binary download and the anonymous [install count](#-install-count). `weekly-limit` brings usage in from the machines you name, over your own ssh: request ids, times, account ids, prices and meter readings, never a prompt, path or session id.
 
 No prompt, message or file content is ever stored: each becomes a `{name}_bytes` count. A tool input keeps its command with every heredoc body cut out, an unquoted body keeping only the `$(…)` and backquote substitutions the shell runs, then each `git commit` message (also under `sudo`, `env` and the like), every operand an `echo` or `printf` writes to a file, into `tee` or into a pipe that ends in a file, and every `<<<` here-string replaced by the one word `'[cut]'`, the bytes cut stored as `operand_bytes` (a command that cannot be cut safely keeps only its byte count), file paths, search patterns and read range; `content`, `old_string`, `new_string`, an edit's `edits`, an agent's `prompt` and a `description`, `query` or `target` are replaced by their byte length. Event details keep only their shape, numbers, booleans, a short list of enum-like keys (`type`, `status`, `source`, `model`, `file_path`, …; none of them inside an `mcp__` tool's `tool_input`) and the known labels of a stop failure's `error` and a session end's `reason`; every other string becomes its byte count. A failed call keeps only its exit code or an outcome label, and a parse fault only the size of the parser's message. Commit messages given as `git commit` operands, the text an `echo` or `printf` writes to a file, here-strings, patch lines, command output, heredoc bodies and error text are never stored. The rest of a command is stored as written, so text it carries in another form stays: a message assigned to a variable before the commit, a commit inside a `bash -c` or `ssh` script string, a word an `echo` prints to the terminal. `callmeter redact` rewrites rows already stored under these rules.
 
@@ -213,6 +239,7 @@ Every hook but `SessionStart`, `SessionEnd` and `StopFailure` is async: nothing 
 | `CALLMETER_RELEASE_BASE` | where the wrapper downloads binaries from; default `https://github.com/rezzminator/callmeter/releases/download` |
 | `CALLMETER_COST_LEDGER_DIR` | an absolute directory of cost-ledger files (`{session_id}.jsonl`, one line per model call with Claude Code's own price) that another tool writes; callmeter reads it as optional data, so calls no transcript records are counted and requests carry Claude Code's price. Unset (the default): no ledger is read |
 | `CALLMETER_RETENTION_DAYS` | the environment form of the `retention_days` setting below; takes precedence over `config.json` |
+| `CALLMETER_HOSTS`, `CALLMETER_UNHOOKED_ROOTS` | the environment forms of the `hosts` and `unhooked_roots` settings below, each a JSON array of strings |
 | `CALLMETER_E2E` | `1` enables the end-to-end tests (development) |
 
 Settings live in an optional `config.json` under `CALLMETER_HOME`. Without it every default applies.
@@ -220,12 +247,14 @@ Settings live in an optional `config.json` under `CALLMETER_HOME`. Without it ev
 | Key | Environment variable | Effect |
 | --- | --- | --- |
 | `retention_days` | `CALLMETER_RETENTION_DAYS` | how many days of rows the store keeps, an integer from `0` to `36500`. `0` or absent (the default) keeps every row forever. A positive value makes each report first move rows older than that to `archive.db`, which drops their `calls.input`, `calls.error`, `faults.error` and `events.detail` for good; `--since` then defaults to, and is clamped to, that window. |
+| `hosts` | `CALLMETER_HOSTS` | the ssh names of the other machines `weekly-limit` counts every time, beside those named on the command; default none |
+| `unhooked_roots` | `CALLMETER_UNHOOKED_ROOTS` | absolute directories `weekly-limit` searches for config homes the hooks do not cover, beside your home and temp directories; default none |
 
 ```json
-{ "retention_days": 90 }
+{ "retention_days": 90, "hosts": ["my-server"] }
 ```
 
-The variable beats `config.json`, which beats the default; unset or blank counts as absent, and a value is read with the key's own grammar (one integer from `0` to `36500`, whitespace around it trimmed; `0` overrides a file's window and keeps every row). A variable that is not such an integer is reported by its name on stderr and the default applies: the report runs and keeps every row, never falling back to the file's window.
+The variable beats `config.json`, which beats the default; unset or blank counts as absent, and a value is read with the key's own grammar (for `retention_days` one integer from `0` to `36500`, whitespace around it trimmed; `0` overrides a file's window and keeps every row). A variable that is not such an integer is reported by its name on stderr and the default applies: the report runs and keeps every row, never falling back to the file's window.
 
 A `config.json` that cannot be read, is empty, is not one JSON object, names a key this version does not know or holds a value out of range stops the report with a line naming the file, before the store is touched: a misspelled key never silently keeps or drops rows. Only `callmeter report` reads it; the hooks never do, and never prune.
 

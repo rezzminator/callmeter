@@ -20,6 +20,13 @@ const EnvHome = "CALLMETER_HOME"
 // retention_days.
 const EnvRetentionDays = "CALLMETER_RETENTION_DAYS"
 
+// EnvHosts and EnvUnhookedRoots name the variables that override config.json's
+// hosts and unhooked_roots.
+const (
+	EnvHosts         = "CALLMETER_HOSTS"
+	EnvUnhookedRoots = "CALLMETER_UNHOOKED_ROOTS"
+)
+
 // Getenv reads one environment variable: os.Getenv in production, a map
 // lookup in a test.
 type Getenv func(string) string
