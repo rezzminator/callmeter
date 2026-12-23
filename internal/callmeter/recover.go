@@ -701,20 +701,24 @@ func quietCandidatesQuery(complete bool, beforeMS int64, scope RecoverScope) (st
 // machine, and a recovery cut at its time limit keeps the batches committed.
 const recoverBatch = 50
 
-// errLastReason ends settleAhead: the batch would leave the chat no candidate.
+// errLastReason rolls a batch of settleAhead back: it would leave the chat no
+// candidate.
 var errLastReason = errors.New("nothing else would have the chat read again")
 
-// settleAhead runs the steps of the quiet chat sessionID, recoverBatch to a
-// transaction with after at its end, pausing WritePause between two so hooks get
-// the store, and returns the steps left for the chat's last transaction. A
+// settleAhead runs the steps of the quiet chat sessionID, up to recoverBatch to
+// a transaction with after at its end, pausing WritePause between two so hooks
+// get the store, and returns the steps left for the chat's last transaction. A
 // recovery cut here is finished by a later one only while the chat is still a
-// candidate, so a batch that would end that is rolled back and left, with every
-// step after it, to the last transaction.
+// candidate, so a batch that would end that is rolled back and halved; a step
+// that would end it alone is held for the last transaction.
 func (s *Store) settleAhead(ctx context.Context, sessionID string, cutoffMS int64, steps []func(*Tx) error, after func(*Tx) error) ([]func(*Tx) error, error) {
-	query, args := quietCandidatesQuery(s.complete, cutoffMS, RecoverScope{Session: sessionID})
-	for len(steps) > recoverBatch {
+	query, args := stillCandidateQuery(s.complete, cutoffMS, sessionID)
+	var held []func(*Tx) error
+	size, refused := recoverBatch, 0 // refused: steps held in a row, recoverBatch of them ends the search
+	for len(steps) > 0 && len(steps)+len(held) > recoverBatch && refused < recoverBatch {
+		batch := steps[:min(size, len(steps))]
 		err := s.Batch(ctx, func(tx *Tx) error {
-			for _, step := range steps[:recoverBatch] {
+			for _, step := range batch {
 				if err := step(tx); err != nil {
 					return err
 				}
@@ -732,17 +736,33 @@ func (s *Store) settleAhead(ctx context.Context, sessionID string, cutoffMS int6
 			return nil
 		})
 		if errors.Is(err, errLastReason) {
-			return steps, nil
+			if len(batch) > 1 {
+				size = len(batch) / 2
+			} else {
+				held, steps = append(held, batch[0]), steps[1:]
+				refused++
+			}
+			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		steps = steps[recoverBatch:]
+		steps = steps[len(batch):]
+		size, refused = min(size*2, recoverBatch), 0
 		if err := pauseClock.Sleep(ctx, WritePause); err != nil {
 			return nil, fmt.Errorf("callmeter store %s: pause the recovery of session %q: %w", s.path, sessionID, err)
 		}
 	}
-	return steps, nil
+	return append(held, steps...), nil
+}
+
+// stillCandidateQuery is quietCandidatesQuery for one session, run after each of
+// its batches: agent_turns has no session index, so its terms reach the turns
+// through the agents the session's events name.
+func stillCandidateQuery(complete bool, beforeMS int64, sessionID string) (string, []any) {
+	query, args := quietCandidatesQuery(complete, beforeMS, RecoverScope{Session: sessionID})
+	return strings.ReplaceAll(query, "FROM agent_turns t WHERE ", `FROM agent_turns t WHERE t.agent_id IN
+		(SELECT e.agent_id FROM events e WHERE e.session_id = ?2 AND e.agent_id IS NOT NULL) AND `), args
 }
 
 // knowable is the SQL condition that the pending request r may still get its
@@ -1028,7 +1048,7 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 				}
 				ApplyUsage(&request, read.RequestUsage)
 				built[read.MessageID] = requestWrite{request: request, ids: read.ToolUseIDs}
-				fills, err := s.requestUnsettled(ctx, request, read.ToolUseIDs, since, FillEmpty)
+				fills, err := s.requestUnsettled(ctx, s.db, request, read.ToolUseIDs, since, FillEmpty)
 				if err != nil {
 					return err
 				}
@@ -1117,9 +1137,21 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 	// What the transcripts settle row by row, in the order it must land: a
 	// request counts and points the calls stored before it.
 	var steps []func(*Tx) error
+	recovered := 0 // the requests a committed step stored or changed
 	for _, read := range pendingReads {
 		for _, request := range read.pending {
+			_, resolves := resolvedBy(request, read.found)
 			steps = append(steps, func(tx *Tx) error {
+				if resolves {
+					var waiting bool
+					if err := tx.tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM requests WHERE request_id = ? AND pending = 1)",
+						request.RequestID).Scan(&waiting); err != nil {
+						return fmt.Errorf("callmeter store %s: read pending request %q: %w", s.path, request.RequestID, err)
+					}
+					if waiting {
+						tx.OnCommit(func() { recovered++ })
+					}
+				}
 				return tx.ResolvePendingFrom(ctx, []PendingRequest{request}, read.found, SourceTranscript)
 			})
 		}
@@ -1136,6 +1168,13 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 			if call.TS != nil {
 				lost.TS = *call.TS
 			}
+			// Counted in this batch: its request may be stored already and
+			// written no more.
+			if call.RequestID != nil {
+				if err := tx.RecountRequest(ctx, *call.RequestID); err != nil {
+					return err
+				}
+			}
 			return tx.addRecovered(ctx, lost, now)
 		})
 	}
@@ -1145,6 +1184,19 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 	for _, write := range writes {
 		steps = append(steps, func(tx *Tx) error {
 			mainRequest = mainRequest || write.request.AgentID == nil
+			// Read under the lock: a hook may have stored it since it was read.
+			changes := slices.ContainsFunc(rebuilt, func(c Call) bool {
+				return c.RequestID != nil && *c.RequestID == write.request.RequestID
+			})
+			if !changes {
+				var err error
+				if changes, err = s.requestUnsettled(ctx, tx.tx, write.request, write.ids, since, FillEmpty); err != nil {
+					return err
+				}
+			}
+			if changes {
+				tx.OnCommit(func() { recovered++ })
+			}
 			return tx.RecoverRequest(ctx, write.request, write.ids, since)
 		})
 	}
@@ -1240,7 +1292,7 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 	if err != nil {
 		return err
 	}
-	if resolvedCount == 0 && len(settled) == 0 && len(writes) == 0 && !rebuiltEnd && !marked && !lost && unfillable == 0 &&
+	if recovered == 0 && len(settled) == 0 && !rebuiltEnd && !marked && !lost && unfillable == 0 &&
 		len(rebuilt) == 0 && len(parents) == 0 && agentStops == 0 && len(markWrites) == 0 {
 		return nil
 	}
@@ -1259,7 +1311,7 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 	summary.Sessions++
 	summary.Unfillable += unfillable
 	summary.Calls += len(settled)
-	summary.Requests += resolvedCount + len(writes)
+	summary.Requests += recovered
 	return nil
 }
 
@@ -1317,7 +1369,7 @@ func (s *Store) markAbsent(ctx context.Context, sessionID string, now time.Time,
 			}
 		}
 		n, err := tx.MarkUnknowable(ctx, sessionID, true)
-		summary.Unknowable += int(n)
+		tx.OnCommit(func() { summary.Unknowable += int(n) })
 		return err
 	})
 }
@@ -1918,7 +1970,12 @@ func (s *Store) lostTurnEnd(ctx context.Context, sessionID, transcript string, s
 // store, read outside the write transaction: a Stop sweeps every request of its
 // transcript, nearly all of them settled by the Stop before.
 func (s *Store) RequestUnsettled(ctx context.Context, r Request, toolUseIDs []string, since int64) (bool, error) {
-	return s.requestUnsettled(ctx, r, toolUseIDs, since, Overwrite)
+	return s.requestUnsettled(ctx, s.db, r, toolUseIDs, since, Overwrite)
+}
+
+// rowQuerier is the database or a transaction of it.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 // requestUnsettled reports whether settleRequest of r in mode would change the
@@ -1930,9 +1987,9 @@ func (s *Store) RequestUnsettled(ctx context.Context, r Request, toolUseIDs []st
 // toolUseIDs names no request. In Overwrite, the sweep's mode, so do a count of
 // calls that is not the calls' own and a 'ledger' row waiting to be adopted
 // (adoptLedgerRow).
-// It reads outside the write transaction, so a fully settled request costs no
-// write at all.
-func (s *Store) requestUnsettled(ctx context.Context, r Request, toolUseIDs []string, since int64, mode Mode) (bool, error) {
+// It reads through q: outside the write transaction, so a fully settled request
+// costs no write at all, or inside a recovery's batch.
+func (s *Store) requestUnsettled(ctx context.Context, q rowQuerier, r Request, toolUseIDs []string, since int64, mode Mode) (bool, error) {
 	var differs []string
 	var args []any
 	for _, c := range r.settleColumns(s.complete) {
@@ -1957,7 +2014,7 @@ func (s *Store) requestUnsettled(ctx context.Context, r Request, toolUseIDs []st
 	}
 	args = append(args, r.SessionID, r.AgentID, r.RequestID)
 	var unsettled, owned bool
-	err := s.db.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		"SELECT "+strings.Join(differs, " OR ")+", "+ownedBy("requests.")+" FROM requests WHERE request_id = ?", args...).Scan(&unsettled, &owned)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r.TS == nil || *r.TS >= since, nil
@@ -1979,7 +2036,7 @@ func (s *Store) requestUnsettled(ctx context.Context, r Request, toolUseIDs []st
 				key = append(key, it.values()...)
 			}
 			var stored int
-			if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM request_iterations WHERE "+same, key...).Scan(&stored); err != nil {
+			if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM request_iterations WHERE "+same, key...).Scan(&stored); err != nil {
 				return false, fmt.Errorf("callmeter store %s: read iteration %d of request %q: %w", s.path, it.Seq, r.RequestID, err)
 			}
 			if stored == 0 {
@@ -1989,7 +2046,7 @@ func (s *Store) requestUnsettled(ctx context.Context, r Request, toolUseIDs []st
 	}
 	for _, id := range toolUseIDs {
 		var unnamed int
-		if err := s.db.QueryRowContext(ctx,
+		if err := q.QueryRowContext(ctx,
 			"SELECT COUNT(*) FROM calls WHERE tool_use_id = ? AND request_id IS NULL", id).Scan(&unnamed); err != nil {
 			return false, fmt.Errorf("callmeter store %s: read request of call %q: %w", s.path, id, err)
 		}

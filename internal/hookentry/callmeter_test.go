@@ -2901,6 +2901,79 @@ func TestCallmeterSweepHoldsTheStoreInShortBatches(t *testing.T) {
 			t.Errorf("runs counted = %s, want %s", got, want)
 		}
 	})
+	t.Run("a sweep cut between two batches", func(t *testing.T) {
+		lab, main, _ := setup(t)
+		var counted []string // the runs counted at each pause
+		stepSettle(t, func() {
+			counted = append(counted, lab.counts())
+			if _, err := lab.db().DB().ExecContext(lab.ctx,
+				"CREATE TRIGGER IF NOT EXISTS cut BEFORE INSERT ON requests BEGIN SELECT RAISE(ABORT, 'cut'); END"); err != nil {
+				t.Errorf("cut the sweep: %v", err)
+			}
+		})
+		lab.feedAt(before+1000, hookPayload(t, eventStop, map[string]any{"transcript_path": main}))
+		if want := []string{"hook.SessionStart done/stored 1"}; !slices.Equal(counted, want) {
+			t.Errorf("runs counted at each pause = %q, want %q", counted, want)
+		}
+		if got, want := lab.counts(), "hook.SessionStart done/stored 1, hook.Stop failed/store-io 1"; got != want {
+			t.Errorf("runs counted = %s, want %s", got, want)
+		}
+	})
+	t.Run("a sub-agent's sweep cut is not settled", func(t *testing.T) {
+		lab, main, transcript := setup(t)
+		lab.write(callmeter.SubagentTranscriptPath(main, "a1"), []byte(strings.ReplaceAll(transcript, "msg_batch_", "msg_agent_")))
+		lab.feedAt(before+500, hookPayload(t, "SubagentStart", map[string]any{"transcript_path": main, "agent_id": "a1", "agent_type": "Explore"}))
+		stepSettle(t, func() {
+			if _, err := lab.db().DB().ExecContext(lab.ctx,
+				"CREATE TRIGGER IF NOT EXISTS cut BEFORE INSERT ON requests BEGIN SELECT RAISE(ABORT, 'cut'); END"); err != nil {
+				t.Errorf("cut the sweep: %v", err)
+			}
+		})
+		lab.feedAt(before+1000, hookPayload(t, "SubagentStop", map[string]any{"transcript_path": main, "agent_id": "a1", "agent_type": "Explore",
+			"agent_transcript_path": callmeter.SubagentTranscriptPath(main, "a1")}))
+		if n := lab.count("SELECT count(*) FROM requests"); n != 10 {
+			t.Fatalf("requests stored before the cut = %d, want 10", n)
+		}
+		if n := lab.count("SELECT count(*) FROM agents WHERE agent_id = 'a1' AND stopped IS NOT NULL"); n != 0 {
+			t.Errorf("agents marked stopped by a cut sweep = %d, want 0", n)
+		}
+	})
+	t.Run("a stop older than one still sweeping leaves the totals", func(t *testing.T) {
+		lab, main, transcript := setup(t)
+		agent := callmeter.SubagentTranscriptPath(main, "a1")
+		lab.write(agent, []byte(strings.ReplaceAll(transcript, "msg_batch_", "msg_agent_")))
+		lab.feedAt(before+500, hookPayload(t, "SubagentStart", map[string]any{"transcript_path": main, "agent_id": "a1", "agent_type": "Explore"}))
+		// The later stop's event is stored, its agents row not yet.
+		if _, err := lab.db().DB().ExecContext(lab.ctx, "INSERT INTO events (event_id, event, session_id, agent_id, ts) VALUES ('later', 'SubagentStop', ?, 'a1', ?)",
+			cmSessionA, before+100000); err != nil {
+			t.Fatalf("store the later stop: %v", err)
+		}
+		stepSettle(t, func() {})
+		lab.feedAt(before+90000, hookPayload(t, "SubagentStop", map[string]any{"transcript_path": main, "agent_id": "a1", "agent_type": "Explore",
+			"agent_transcript_path": agent}))
+		expect(t, "totals and stop", lab.row("SELECT total_tokens, stopped FROM agents WHERE agent_id = 'a1'"),
+			map[string]any{"total_tokens": nil, "stopped": before + 90000})
+	})
+	t.Run("a withdrawn prompt is dropped once", func(t *testing.T) {
+		lab, main, transcript := setup(t)
+		const words = "rename the widget"
+		for _, at := range []int64{before + 1000, before + 2500} {
+			lab.feedAt(at, hookPayload(t, "UserPromptSubmit", map[string]any{"transcript_path": main, "prompt": words}))
+		}
+		record := func(operation string, ms int64) string {
+			return fmt.Sprintf(`{"type":"queue-operation","operation":%q,"timestamp":%q,"content":%q}`+"\n", operation,
+				time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z"), words)
+		}
+		lab.write(main, []byte(record("enqueue", before+1000)+record("popAll", before+3000)+transcript))
+		stepSettle(t, func() {})
+		if n := lab.count("SELECT count(*) FROM events WHERE event = 'UserPromptSubmit'"); n != 2 {
+			t.Fatalf("prompts before the queue is read = %d, want 2", n)
+		}
+		lab.feedAt(before+5000, hookPayload(t, eventStop, map[string]any{"transcript_path": main}))
+		if n := lab.count("SELECT count(*) FROM events WHERE event = 'UserPromptSubmit'"); n != 1 {
+			t.Errorf("prompts after a sweep of three batches = %d, want the one not withdrawn", n)
+		}
+	})
 	t.Run(callmeter.EventSessionEnd, func(t *testing.T) {
 		lab, main, _ := setup(t)
 		budget := clock.NewFake(time.Now())

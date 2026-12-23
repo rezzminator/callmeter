@@ -366,9 +366,20 @@ func (s *Store) readUnhooked(ctx context.Context, files []unhookedFile, summary 
 			for _, request := range results[i].requests {
 				writes = append(writes, func(tx *Tx) error { return tx.insertUnhooked(ctx, file, request) })
 			}
-			if !results[i].failed {
-				writes = append(writes, func(tx *Tx) error { return tx.markUnhookedRead(ctx, file) })
+			if results[i].failed {
+				summary.Unreadable++
+				continue
 			}
+			partial := results[i].partial
+			writes = append(writes, func(tx *Tx) error {
+				tx.OnCommit(func() {
+					summary.Files++
+					if partial {
+						summary.Partial++
+					}
+				})
+				return tx.markUnhookedRead(ctx, file)
+			})
 		}
 		if err := inBatches(ctx, s, writes, func(tx *Tx, batch []func(*Tx) error) error {
 			for _, write := range batch {
@@ -379,16 +390,6 @@ func (s *Store) readUnhooked(ctx context.Context, files []unhookedFile, summary 
 			return nil
 		}); err != nil {
 			return err
-		}
-		for _, result := range results {
-			switch {
-			case result.failed:
-				summary.Unreadable++
-				continue
-			case result.partial:
-				summary.Partial++
-			}
-			summary.Files++
 		}
 	}
 	return nil

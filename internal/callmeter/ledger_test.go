@@ -331,6 +331,37 @@ func TestReportUpkeepHoldsTheStoreInShortBatches(t *testing.T) {
 		t.Errorf("PriceUnpriced = %d, %d, %v; want %d, 0, nil", priced, unpriced, err, calls)
 	}
 	inBatches("pricing")
+
+	// An ingest cut at its first pause counts the one batch it committed: of
+	// side calls, then of held ones.
+	cut := newLedgerEnv(t)
+	cut.writeLedger(ledgerSession, lines...)
+	cutIngest := func() LedgerSummary {
+		t.Helper()
+		cancelled, cancel := context.WithCancel(ctx)
+		defer cancel()
+		pauseClock = steppedPause{Clock: clock.Real, onSleep: func(time.Duration) { cancel() }}
+		got, err := cut.store.IngestLedger(cancelled, cut.dir, cut.now)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("a cut ingest = %+v, %v; want it cancelled", got, err)
+		}
+		return got
+	}
+	if got := cutIngest(); got.Side != 500 || got.Held != 0 {
+		t.Errorf("cut side ingest: side %d, held %d; want 500, 0", got.Side, got.Held)
+	}
+	pauseClock = steppedPause{Clock: clock.Real, onSleep: func(time.Duration) {}}
+	cut.ingest()
+	if _, err := cut.store.DB().Exec("UPDATE requests SET request_id = 'msg_held_' || request_id, source = 'hook'"); err != nil {
+		t.Fatal(err)
+	}
+	for n := range calls {
+		lines[n] = line(n, 300)
+	}
+	cut.writeLedger(ledgerSession, lines...)
+	if got := cutIngest(); got.Side != 0 || got.Held != 500 {
+		t.Errorf("cut held ingest: side %d, held %d; want 0, 500", got.Side, got.Held)
+	}
 }
 
 // TestIngestLedgerMergesATranscriptLineThatArrivesLate: a call the ledger holds
@@ -1024,7 +1055,7 @@ func TestIngestLedgerHoldsASideCallAHookStoredInBetween(t *testing.T) {
 	e := newLedgerEnv(t)
 	e.transcribe("", 15)
 	e.storeRequest(15, true) // the hook, after the report read which calls the store holds
-	sum := LedgerSummary{Held: 4, Side: 2}
+	sum := LedgerSummary{Held: 4}
 	ctx := context.Background()
 	if err := e.store.Batch(ctx, func(tx *Tx) error {
 		return tx.applyReportSideCalls(ctx, []ledgerRow{e.sideRow(15), e.sideRow(7)}, &sum)

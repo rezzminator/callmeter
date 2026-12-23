@@ -727,7 +727,7 @@ func TestUnfinishedCallsSkipsALandedEdit(t *testing.T) {
 // all-zero usage. The fork's sweep (SettleRequest, Overwrite) must leave the
 // parent's row as it stands, whether the copy is older than the fork's first
 // run (the UPDATE) or not (the upsert); so must a sub-agent's sweep over a
-// main-chat row. The owner's own sweep still overwrites.
+// main-chat row. The owner's own later read (more output) still overwrites.
 func TestSettleRequestLeavesAnotherOwnersRow(t *testing.T) {
 	ctx := context.Background()
 	parent := func() Request {
@@ -745,6 +745,8 @@ func TestSettleRequestLeavesAnotherOwnersRow(t *testing.T) {
 			ContextTokens: Ptr(int64(0)), OutputTokens: Ptr(int64(0)),
 		}
 	}
+	owned := zeroed("sess-a", nil)
+	owned.OutputTokens = Ptr(int64(584))
 	for _, tc := range []struct {
 		name  string
 		sweep Request
@@ -754,8 +756,8 @@ func TestSettleRequestLeavesAnotherOwnersRow(t *testing.T) {
 		{"fork older than its first run", zeroed("sess-b", nil), 200, 583},
 		{"fork at or after its first run", zeroed("sess-b", nil), 50, 583},
 		{"sub-agent over a main-chat row", zeroed("sess-a", Ptr("agent-1")), 200, 583},
-		{"owner older than its first run", zeroed("sess-a", nil), 200, 0},
-		{"owner at or after its first run", zeroed("sess-a", nil), 50, 0},
+		{"owner older than its first run", owned, 200, 584},
+		{"owner at or after its first run", owned, 50, 584},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := openTestStore(t)
@@ -772,7 +774,7 @@ func TestSettleRequestLeavesAnotherOwnersRow(t *testing.T) {
 				t.Errorf("msg_m output %v session %v agent %v, want %d sess-a <nil>",
 					got["output_tokens"], got["session_id"], got["agent_id"], tc.want)
 			}
-			if tc.want != 0 && (got["input_tokens"] != int64(2) || got["cache_read_tokens"] != int64(331235) ||
+			if tc.want == 583 && (got["input_tokens"] != int64(2) || got["cache_read_tokens"] != int64(331235) ||
 				got["cache_creation_tokens"] != int64(344)) {
 				t.Errorf("msg_m tokens %v/%v/%v, want 2/331235/344 unchanged",
 					got["input_tokens"], got["cache_read_tokens"], got["cache_creation_tokens"])
@@ -1114,6 +1116,40 @@ func fallbackIteration() Iteration {
 // overwrites a stored iteration; recovery only fills.
 func TestRequestIterationsFollowTheirRequest(t *testing.T) {
 	ctx := context.Background()
+	t.Run("an incomplete store settles the account", func(t *testing.T) {
+		store := openTestStore(t)
+		store.complete = false
+		if err := store.Batch(ctx, func(tx *Tx) error {
+			return tx.SettleRequest(ctx, Request{RequestID: "msg_1", SessionID: Ptr("sess-1"), AccountUUID: Ptr("acct-1")}, nil, 0)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := keys(t, store.DB(), "SELECT account_uuid FROM requests"); got != "acct-1" {
+			t.Errorf("account = %q, want acct-1", got)
+		}
+	})
+	t.Run("an older read never replaces a newer usage", func(t *testing.T) {
+		for _, since := range []int64{0, 20} { // the upsert, and the update of a stored request older than since
+			store := openTestStore(t)
+			for _, step := range []struct {
+				read, want int64
+			}{{8, 8}, {643, 643}, {8, 643}, {643, 643}, {644, 644}} {
+				first := count(t, store, "requests") == 0
+				if err := store.Batch(ctx, func(tx *Tx) error {
+					r := Request{RequestID: "msg_1", SessionID: Ptr("sess-1"), TS: Ptr(int64(10)), OutputTokens: Ptr(step.read)}
+					if first {
+						return tx.UpsertRequest(ctx, r, Overwrite)
+					}
+					return tx.SettleRequest(ctx, r, nil, since)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if got := keys(t, store.DB(), "SELECT output_tokens FROM requests"); got != fmt.Sprint(step.want) {
+					t.Errorf("since %d, after a read of %d: output_tokens = %s, want %d", since, step.read, got, step.want)
+				}
+			}
+		}
+	})
 	stored := fallbackIteration()
 	stored.OutputTokens, stored.Model = Ptr(int64(99)), ""
 	want := map[string]any{

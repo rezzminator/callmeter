@@ -2557,14 +2557,14 @@ func TestRequestFillsAMissingIteration(t *testing.T) {
 	if err := store.Batch(ctx, func(tx *Tx) error { return tx.SettleRequest(ctx, stored, nil, 0) }); err != nil {
 		t.Fatal(err)
 	}
-	fills, err := store.requestUnsettled(ctx, r, nil, 0, FillEmpty)
+	fills, err := store.requestUnsettled(ctx, store.db, r, nil, 0, FillEmpty)
 	if err != nil || !fills {
 		t.Fatalf("requestUnsettled without the iteration row = %v, %v; want true", fills, err)
 	}
 	if err := store.Batch(ctx, func(tx *Tx) error { return tx.RecoverRequest(ctx, r, nil, 0) }); err != nil {
 		t.Fatal(err)
 	}
-	if fills, err = store.requestUnsettled(ctx, r, nil, 0, FillEmpty); err != nil || fills {
+	if fills, err = store.requestUnsettled(ctx, store.db, r, nil, 0, FillEmpty); err != nil || fills {
 		t.Fatalf("requestUnsettled with the iteration stored = %v, %v; want false", fills, err)
 	}
 	if got := count(t, store, "request_iterations"); got != 1 {
@@ -2626,7 +2626,7 @@ func TestRequestUnsettledIsWhatASettleWouldChange(t *testing.T) {
 			}
 			unsettled := func(r Request) bool {
 				t.Helper()
-				got, err := store.requestUnsettled(ctx, r, []string{"toolu_1"}, since, tc.mode)
+				got, err := store.requestUnsettled(ctx, store.db, r, []string{"toolu_1"}, since, tc.mode)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2697,6 +2697,12 @@ func TestUnfilledTurnIgnoresLedgerRows(t *testing.T) {
 func TestRecoveryLookupsReadOneSessionByIndex(t *testing.T) {
 	store := openTestStore(t)
 	const sessionScan = "requests_session_agent_ts (session_id=?)"
+	perSession, perSessionArgs := stillCandidateQuery(true, 0, "s")
+	for _, step := range queryPlan(t, store, perSession, perSessionArgs...) {
+		if step.detail == "SCAN t" || strings.HasPrefix(step.detail, "SCAN t ") {
+			t.Errorf("the check after each batch walks every chat's rows: %s", step.detail)
+		}
+	}
 	for _, tc := range []struct {
 		name, query string
 		args        []any
@@ -2755,11 +2761,17 @@ func TestRecoverQuietHoldsTheStoreInShortBatches(t *testing.T) {
 		name  string
 		ended bool // a stored SessionEnd: the Stop's missing reply is the only thing to settle
 		cut   bool // the run is cancelled at the first pause
+		split bool // a second prompt follows msg_000, so only that reply can be the Stop's
+		lost  bool // msg_lost is stored before its call, which the recovery rebuilds
+		raced bool // a hook stores the last reply at the first pause
 		want  []int
 	}{
 		{name: "whole", want: []int{50, 100}},
 		{name: "cut", cut: true, want: []int{50}},
 		{name: "last reason in the first batch", ended: true, want: nil},
+		{name: "last reason held back alone", ended: true, split: true, want: []int{1, 3, 7, 15, 31, 63, 113}},
+		{name: "a hook stores a reply between batches", raced: true, want: []int{51, 101}},
+		{name: "cut after a rebuilt call", cut: true, lost: true, want: []int{50}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -2770,6 +2782,13 @@ func TestRecoverQuietHoldsTheStoreInShortBatches(t *testing.T) {
 			lines := []string{promptLine("prompt-1", secretPrompt, start)}
 			for n := range replies {
 				lines = append(lines, textLine(fmt.Sprintf("msg_%03d", n), secretMessage, 5, start.Add(time.Duration(n+1)*time.Second)))
+				if tc.split && n == 0 {
+					lines = append(lines, promptLine("prompt-2", secretPrompt, start.Add(1500*time.Millisecond)))
+				}
+			}
+			if tc.lost {
+				lost := toolUseLine("msg_lost", "toolu_lost", 5, start.Add(500*time.Millisecond))
+				lines = append(lines, lost)
 			}
 			writeFile(t, main, strings.Join(lines, "\n")+"\n")
 			if err := os.Chtimes(main, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
@@ -2788,12 +2807,36 @@ func TestRecoverQuietHoldsTheStoreInShortBatches(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			total := replies
+			storeReply := func() { // the transcript's last request, as a hook stores it
+				reads, _, err := ReadRequests(main)
+				if err != nil {
+					t.Fatal(err)
+				}
+				read := reads[len(reads)-1]
+				request := Request{RequestID: read.MessageID, SessionID: Ptr("sess-1"), PromptID: presentString(read.PromptID),
+					Pending: Ptr(false), Source: Ptr(SourceTranscript)}
+				ApplyUsage(&request, read.RequestUsage)
+				if err := store.Batch(context.Background(), func(tx *Tx) error {
+					return tx.UpsertRequest(context.Background(), request, Overwrite)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.lost {
+				total++
+				// Stored whole, so only the rebuilt call makes the recovery write it.
+				storeReply()
+			}
 			var stored []int
 			saved := pauseClock
 			t.Cleanup(func() { pauseClock = saved })
 			pauseClock = steppedPause{Clock: clock.Real, onSleep: func(time.Duration) {
 				if err := store.Batch(context.Background(), func(*Tx) error { return nil }); err != nil {
 					t.Errorf("another writer between two batches: %v", err)
+				}
+				if tc.raced && len(stored) == 0 {
+					storeReply()
 				}
 				stored = append(stored, count(t, store, "requests"))
 				if tc.cut {
@@ -2811,14 +2854,28 @@ func TestRecoverQuietHoldsTheStoreInShortBatches(t *testing.T) {
 				}
 				pauseClock = saved
 				rest, err := store.RecoverQuiet(context.Background(), now, QuietAfter)
-				if err != nil || rest.Requests != replies-50 || len(rest.Skipped) != 0 {
+				if tc.lost {
+					if err != nil || len(rest.Skipped) != 0 {
+						t.Errorf("the run after it = %+v, %v; want its chat read", rest, err)
+					}
+					if got := count(t, store, "calls"); got != 1 {
+						t.Fatalf("calls = %d, want the rebuilt one", got)
+					}
+					if got := keys(t, store.DB(), "SELECT COALESCE(calls, 0) FROM requests WHERE request_id = 'msg_lost'"); got != "1" {
+						t.Errorf("calls of the request stored before its call = %s, want 1", got)
+					}
+				} else if err != nil || rest.Requests != replies-50 || len(rest.Skipped) != 0 {
 					t.Errorf("the run after it = %+v, %v; want the other %d requests", rest, err, replies-50)
+				}
+			case tc.raced:
+				if err != nil || first.Requests != replies-1 {
+					t.Errorf("recovery = %+v, %v; want the %d requests it stored itself", first, err, replies-1)
 				}
 			case err != nil || first.Requests != replies || len(first.Skipped) != 0:
 				t.Errorf("recovery = %+v, %v; want %d requests", first, err, replies)
 			}
-			if n := count(t, store, "requests"); n != replies {
-				t.Errorf("requests = %d, want %d", n, replies)
+			if n := count(t, store, "requests"); n != total {
+				t.Errorf("requests = %d, want %d", n, total)
 			}
 			if got := keys(t, store.DB(), "SELECT model FROM sessions"); got != "claude-haiku-4-5-20251001" {
 				t.Errorf("session model = %q, want the replies' model", got)

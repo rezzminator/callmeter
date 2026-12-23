@@ -277,7 +277,12 @@ type Tx struct {
 	tx       *sql.Tx
 	path     string
 	complete bool // the store has every table and column of its schema (Store.SchemaComplete)
+	onCommit []func()
 }
+
+// OnCommit runs f once the transaction has committed, never for one rolled
+// back: a count of what was stored is taken here.
+func (t *Tx) OnCommit(f func()) { t.onCommit = append(t.onCommit, f) }
 
 // ExecContext and Countable make a Tx the transaction a run is counted in
 // (outcome.Tx).
@@ -313,11 +318,15 @@ func (s *Store) BatchHeld(ctx context.Context, held func(), fn func(*Tx) error) 
 	if held != nil {
 		held()
 	}
-	if err := fn(&Tx{tx: tx, path: s.path, complete: s.SchemaComplete()}); err != nil {
+	wrapped := &Tx{tx: tx, path: s.path, complete: s.SchemaComplete()}
+	if err := fn(wrapped); err != nil {
 		return errors.Join(err, tx.Rollback())
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("callmeter store %s: commit: %w", s.path, err)
+	}
+	for _, committed := range wrapped.onCommit {
+		committed()
 	}
 	pluginlog.From(ctx).Record(pluginlog.Row{Level: "debug", Event: "store-write-end", Msg: "a transaction committed",
 		Where:  "internal/callmeter/write.go#BatchHeld",
@@ -801,7 +810,9 @@ func (t *Tx) ResolvePendingFrom(ctx context.Context, pending []PendingRequest, f
 // only over a row a batch already stored: the transcript lines before callmeter
 // first saw the session (enabled mid-session, or a resumed history) are not
 // back-filled; a request whose time is unknown (r.TS nil) cannot be judged
-// by that rule and is written with no ts. Only a row r's session and agent own is written (ownedBy): a
+// by that rule and is written with no ts. A stored row holding more output than
+// r is left as it stands: a transcript only grows, so r comes from an older
+// read. Only a row r's session and agent own is written (ownedBy): a
 // forked session's transcript opens with a copy of its parent's history under
 // the same message ids, and the copy's usage (Claude Code wrote one all zero)
 // never overwrites the parent's.
@@ -822,9 +833,18 @@ func (t *Tx) RecoverRequest(ctx context.Context, r Request, toolUseIDs []string,
 // source and seat columns only fill in both.
 func (t *Tx) settleRequest(ctx context.Context, r Request, toolUseIDs []string, since int64, mode Mode) error {
 	columns := r.settleColumns(t.complete)
+	// guard is the condition on the stored row, its columns named with prefix.
+	guard := func(prefix string) (string, []any) {
+		condition, args := ownedBy(prefix), []any{r.SessionID, r.AgentID}
+		if mode == Overwrite && r.OutputTokens != nil {
+			condition += " AND COALESCE(" + prefix + "output_tokens, 0) <= ?"
+			args = append(args, *r.OutputTokens)
+		}
+		return condition, args
+	}
 	if r.TS == nil || *r.TS >= since {
-		written, err := t.upsertWhere(ctx, "requests", "request_id", r.RequestID, columns, mode,
-			ownedBy("requests."), r.SessionID, r.AgentID)
+		condition, args := guard("requests.")
+		written, err := t.upsertWhere(ctx, "requests", "request_id", r.RequestID, columns, mode, condition, args...)
 		if err != nil {
 			return err
 		}
@@ -849,9 +869,10 @@ func (t *Tx) settleRequest(ctx context.Context, r Request, toolUseIDs []string, 
 			}
 			values = append(values, c.value)
 		}
+		condition, args := guard("")
 		result, err := t.tx.ExecContext(ctx,
-			"UPDATE requests SET "+strings.Join(sets, ", ")+" WHERE request_id = ? AND "+ownedBy(""),
-			append(values, r.RequestID, r.SessionID, r.AgentID)...)
+			"UPDATE requests SET "+strings.Join(sets, ", ")+" WHERE request_id = ? AND "+condition,
+			append(append(values, r.RequestID), args...)...)
 		if err != nil {
 			return fmt.Errorf("callmeter store %s: settle stored request %q: %w", t.path, r.RequestID, err)
 		}
@@ -900,7 +921,7 @@ func (t *Tx) settleRequest(ctx context.Context, r Request, toolUseIDs []string, 
 // may lack.
 func (r Request) settleColumns(complete bool) []column {
 	if !complete {
-		r.ThinkingTokens, r.APIRequestID, r.AccountUUID = nil, nil, nil
+		r.ThinkingTokens, r.APIRequestID = nil, nil
 	}
 	columns := r.columns()
 	for i := range columns {
@@ -1128,6 +1149,17 @@ func (s *Store) SessionFirstTS(ctx context.Context, sessionID string) (ts int64,
 		return 0, false, fmt.Errorf("callmeter store %s: read the first run of session %q: %w", s.path, sessionID, err)
 	}
 	return first.Int64, first.Valid, nil
+}
+
+// LastAgentStopEvent is the time of agentID's latest stored SubagentStop event,
+// 0 when it has none.
+func (t *Tx) LastAgentStopEvent(ctx context.Context, agentID string) (int64, error) {
+	var ts int64
+	if err := t.tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(ts), 0) FROM events WHERE agent_id = ? AND event = ?",
+		agentID, EventSubagentStop).Scan(&ts); err != nil {
+		return 0, fmt.Errorf("callmeter store %s: read the last stop of agent %q: %w", t.path, agentID, err)
+	}
+	return ts, nil
 }
 
 // UnstoppedAgents lists the sub-agents of one session with no stop recorded:

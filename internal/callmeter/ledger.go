@@ -181,13 +181,14 @@ func (s *Store) IngestLedger(ctx context.Context, dir string, now time.Time) (Le
 		stored, isKnown := known[r.id]
 		switch {
 		case isKnown && stored.source != SourceLedger:
-			sum.Held++
-			if !stored.holds(r) {
+			// A held call with a write to do is counted when its batch commits.
+			if stored.holds(r) {
+				sum.Held++
+			} else {
 				overlay = append(overlay, r)
 			}
 		case isKnown:
 			if _, held := scanned.held[r.id]; held && scanned.twin(r.id) {
-				sum.Held++
 				overlay = append(overlay, r)
 				fills = append(fills, ledgerFill{r.id, scanned.held[r.id]})
 				continue
@@ -199,19 +200,20 @@ func (s *Store) IngestLedger(ctx context.Context, dir string, now time.Time) (Le
 				side = append(side, r)
 				continue
 			}
-			sum.Held++
 			if scanned.stored[messageID] {
 				overlay = append(overlay, r)
 				fills = append(fills, ledgerFill{r.id, messageID})
 			} else {
+				sum.Held++
 				sum.HeldUnrecorded++
 			}
 		}
 	}
-	sum.Side = len(side)
+	decided := len(side)
 	if side, err = s.unstoredSideCalls(ctx, side); err != nil {
 		return sum, err
 	}
+	sum.Side = decided - len(side)
 	// A request takes its requestId in the batch that drops the ledger row of the
 	// same call, so no batch leaves the call counted twice.
 	fillOf := map[string]ledgerFill{}
@@ -225,6 +227,7 @@ func (s *Store) IngestLedger(ctx context.Context, dir string, now time.Time) (Le
 				fills = append(fills, fill)
 			}
 		}
+		tx.OnCommit(func() { sum.Held += len(batch) })
 		return tx.applyLedger(ctx, fills, batch, nil)
 	}); err != nil {
 		return sum, err
@@ -262,7 +265,8 @@ func (s *Store) unstoredSideCalls(ctx context.Context, side []ledgerRow) (unstor
 // applyReportSideCalls is a report run's applyLedger of side calls. They were
 // decided before the write lock, so they are decided again under it: a call a
 // request of another source holds by now (a hook wrote it in between) is held,
-// priced like any held call, and moves from sum's Side to its Held.
+// priced like any held call. sum's Side and Held count the batch once it
+// commits.
 func (t *Tx) applyReportSideCalls(ctx context.Context, side []ledgerRow, sum *LedgerSummary) error {
 	known, err := t.knownLedgerRequests(ctx, side)
 	if err != nil {
@@ -272,13 +276,15 @@ func (t *Tx) applyReportSideCalls(ctx context.Context, side []ledgerRow, sum *Le
 	stillSide := side[:0:0]
 	for _, r := range side {
 		if stored, isKnown := known[r.id]; isKnown && stored.source != SourceLedger {
-			sum.Held++
-			sum.Side--
 			overlay = append(overlay, r)
 			continue
 		}
 		stillSide = append(stillSide, r)
 	}
+	t.OnCommit(func() {
+		sum.Side += len(stillSide)
+		sum.Held += len(overlay)
+	})
 	return t.applyLedger(ctx, nil, overlay, stillSide)
 }
 

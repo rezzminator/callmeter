@@ -215,3 +215,30 @@ func TestIngestUnhookedHoldsTheStoreInShortBatches(t *testing.T) {
 		t.Errorf("stored = %d requests of %d transcripts, want %d of 1", n, files, requests)
 	}
 }
+
+// TestIngestUnhookedCountsTheTranscriptsMarkedBeforeAFailure: two transcripts
+// share one 500-row batch and the rest of the second goes in the next.
+func TestIngestUnhookedCountsTheTranscriptsMarkedBeforeAFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := openTestStore(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeHome(t, root, filepath.Join(root, ".claude.json"), "acct-1")
+	for name, requests := range map[string]int{"a": 10, "b": 700} {
+		var transcript strings.Builder
+		for n := range requests {
+			transcript.WriteString(usageLine(fmt.Sprintf("%s%04d", name, n), 1))
+		}
+		writeFile(t, filepath.Join(root, "projects", "-p", name+".jsonl"), transcript.String())
+	}
+	saved := pauseClock
+	t.Cleanup(func() { pauseClock = saved })
+	pauseClock = steppedPause{Clock: clock.Real, onSleep: func(time.Duration) { cancel() }}
+	summary, err := store.IngestUnhooked(ctx, UnhookedSearch{Roots: []string{root}, Since: time.Now().Add(-time.Hour), Budget: time.Minute})
+	if marked := count(t, store, "unhooked_files"); err == nil || marked != 1 || summary.Files != marked {
+		t.Errorf("a cut ingest = %+v, %v with %d transcripts marked read; want an error and that 1 counted", summary, err, marked)
+	}
+}

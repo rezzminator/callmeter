@@ -187,8 +187,13 @@ type callmeterRun struct {
 	// transcript is what this run found of the main transcript (observe), stored
 	// the part of it a committed write holds.
 	transcript, stored string
-	// withdrawn are the prompts the transcript shows pulled back from the queue (readWithdrawn), dropped from the store in the run's first write.
+	// withdrawn are the prompts the transcript shows pulled back from the queue (readWithdrawn), dropped from the store in the run's first committed write.
 	withdrawn []callmeter.WithdrawnPrompt
+	// pending: the run has more writes to make, so none of them counts it done;
+	// its last one (record) does, running last. cut: a write or a sweep of the
+	// run did not finish.
+	pending, cut bool
+	last         func(*callmeter.Tx) error
 }
 
 // afterEventCommit is a test seam, nil in production.
@@ -545,12 +550,14 @@ func (run *callmeterRun) record() {
 		run.event = run.eventOf()
 		if stopped {
 			run.turn = run.turnOf()
+			run.pending = true
 		}
 		run.recordAgent(stopped)
 	case eventStop:
 		run.event, run.turn = run.eventOf(), run.turnOf()
 		run.refresh = true // the main chat's requests resolve here
 		run.endsTurn = true
+		run.pending = true
 		run.resolvePending("", p.TranscriptPath)
 		run.resolveAgentsPending(p.TranscriptPath)
 		run.resolveUnfinished()
@@ -571,6 +578,7 @@ func (run *callmeterRun) record() {
 			// within sessionEndBudget. Claude Code may end a session without
 			// running SessionEnd; report-time recovery settles that session
 			// once it is quiet (callmeter.RecoverQuiet).
+			run.pending = true
 			run.write(p.ToolUseID, nil)
 			if run.gaveUp {
 				return
@@ -589,8 +597,9 @@ func (run *callmeterRun) record() {
 		}
 		run.endsTurn = p.HookEventName == callmeter.EventStopFailure
 	}
-	if run.batches == 0 || run.transcript != run.stored {
-		run.write(p.ToolUseID, nil) // this run's own rows: events, turns, the session, its transcript's state
+	if run.pending || run.batches == 0 || run.transcript != run.stored {
+		run.pending = false
+		run.write(p.ToolUseID, run.last) // this run's own rows: events, turns, the session, its transcript's state
 	}
 }
 
@@ -1210,10 +1219,13 @@ func (run *callmeterRun) recordAgent(stopped bool) {
 		if err != nil {
 			return err
 		}
-		latest := !stopped.Valid || run.now >= stopped.Int64
-		if err := tx.UpsertAgent(run.ctx, stop, callmeter.KeepMax); err != nil {
+		// A stop's row is written last, so the stored events say what the
+		// agents row does not yet.
+		event, err := tx.LastAgentStopEvent(run.ctx, p.AgentID)
+		if err != nil {
 			return err
 		}
+		latest := (!stopped.Valid || run.now >= stopped.Int64) && run.now >= event
 		if err := tx.UpsertAgent(run.ctx, prompt, callmeter.FillEmpty); err != nil {
 			return err
 		}
@@ -1235,6 +1247,14 @@ func (run *callmeterRun) recordAgent(stopped bool) {
 		}
 		return tx.UpsertAgent(run.ctx, *model, callmeter.FillEmpty)
 	})
+	// The stop is stored once its sweep committed: an agent with none is read
+	// again (Store.SettledAgents).
+	run.last = func(tx *callmeter.Tx) error {
+		if run.cut {
+			return nil
+		}
+		return tx.UpsertAgent(run.ctx, stop, callmeter.KeepMax)
+	}
 	run.resolvePending(p.AgentID, transcript)
 	run.sweepRequests(p.AgentID, transcript, false)
 }
@@ -1470,7 +1490,9 @@ func (run *callmeterRun) sweepRequests(agentID, transcript string, settle bool) 
 			return
 		}
 		if err := settleClock.Sleep(run.ctx, callmeter.WritePause); err != nil {
-			run.fault(callmeter.StageStore, "", fmt.Errorf("pause the sweep of %s: %w", transcript, err))
+			run.cut = true
+			run.lose(callmeter.StageStore, "", fmt.Errorf("pause the sweep of %s: %w", transcript, err),
+				verdict{outcome.Cut, outcome.Signal})
 			return
 		}
 		if run.overBudget() {
@@ -1692,13 +1714,18 @@ func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) (
 		if err := run.runRows(tx); err != nil {
 			return err
 		}
+		if run.pending {
+			return nil
+		}
 		return run.end(tx)
 	})
 	if err != nil {
+		run.cut = true
 		run.faultHeld(&hold, held, false, callmeter.StageStore, toolUseID, err, verdict{})
 		return false
 	}
 	run.stored = run.transcript
+	run.withdrawn = nil
 	run.wrote = true
 	run.out.Committed()
 	if afterEventCommit != nil {
