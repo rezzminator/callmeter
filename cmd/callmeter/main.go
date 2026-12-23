@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"runtime/debug"
+	"syscall"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/callmeter/command"
@@ -26,9 +28,10 @@ import (
 // version is set at build time: -ldflags "-X main.version={v}".
 var version = "dev"
 
-const usage = `usage: callmeter {hook|meter|install-ping|report|classify|redact|doctor|version|help}
+const usage = `usage: callmeter {hook|meter|import-readings|install-ping|report|classify|redact|doctor|version|help}
   hook      record the hook payload on stdin into the call store
   meter     pass the status line payload on stdin through to stdout and record its usage meters; always exits 0
+  import-readings  store past usage-meter readings from a JSON-lines file or stdin; a repeat adds nothing
   install-ping  send the anonymous install count, at most once a UTC day; always exits 0
   report    print a report over the call store
   classify  label the tool calls on stdin by what they did (edit, test, git, ...), optionally with a rules file; touches no store
@@ -60,6 +63,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.
 			return runHook(stdin, stderr, getenv)
 		case "meter":
 			return runMeter(stdin, stdout, stderr, getenv)
+		case "import-readings":
+			return meterentry.Import(args[1:], stdin, stdout, stderr, getenv)
 		case "install-ping":
 			return installping.CLI(stderr, getenv)
 		case "report":
@@ -111,6 +116,7 @@ func runMeter(stdin io.Reader, stdout, stderr io.Writer, getenv paths.Getenv) (c
 			code = 0
 		}
 	}()
+	signal.Ignore(syscall.SIGPIPE) // a pipe closed after it is a write error, never the end of the run
 	return meterentry.CLI(stdin, stdout, stderr, getenv)
 }
 

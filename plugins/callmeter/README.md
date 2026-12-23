@@ -12,7 +12,9 @@ Each tool call with its sanitized input, duration, failure, the bytes it produce
 /callmeter:report {topic} [--since D] [--project P] [--agent-type T] [--session S] [--limit N] [--json]
 ```
 
-Topics: `files`, `writes`, `commands`, `context`, `sequences`, `faults`, `sessions`, `prompts`, `effort`, `tokens`, `agents`, `outcomes`, `coverage`, `events`, `compactions`, `cost`, `hooks`, `turns`, `resumes`, `waiting`.
+Topics: `files`, `writes`, `commands`, `context`, `sequences`, `faults`, `sessions`, `prompts`, `effort`, `tokens`, `agents`, `outcomes`, `coverage`, `events`, `compactions`, `cost`, `hooks`, `turns`, `resumes`, `waiting`, `cache`, `meter`, `weekly-limit`.
+
+`/callmeter:weekly-limit [HOST ...]` estimates what a subscription's weekly limit is worth in API list dollars, other machines counted over ssh.
 
 ## Your own questions
 

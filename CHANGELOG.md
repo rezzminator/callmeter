@@ -2,14 +2,25 @@
 
 Every release of callmeter. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `v<version>`, with a GitHub release carrying the section below and the four platform binaries.
 
-## Unreleased
+## [Unreleased]
+
+### Added
+
+- `/callmeter:weekly-limit [HOST ...]`, over the new report topic `weekly-limit`: per account, the usual weekly limit in API list dollars (median, range, weeks used and weeks left out with why), the running week with every reset, stall and rate change cut apart, its implied limit with the range whole percentages allow, the multiple of the usual limit, and the dollars left. Other machines named on the command, in `hosts` of `config.json` or in `CALLMETER_HOSTS` are asked over ssh, or read from a file `--export` wrote (`--from FILE`); a request two machines hold counts once. Everything that makes a figure read low is named, and the figure then says `at least`.
+- The topic counts the transcripts of config homes no hook covers (sandboxes, tests, headless runs), found by a bounded search and kept in the new tables `unhooked_requests` and `unhooked_files`; no other topic counts them. `unhooked_roots` or `CALLMETER_UNHOOKED_ROOTS` adds directories to the search.
+- `callmeter import-readings [FILE]` stores past usage-meter readings from JSON lines; a repeat adds nothing.
+- Prices for `claude-opus-5-6` and `claude-sonnet-5-6`: requests of these models that had no price get one in every topic.
 
 ### Changed
 
+- `callmeter meter` keeps the climb of a meter cleared before its reset time: a percentage below what the window had reached is stored once more per chat.
+- The `meter` topic gives a window whose meter was cleared one row per climb, pools the seats of one account into one row, takes resets within 10 minutes of each other as one window, and drops a reading an idle chat repeated late.
+- An option variable holding a bad value costs its own option alone; the other options keep theirs.
 - Built with Go 1.27.5, modernc.org/sqlite 1.64.0 and mvdan.cc/sh 3.15.0.
 
 ### Fixed
 
+- `callmeter meter` passes a status line payload over 1 MiB on whole. When the next command of the pipe has already exited, it still stores the reading and exits 0.
 - A plugin log, `callmeter.log` or `missed.log` row written after an append cut short (a full disk) starts on its own line, so only the torn row is lost, not the next one too.
 
 ## [0.8.2] — 2026-12-22

@@ -2,7 +2,6 @@ package report
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -19,9 +18,11 @@ import (
 // requests alone), that spend per 1% of the meter (USD PER 1% = USD / LAST %),
 // the meter's whole 100% at that rate (FULL USD), and the spend per 1% between
 // the first and last reading alone (SLOPE USD PER 1%), which leaves out what
-// was spent before the first reading. A window whose length is unknown (a
-// meter other than five_hour, seven_day* and weekly*), a reading keyed by its
-// seat for want of an account, or a percentage too small to divide by is "-".
+// was spent before the first reading. A meter cleared before its reset time
+// starts a new row there, its USD counted from that row's first reading. A
+// window whose length is unknown (a meter other than five_hour, seven_day* and
+// weekly*), a reading keyed by its seat for want of an account, or a percentage
+// too small to divide by is "-".
 func Meter(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf) (*Table, error) {
 	n := newNames(nameOf)
 	// a meter is the account's: only the window narrows it, its notes included
@@ -38,51 +39,32 @@ func Meter(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf)
 		return t, err
 	}
 	where, args := window.scoped(scope{ts: "m.ts"})
-	var windows []*meterWindow
-	err = query(ctx, store, "meter readings",
-		`SELECT m.account_uuid, m.seat_dir, m.rate_limit_tier, m.meter, m.resets_at, m.ts, m.used_percentage
-		FROM meter_readings m WHERE `+where+`
-		ORDER BY m.resets_at DESC, COALESCE(m.account_uuid, m.seat_dir), m.meter, m.ts, m.used_percentage`,
-		args,
-		func(r rowSource) error {
-			var account, seat, tier sql.NullString
-			var meter string
-			var resets, ts int64
-			var pct float64
-			if err := r.Scan(&account, &seat, &tier, &meter, &resets, &ts, &pct); err != nil {
-				return err
-			}
-			last := len(windows) - 1
-			if last < 0 || windows[last].account != account || windows[last].seat != seat ||
-				windows[last].meter != meter || windows[last].resets != resets {
-				windows = append(windows, &meterWindow{account: account, seat: seat, meter: meter, resets: resets,
-					firstTS: ts, firstPct: pct})
-				last++
-			}
-			w := windows[last]
-			w.readings++
-			w.lastTS, w.lastPct = ts, pct
-			if tier.Valid {
-				w.tier = tier.String
-			}
-			return nil
-		})
+	readings, err := loadReadings(ctx, store, where, args)
 	if err != nil {
 		return nil, err
 	}
+	windows := meterWindows(readings)
 	if t.Notes, err = topicNotes(ctx, store, window, n, false); err != nil {
 		return nil, err
 	}
 	var unpriced int64
-	for i, w := range windows {
-		if i == f.limit() {
+	for _, w := range windows {
+		if len(t.Rows) == f.limit() {
 			break
 		}
-		if err := w.spend(ctx, store); err != nil {
+		line, priced, err := w.spendLine(ctx, store)
+		if err != nil {
 			return nil, err
 		}
-		unpriced += w.unpriced
-		t.Rows = append(t.Rows, w.row())
+		passes := w.passes()
+		if priced {
+			last := passes[len(passes)-1].points
+			_, unpricedHere := line.between(w.start(), last[len(last)-1].ts)
+			unpriced += unpricedHere
+		}
+		for i := len(passes) - 1; i >= 0 && len(t.Rows) < f.limit(); i-- {
+			t.Rows = append(t.Rows, w.row(passes[i], i > 0, line, priced))
+		}
 	}
 	if len(windows) > 0 {
 		t.Notes = append(t.Notes, "USD counts the Claude requests this store recorded under the account; "+
@@ -92,21 +74,6 @@ func Meter(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf)
 		t.Notes = append(t.Notes, fmt.Sprintf("%d requests of a model the price list does not name are left out of USD", unpriced))
 	}
 	return t, nil
-}
-
-type meterWindow struct {
-	account, seat     sql.NullString
-	tier, meter       string
-	resets            int64 // Unix ms
-	readings          int64
-	firstTS, lastTS   int64
-	firstPct, lastPct float64
-	// spend: USD micros up to the first and the last reading, and the
-	// requests in the window with no price; valid once spend ran on a window of
-	// known length and account.
-	toFirst, toLast int64
-	unpriced        int64
-	priced          bool
 }
 
 // meterLength is how long a meter's window runs before its reset: zero when
@@ -130,53 +97,61 @@ func meterModel(meter string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(meter, "seven_day"), "_")
 }
 
-func (w *meterWindow) spend(ctx context.Context, store *callmeter.Store) error {
-	length := meterLength(w.meter)
-	if !w.account.Valid || length == 0 {
-		return nil
+// lastRead is the time of the window's last reading, Unix ms.
+func (w *meterWindow) lastRead() int64 { return w.points[len(w.points)-1].ts }
+
+// start is when the window opened, Unix ms.
+func (w *meterWindow) start() int64 { return w.resets - meterLength(w.meter).Milliseconds() }
+
+// spendLine is the spend the window's meter counts; priced is false for a
+// window of unknown length or account.
+func (w *meterWindow) spendLine(ctx context.Context, store *callmeter.Store) (line spendLine, priced bool, err error) {
+	if w.account == "" || meterLength(w.meter) == 0 {
+		return line, false, nil
 	}
-	statement := `SELECT COALESCE(SUM(CASE WHEN ts <= ? THEN cost_usd_micros END), 0), COALESCE(SUM(cost_usd_micros), 0),
-			COALESCE(SUM(cost_usd_micros IS NULL), 0)
-		FROM requests WHERE account_uuid = ? AND ts > ? AND ts <= ? AND COALESCE(pending, 0) = 0
-			AND lower(COALESCE(model, '')) NOT LIKE 'gpt-%'`
-	args := []any{w.firstTS, w.account.String, w.resets - length.Milliseconds(), w.lastTS}
-	if model := meterModel(w.meter); model != "" {
-		statement += ` AND lower(model) LIKE ?`
-		args = append(args, "%"+strings.ToLower(model)+"%")
+	spends, err := loadSpends(ctx, store, spendQuery{From: w.start(), To: w.points[len(w.points)-1].ts, Account: w.account})
+	if err != nil {
+		return line, false, fmt.Errorf("callmeter report: price meter %s of account %s: %w", w.meter, w.account, err)
 	}
-	if err := store.DB().QueryRowContext(ctx, statement, args...).Scan(&w.toFirst, &w.toLast, &w.unpriced); err != nil {
-		return fmt.Errorf("callmeter report: price meter %s of account %s: %w", w.meter, w.account.String, err)
-	}
-	w.priced = true
-	return nil
+	model := strings.ToLower(meterModel(w.meter))
+	return newSpendLine(spends, func(s Spend) bool { return strings.Contains(strings.ToLower(s.Model), model) }), true, nil
 }
 
-func (w *meterWindow) row() []string {
-	owner := w.seat.String
-	if w.account.Valid {
-		owner = w.account.String
-		if len(owner) > 8 {
-			owner = owner[:8]
-		}
+// row is one pass's row. The spend of a pass after a cleared meter runs from
+// its first reading, so its rate is the slope.
+func (w *meterWindow) row(pass meterPass, cleared bool, line spendLine, priced bool) []string {
+	owner := w.seat
+	if w.account != "" {
+		owner = shortAccount(w.account)
 	}
 	tier := w.tier
 	if tier == "" {
 		tier = "-"
 	}
+	first, last := pass.points[0], pass.points[len(pass.points)-1]
 	spent, perPct, full, slope := "-", "-", "-", "-"
-	if w.priced {
-		spent = fmt.Sprintf("%.2f", float64(w.toLast)/1e6)
-		if w.lastPct >= 1 {
-			rate := float64(w.toLast) / 1e6 / w.lastPct
+	if priced {
+		from, climbed := w.start(), last.pct
+		if cleared {
+			from, climbed = first.ts, last.pct-first.pct
+		}
+		micros, _ := line.between(from, last.ts)
+		spent = fmt.Sprintf("%.2f", float64(micros)/1e6)
+		if climbed >= 1 {
+			rate := float64(micros) / 1e6 / climbed
 			perPct, full = fmt.Sprintf("%.2f", rate), fmt.Sprintf("%.0f", rate*100)
 		}
-		if rise := w.lastPct - w.firstPct; rise >= 5 {
-			slope = fmt.Sprintf("%.2f", float64(w.toLast-w.toFirst)/1e6/rise)
+		if rise := last.pct - first.pct; rise >= 5 {
+			since, _ := line.between(first.ts, last.ts)
+			slope = fmt.Sprintf("%.2f", float64(since)/1e6/rise)
 		}
 	}
-	return []string{owner, tier, w.meter, stampCell(&w.resets), fmt.Sprint(w.readings), percentCell(w.firstPct),
-		percentCell(w.lastPct), spent, perPct, full, slope}
+	return []string{owner, tier, w.meter, stampCell(&w.resets), fmt.Sprint(len(pass.points)), percentCell(first.pct),
+		percentCell(last.pct), spent, perPct, full, slope}
 }
+
+// shortAccount is an account id as the tables print it.
+func shortAccount(account string) string { return account[:min(8, len(account))] }
 
 // percentCell is a meter percentage, its decimals kept only when it has some.
 func percentCell(p float64) string {

@@ -28,6 +28,7 @@ Fixed headings, fixed order. The behaviour under test is [design.md](design.md);
 
 ## Mock boundary
 
+- Replaced in the `weekly-limit` command tests: `remote`, the ssh runner, and `tempRoots`, the system temp directories searched for unhooked homes (`internal/callmeter/command/weeklylimit.go`); no test opens an ssh connection or walks the real `/tmp`.
 - Always real: SQLite under `t.TempDir()`, never a mock; the filesystem under the jail; `python3` for the Python parser (its absence fails the test, never skips it).
 - The download server is a local `httptest` server; a test never reaches GitHub.
 - A real Claude Code only in e2e. Every other test feeds captured payloads.
@@ -35,7 +36,7 @@ Fixed headings, fixed order. The behaviour under test is [design.md](design.md);
 
 ## Environments and cleanup
 
-- Every package with tests except `e2e/` has a `TestMain` calling `testjail.Run(m)`: `HOME`, `TMPDIR` and `CALLMETER_HOME` point into temp dirs, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_SESSION_ID` and `CALLMETER_COST_LEDGER_DIR` are cleared, so no test reads a real cost ledger. Resolving `CALLMETER_HOME` unset under `go test` is an error, never the real home.
+- Every package with tests except `e2e/` has a `TestMain` calling `testjail.Run(m)`: `HOME`, `TMPDIR` and `CALLMETER_HOME` point into temp dirs, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_SESSION_ID`, `CALLMETER_COST_LEDGER_DIR`, `CALLMETER_HOSTS` and `CALLMETER_UNHOOKED_ROOTS` are cleared, so no test reads a real cost ledger. Resolving `CALLMETER_HOME` unset under `go test` is an error, never the real home.
 - `e2e/` keeps the real `HOME` and seat (Claude Code needs its login) and sets `CALLMETER_HOME` to a fresh scratch dir under `/tmp/callmeter/e2e/` per run.
 - Tests never touch `~/.local/state/callmeter`.
 - e2e loads the plugin per session with `--plugin-dir` and `--setting-sources project,local`, so a dev install enabled in a seat's user settings never reaches it; the dev install is the only host install (`CLAUDE.md` § Runtime).

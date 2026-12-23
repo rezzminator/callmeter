@@ -38,6 +38,9 @@ const stage = "meter"
 func CLI(stdin io.Reader, stdout, stderr io.Writer, getenv paths.Getenv) int {
 	raw, readErr := io.ReadAll(io.LimitReader(stdin, payloadLimit+1))
 	_, writeErr := stdout.Write(raw)
+	if len(raw) > payloadLimit && writeErr == nil && readErr == nil {
+		_, writeErr = io.Copy(stdout, stdin) // never held, still passed on whole
+	}
 	if closer, ok := stdout.(io.Closer); ok {
 		writeErr = errors.Join(writeErr, closer.Close())
 	}
@@ -104,7 +107,7 @@ func record(ctx context.Context, readings []callmeter.Reading, session string, g
 	}
 	err = store.Batch(ctx, func(tx *callmeter.Tx) error {
 		for _, reading := range readings {
-			if err := tx.InsertReading(ctx, reading); err != nil {
+			if _, err := tx.InsertReading(ctx, reading); err != nil {
 				return err
 			}
 		}

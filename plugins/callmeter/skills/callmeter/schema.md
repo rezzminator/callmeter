@@ -121,14 +121,18 @@ One row per turn wall time Claude Code measured. Key `entry_id`. `session_id`, `
 
 ## meter_readings
 
-One row per distinct usage-meter value an account's status line reported, written by `callmeter meter` in the seat's status line command; a redraw repeating a value adds nothing. Key `reading_id`: `{account_uuid, else seat:{seat_dir}}|{meter}|{resets_at}|{used_percentage}`.
+One row per distinct usage-meter value an account's status line reported, written by `callmeter meter` in the seat's status line command, or brought in by `callmeter import-readings`; a redraw repeating a value adds nothing. Key `reading_id`: `{account_uuid, else seat:{seat_dir}}|{meter}|{resets_at}|{used_percentage}`, then `|{session_id}` for a percentage below what the window had reached (a meter cleared early, or an idle chat), or `|h{hour}` for a reading that names no chat (an imported one).
 
 - `ts`: when that value was first seen; `resets_at`: the meter window's reset, Unix ms (`five_hour` windows start 5 h before it, `seven_day*` and `weekly*` 7 days).
 - `meter`: `five_hour`, `seven_day`, `seven_day_{model}` (that model alone), or a model-scoped limit as `{kind}:{model}` (`weekly_scoped:fable`).
 - `used_percentage`: 0–100 as Claude Code reported it.
 - `account_uuid`, `organization_uuid`, `rate_limit_tier` (`default_claude_max_20x`, …): from the seat's `.claude.json`; never a name or email. NULL account: a seat with no subscription sign-in.
 - `seat_dir`, `host`, `session_id`: where the reading came from; the meter itself is the account's, whatever seat or chat read it.
-- Dollars per 1 % of a meter = the account's `SUM(requests.cost_usd_micros)/1e6` from the window's start (`resets_at` minus its length) to a reading's `ts`, over that reading's `used_percentage`; the `meter` report topic does this.
+- Dollars per 1 % of a meter = the account's `SUM(requests.cost_usd_micros)/1e6` from the window's start (`resets_at` minus its length) to a reading's `ts`, over that reading's `used_percentage`; the `meter` report topic does this, and `weekly-limit` over every machine.
+
+## unhooked_requests, unhooked_files
+
+Requests found in the transcripts of config homes the hooks do not cover, written by the `weekly-limit` report topic alone; in no other topic. `unhooked_requests`, key `request_id`: `session_id`, `ts`, `model`, the token columns of `requests`, `account_uuid`, `home_dir`, `api_request_id`; no price is stored. A `request_id` that is also in `requests` is the same request, and so is a `source` `ledger` row of `requests` whose `request_id` is an `api_request_id` here: count it once in a sum over both. `unhooked_files`, key `path`: the transcripts read, with `ts` and `size`.
 
 ## Joins
 

@@ -20,6 +20,7 @@ import (
 	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/callmeter/report"
 	"github.com/rezzminator/callmeter/internal/paths"
+	"github.com/rezzminator/callmeter/internal/runner"
 )
 
 // mapEnv is a Getenv over a fixed map.
@@ -390,12 +391,12 @@ func TestCallmeterCLIUnreadableTranscriptShowsAQuestionMarkAndOneNote(t *testing
 	}
 }
 
-// allTopics are the 22 report topics: the six ported, the eight of 5-b, the six
-// over the transcript metrics, then cache and meter.
+// allTopics are the 23 report topics: the six ported, the eight of 5-b, the six
+// over the transcript metrics, then cache, meter and weekly-limit.
 var allTopics = []string{
 	"files", "writes", "commands", "context", "sequences", "faults",
 	"sessions", "prompts", "effort", "tokens", "agents", "outcomes", "coverage", "events",
-	"compactions", "cost", "hooks", "turns", "resumes", "waiting", "cache", "meter",
+	"compactions", "cost", "hooks", "turns", "resumes", "waiting", "cache", "meter", "weekly-limit",
 }
 
 // seedEverything records something every one of the new topics reports, and an
@@ -467,6 +468,7 @@ func (fixture lab) seedEverything(t *testing.T) {
 		`INSERT INTO events (event_id, event, ts, session_id, source, detail) VALUES ('rs1', 'SessionStart', {ts}, 'sess-1', 'resume', '{}')`,
 		`INSERT INTO events (event_id, event, ts, session_id, detail) VALUES ('nt1', 'Notification', {ts}, 'sess-1', '{"notification_type":"idle_prompt"}')`,
 		`INSERT INTO meter_readings (reading_id, ts, meter, used_percentage, resets_at, account_uuid) VALUES ('mr1', {ts}, 'five_hour', 10, {ts} + 3600000, 'acct-1')`,
+		`INSERT INTO meter_readings (reading_id, ts, meter, used_percentage, resets_at, account_uuid) VALUES ('mr2', {ts}, 'seven_day', 10, {ts} + 3600000, 'acct-1')`,
 	} {
 		if _, err := store.DB().ExecContext(ctx, strings.ReplaceAll(statement, "{ts}", fmt.Sprint(ts))); err != nil {
 			t.Fatalf("seed %s: %v", statement, err)
@@ -701,7 +703,9 @@ func TestCallmeterCLIFiltersNarrowEveryTopicOrSayTheyCannot(t *testing.T) {
 		"turns":       {"--agent-type does not apply to turns"},
 		"resumes":     {"--agent-type does not apply to resumes"},
 		"waiting":     {"--agent-type does not apply to waiting"},
-		"meter":       {"--project does not apply to meter", "--agent-type does not apply to meter", "--session does not apply to meter"},
+		"weekly-limit": {"--project does not apply to weekly-limit", "--agent-type does not apply to weekly-limit",
+			"--session does not apply to weekly-limit"},
+		"meter": {"--project does not apply to meter", "--agent-type does not apply to meter", "--session does not apply to meter"},
 	}
 	for _, topic := range allTopics {
 		code, stdout, stderr := fixture.run("report", topic, "--since", "7d", "--project", "/work", "--session", "sess-1",
@@ -710,8 +714,9 @@ func TestCallmeterCLIFiltersNarrowEveryTopicOrSayTheyCannot(t *testing.T) {
 			t.Fatalf("report %s with every filter = %d\nstdout:\n%s\nstderr:\n%s", topic, code, stdout, stderr)
 		}
 		got := decodeReport(t, stdout)
-		// faults prints its fixed stage rows beside the latest --limit faults.
-		if len(got.Rows) > 3 && topic != "faults" {
+		// faults prints its fixed stage rows beside the latest --limit faults;
+		// weekly-limit limits the accounts, each several lines.
+		if len(got.Rows) > 3 && topic != "faults" && topic != "weekly-limit" {
 			t.Errorf("report %s --limit 3 printed %d rows", topic, len(got.Rows))
 		}
 		for _, note := range cannot[topic] {
@@ -1720,5 +1725,143 @@ func TestCallmeterCLIPluginLogExcludesRulesBody(t *testing.T) {
 	}
 	if row["event"] != "classify-failed" || row["msg"] == "" {
 		t.Fatalf("safe diagnostic missing: %v", row)
+	}
+}
+
+// sshAnswer stands in for ssh: each host's answer.
+type sshAnswer map[string]runner.RunResult
+
+func (answers sshAnswer) Run(_ context.Context, argv []string, _ runner.RunOptions) (runner.RunResult, error) {
+	host := argv[len(argv)-2]
+	result, known := answers[host]
+	if !known || argv[0] != "ssh" || argv[len(argv)-3] != "--" {
+		return runner.RunResult{ExitCode: -1}, fmt.Errorf("unexpected command %q", argv)
+	}
+	return result, nil
+}
+
+func (sshAnswer) LookPath(name string) (string, error) { return name, nil }
+
+// TestCallmeterCLIWeeklyLimitCountsEveryMachine: the hosts of config.json and
+// the command line and a saved export join this machine's store and its unhooked
+// homes; one that does not answer is named, never left out in silence.
+func TestCallmeterCLIWeeklyLimitCountsEveryMachine(t *testing.T) {
+	fixture := newLab(t)
+	fixture.seedRead(t, "toolu_1", "sess-1", "/work/one.md", fixture.seat)
+	now := time.Now()
+	resets := now.Add(24 * time.Hour).UnixMilli()
+	account := "aaaa1111-0000-0000-0000-000000000000"
+	db, err := callmeter.OpenDB(context.Background(), fixture.storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := now.Add(-2 * time.Hour).UnixMilli()
+	for _, statement := range []string{
+		"DELETE FROM requests",
+		fmt.Sprintf("INSERT INTO requests (request_id, ts, model, cost_usd_micros, cost_source, account_uuid) VALUES ('first', %d, 'claude-opus-5-5', 0, 'table', '%s')", now.Add(-20*24*time.Hour).UnixMilli(), account),
+		fmt.Sprintf("INSERT INTO requests (request_id, ts, model, cost_usd_micros, cost_source, account_uuid) VALUES ('own', %d, 'claude-opus-5-5', 100000000, 'table', '%s')", at, account),
+		fmt.Sprintf("INSERT INTO meter_readings (reading_id, ts, meter, used_percentage, resets_at, account_uuid) VALUES ('r', %d, 'seven_day', 40, %d, '%s')", at+1000, resets, account),
+	} {
+		if _, err := db.DB().Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sandbox := filepath.Join(fixture.userHome, "sandbox")
+	line := fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"id":"hidden","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":25000000,"output_tokens":0}}}`,
+		time.UnixMilli(at).UTC().Format(time.RFC3339))
+	for path, content := range map[string]string{
+		".claude.json":        fmt.Sprintf(`{"oauthAccount":{"accountUuid":%q}}`, account),
+		"projects/-p/s.jsonl": line + "\n",
+	} {
+		full := filepath.Join(sandbox, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	export := func(host, id string, usd int) string {
+		return fmt.Sprintf(`{"callmeter_usage":1,"host":%q,"since":1,"written":%d}
+{"spend":{"id":"own","ts":%d,"account":%q,"micros":100000000}}
+{"spend":{"id":%q,"ts":%d,"account":%q,"micros":%d}}
+{"end":2}
+`, host, now.UnixMilli(), at, account, id, at, account, usd*1_000_000)
+	}
+	saved := filepath.Join(t.TempDir(), "saved.jsonl")
+	if err := os.WriteFile(saved, []byte(export("laptop", "laptop-1", 300)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(t.TempDir(), "stale.jsonl")
+	if err := os.WriteFile(stale, []byte(strings.Replace(export("laptop", "laptop-1", 300), `"written"`, fmt.Sprintf(`"from":%d,"written":1,"end_of_head"`, now.UnixMilli()), 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.writeConfig(t, `{"hosts": ["box"]}`)
+	t.Cleanup(func() { remote = runner.Real{} })
+	for _, test := range []struct {
+		name, args, spent string
+		answers           sshAnswer
+		notes             []string // among the report's
+	}{
+		{"this machine and its host", "box", "$400 so far, $100 of it in homes without the hooks",
+			sshAnswer{"box": {Stdout: []byte(export("box", "box-1", 200))}}, nil},
+		{"a second host and a saved export", "other --from " + saved, "$1,100 so far, $100 of it in homes without the hooks",
+			sshAnswer{"box": {Stdout: []byte(export("box", "box-1", 200))}, "other": {Stdout: []byte(export("other", "other-1", 400))}}, nil},
+		{"an old export that starts late", "--from " + stale, "at least $700 so far, $100 of it in homes without the hooks",
+			sshAnswer{"box": {Stdout: []byte(export("box", "box-1", 200))}},
+			[]string{"export " + stale + " reads only from " + now.UTC().Format("2006-01-02") + ": its earlier use is not counted",
+				"export " + stale + " was written at 1970-01-01 00:00: use on that machine since then is not counted"}},
+		{"a host that is down", "", "at least $200 so far, $100 of it in homes without the hooks",
+			sshAnswer{"box": {ExitCode: 255, Stderr: []byte("banner\nssh: connect to host box: timed out\n")}},
+			[]string{"host box is NOT counted: exit code 255: ssh: connect to host box: timed out"}},
+		{"a host with an older callmeter", "", "at least $200 so far, $100 of it in homes without the hooks",
+			sshAnswer{"box": {ExitCode: 2, Stderr: []byte("usage")}},
+			[]string{"host box is NOT counted: its callmeter is older than this one and has no weekly-limit: update the plugin there"}},
+		{"a host cut off", "", "at least $200 so far, $100 of it in homes without the hooks",
+			sshAnswer{"box": {Stdout: []byte(`{"callmeter_usage":1,"host":"box"}`)}},
+			[]string{"host box is NOT counted: the usage export breaks off after 0 rows: EOF"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			remote = test.answers
+			code, stdout, stderr := fixture.run(append([]string{"report", "weekly-limit", "--json"}, strings.Fields(test.args)...)...)
+			got := decodeReport(t, stdout)
+			spent := ""
+			for _, row := range got.Rows {
+				if row[1] == "spent" {
+					spent = row[2]
+				}
+			}
+			if code != 0 || spent != test.spent {
+				t.Errorf("weekly-limit = %d, spent %q; want 0, %q\n%s\n%s", code, spent, test.spent, stdout, stderr)
+			}
+			var notCounted []string
+			for _, note := range got.Notes {
+				if strings.Contains(note, "NOT counted") || strings.HasPrefix(note, "export ") {
+					notCounted = append(notCounted, note)
+				}
+			}
+			if !slices.Equal(notCounted, test.notes) {
+				t.Errorf("notes of what is not counted = %q, want %q", notCounted, test.notes)
+			}
+		})
+	}
+	code, stdout, stderr := fixture.run("report", "weekly-limit", "--export")
+	usage, err := report.ReadExport(strings.NewReader(stdout))
+	if code != 0 || err != nil || len(usage.Spends) != 3 || len(usage.Readings) != 1 {
+		t.Errorf("--export = %d, %v, want this machine's 3 requests and 1 reading\n%s\n%s", code, err, stdout, stderr)
+	}
+	// Without a store here the other machines are counted all the same.
+	bare := newLab(t)
+	remote = sshAnswer{"box": {Stdout: []byte(export("box", "box-1", 200))}}
+	if code, stdout, stderr := bare.run("report", "weekly-limit", "box"); code != 0 || !strings.Contains(stdout, "counted: Claude Code on") || !strings.Contains(stdout, ", box;") {
+		t.Errorf("with no store here = %d, want box counted\n%s\n%s", code, stdout, stderr)
+	}
+	for _, args := range [][]string{{"weekly-limit", "-", "--export"}, {"weekly-limit", "--", "-oProxyCommand=x"}, {"files", "--export"}, {"files", "--from", saved}} {
+		if code, stdout, _ := fixture.run(append([]string{"report"}, args...)...); code != 2 || stdout != "" {
+			t.Errorf("report %q = %d, stdout %q; want 2 and nothing", args, code, stdout)
+		}
 	}
 }

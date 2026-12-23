@@ -44,6 +44,8 @@ type Filter struct {
 	OwnSeat string
 	// CostView is the cost topic's view: "chat" (the default), "agent" or "call".
 	CostView string
+	// WeeklyLimit is the weekly-limit topic's gathered input; nil for every other.
+	WeeklyLimit *WeeklyLimitInput
 	// Ledger is what the cost ledger ingest found; nil when none was read.
 	Ledger *callmeter.LedgerSummary
 }
@@ -110,6 +112,7 @@ type Table struct {
 	Rows   [][]string
 	Notes  []string // one line per named gap
 	Empty  string   // the body line when Rows is empty; "" is EmptyLine
+	Detail any      // the numbers behind the rows, in --json alone; nil for none
 }
 
 // Render writes the heading, the fixed-width rows (or EmptyLine) and the
@@ -154,6 +157,7 @@ type jsonTable struct {
 	Columns []string   `json:"columns"`
 	Rows    [][]string `json:"rows"`
 	Notes   []string   `json:"notes"`
+	Detail  any        `json:"detail,omitempty"`
 }
 
 // RenderJSON writes the table as the one --json object: the topic, `store`
@@ -163,7 +167,7 @@ type jsonTable struct {
 func (t *Table) RenderJSON(w io.Writer, topic string) error {
 	out := jsonTable{
 		Topic: topic, Store: "present", Title: t.Title,
-		Columns: nonNil(t.Header), Rows: t.Rows, Notes: nonNil(t.Notes),
+		Columns: nonNil(t.Header), Rows: t.Rows, Notes: nonNil(t.Notes), Detail: t.Detail,
 	}
 	if out.Rows == nil {
 		out.Rows = [][]string{}
@@ -289,7 +293,7 @@ var inapplicable = map[string][]string{
 	"compactions": {"agent-type"}, "cost": {"agent-type"}, "hooks": {"agent-type"},
 	"turns": {"agent-type"}, "resumes": {"agent-type"}, "waiting": {"agent-type"},
 	// a meter is an account's, whatever chat or project read it
-	"meter": {"project", "agent-type", "session"},
+	"meter": {"project", "agent-type", "session"}, "weekly-limit": {"project", "agent-type", "session"},
 }
 
 // InapplicableNotes names every flag set on the command line that topic
