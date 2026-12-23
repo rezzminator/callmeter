@@ -1839,7 +1839,7 @@ func TestRecoverQuietBackfillsAStopsReplyNeverStored(t *testing.T) {
 
 // TestRecoverQuietMarksAnUnfillableAgentTurnOnce: an agent turn with a stop and
 // no request in its span whose transcript holds only a reply older than the
-// session's first hook (requestFills never writes it) is read in full and still
+// session's first hook (requestUnsettled never reports it) is read in full and still
 // cannot be filled: one transcript fault says so, and the session stops being a
 // candidate, so a later report never reads it again.
 func TestRecoverQuietMarksAnUnfillableAgentTurnOnce(t *testing.T) {
@@ -2533,18 +2533,101 @@ func TestRequestFillsAMissingIteration(t *testing.T) {
 	if err := store.Batch(ctx, func(tx *Tx) error { return tx.SettleRequest(ctx, stored, nil, 0) }); err != nil {
 		t.Fatal(err)
 	}
-	fills, err := store.requestFills(ctx, r, nil, 0)
+	fills, err := store.requestUnsettled(ctx, r, nil, 0, FillEmpty)
 	if err != nil || !fills {
-		t.Fatalf("requestFills without the iteration row = %v, %v; want true", fills, err)
+		t.Fatalf("requestUnsettled without the iteration row = %v, %v; want true", fills, err)
 	}
 	if err := store.Batch(ctx, func(tx *Tx) error { return tx.RecoverRequest(ctx, r, nil, 0) }); err != nil {
 		t.Fatal(err)
 	}
-	if fills, err = store.requestFills(ctx, r, nil, 0); err != nil || fills {
-		t.Fatalf("requestFills with the iteration stored = %v, %v; want false", fills, err)
+	if fills, err = store.requestUnsettled(ctx, r, nil, 0, FillEmpty); err != nil || fills {
+		t.Fatalf("requestUnsettled with the iteration stored = %v, %v; want false", fills, err)
 	}
 	if got := count(t, store, "request_iterations"); got != 1 {
 		t.Errorf("request_iterations holds %d rows, want 1", got)
+	}
+}
+
+// TestRequestUnsettledIsWhatASettleWouldChange: a sweep skips exactly the
+// requests its write would leave as they stand. Each case changes one thing of
+// a settled request, or of what is read for it; once a request reported
+// unsettled is written, it is settled.
+func TestRequestUnsettledIsWhatASettleWouldChange(t *testing.T) {
+	ctx := context.Background()
+	const since = 100
+	base := func() Request {
+		return Request{
+			RequestID: "msg_1", SessionID: Ptr("sess-1"), PromptID: Ptr("p-1"), TS: Ptr(int64(since)), Model: Ptr("claude-opus-4-8"),
+			InputTokens: Ptr(int64(3)), OutputTokens: Ptr(int64(5)), APIRequestID: Ptr("req_1"),
+			Pending: Ptr(false), Source: Ptr(SourceHook), Iterations: []Iteration{fallbackIteration()},
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		stored string // a statement run over the settled request
+		read   func(*Request)
+		mode   Mode
+		want   bool
+	}{
+		{name: "settled"},
+		{name: "settled, filling", mode: FillEmpty},
+		{name: "other tokens", read: func(r *Request) { r.OutputTokens = Ptr(int64(6)) }, want: true},
+		{name: "other tokens, filling", read: func(r *Request) { r.OutputTokens = Ptr(int64(6)) }, mode: FillEmpty},
+		{name: "still pending", stored: "UPDATE requests SET pending = 1", want: true},
+		{name: "missing tokens, filling", stored: "UPDATE requests SET output_tokens = NULL", mode: FillEmpty, want: true},
+		{name: "missing prompt", stored: "UPDATE requests SET prompt_id = NULL", want: true},
+		{name: "other prompt", read: func(r *Request) { r.PromptID = Ptr("p-2") }},
+		{name: "another session's row", read: func(r *Request) { r.SessionID, r.OutputTokens = Ptr("sess-2"), Ptr(int64(0)) }},
+		{name: "another agent's row", read: func(r *Request) { r.AgentID, r.OutputTokens = Ptr("a1"), Ptr(int64(0)) }},
+		{name: "absent before the window", stored: "DELETE FROM requests", read: func(r *Request) { r.TS = Ptr(int64(since - 1)) }},
+		{name: "absent at the window's start", stored: "DELETE FROM requests", want: true},
+		{name: "absent with no time", stored: "DELETE FROM requests", read: func(r *Request) { r.TS = nil }, want: true},
+		{name: "call naming no request", stored: "UPDATE calls SET request_id = NULL", want: true},
+		{name: "call naming no request, uncounted", stored: "UPDATE calls SET request_id = NULL; UPDATE requests SET calls = 0", want: true},
+		{name: "wrong count of calls", stored: "UPDATE requests SET calls = 2", want: true},
+		{name: "missing iteration", stored: "DELETE FROM request_iterations", want: true},
+		{name: "other iteration", stored: "UPDATE request_iterations SET output_tokens = output_tokens + 1", want: true},
+		{name: "other iteration, filling", stored: "UPDATE request_iterations SET output_tokens = output_tokens + 1", mode: FillEmpty},
+		{name: "ledger row to adopt", stored: "INSERT INTO requests (request_id, source) VALUES ('req_1', 'ledger')", want: true},
+		{name: "ledger row, priced by the ledger already",
+			stored: "INSERT INTO requests (request_id, source) VALUES ('req_1', 'ledger'); UPDATE requests SET cost_source = 'ledger'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openTestStore(t)
+			settle := func(r Request, mode Mode) {
+				t.Helper()
+				if err := store.Batch(ctx, func(tx *Tx) error { return tx.settleRequest(ctx, r, []string{"toolu_1"}, since, mode) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unsettled := func(r Request) bool {
+				t.Helper()
+				got, err := store.requestUnsettled(ctx, r, []string{"toolu_1"}, since, tc.mode)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			if err := store.UpsertCall(ctx, Call{ToolUseID: "toolu_1", SessionID: Ptr("sess-1"), TS: Ptr(int64(since))}, Overwrite); err != nil {
+				t.Fatal(err)
+			}
+			settle(base(), Overwrite)
+			if tc.stored != "" {
+				if _, err := store.db.ExecContext(ctx, tc.stored); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := base()
+			if tc.read != nil {
+				tc.read(&r)
+			}
+			if got := unsettled(r); got != tc.want {
+				t.Fatalf("unsettled = %v, want %v", got, tc.want)
+			}
+			if settle(r, tc.mode); unsettled(r) {
+				t.Errorf("unsettled after its write, want settled")
+			}
+		})
 	}
 }
 

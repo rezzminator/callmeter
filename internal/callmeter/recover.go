@@ -813,7 +813,7 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 				}
 				ApplyUsage(&request, read.RequestUsage)
 				built[read.MessageID] = requestWrite{request: request, ids: read.ToolUseIDs}
-				fills, err := s.requestFills(ctx, request, read.ToolUseIDs, since)
+				fills, err := s.requestUnsettled(ctx, request, read.ToolUseIDs, since, FillEmpty)
 				if err != nil {
 					return err
 				}
@@ -1596,41 +1596,72 @@ func (s *Store) lostTurnEnd(ctx context.Context, sessionID, transcript string, s
 	return end, true, nil
 }
 
-// requestFills reports whether RecoverRequest of r would change the store: the
-// row is absent and not older than since, or of an unknown time the window
-// cannot judge (so it would be written), a column r
-// provides is NULL in the stored row, an iteration r carries has no
-// request_iterations row (on a store that has the table), or a call of
-// toolUseIDs names no request.
-// It reads outside the write transaction, so a fully settled request costs the
-// report no write at all.
-func (s *Store) requestFills(ctx context.Context, r Request, toolUseIDs []string, since int64) (bool, error) {
-	columns := r.columns()
-	names := make([]string, len(columns))
-	values := make([]any, len(columns))
-	targets := make([]any, len(columns))
-	for i, c := range columns {
-		names[i] = c.name
-		targets[i] = &values[i]
+// RequestUnsettled reports whether Tx.SettleRequest of r would change the
+// store, read outside the write transaction: a Stop sweeps every request of its
+// transcript, nearly all of them settled by the Stop before.
+func (s *Store) RequestUnsettled(ctx context.Context, r Request, toolUseIDs []string, since int64) (bool, error) {
+	return s.requestUnsettled(ctx, r, toolUseIDs, since, Overwrite)
+}
+
+// requestUnsettled reports whether settleRequest of r in mode would change the
+// store: the row is absent and not older than since, or of an unknown time the
+// window cannot judge (so it would be written); or r's session and agent own
+// the row (ownedBy) and a column r provides is NULL in it, or differs where
+// mode overwrites it, an iteration r carries has no request_iterations row (on
+// a store that has the table) or, in Overwrite, another one, or a call of
+// toolUseIDs names no request. In Overwrite, the sweep's mode, so do a count of
+// calls that is not the calls' own and a 'ledger' row waiting to be adopted
+// (adoptLedgerRow).
+// It reads outside the write transaction, so a fully settled request costs no
+// write at all.
+func (s *Store) requestUnsettled(ctx context.Context, r Request, toolUseIDs []string, since int64, mode Mode) (bool, error) {
+	var differs []string
+	var args []any
+	for _, c := range r.settleColumns(s.complete) {
+		merge := mode
+		if c.mode != nil {
+			merge = *c.mode
+		}
+		if merge == FillEmpty {
+			differs = append(differs, c.name+" IS NULL")
+			continue
+		}
+		differs = append(differs, c.name+" IS NOT ?")
+		args = append(args, c.value)
 	}
+	if mode == Overwrite {
+		differs = append(differs, "calls IS NOT (SELECT COUNT(*) FROM calls WHERE request_id = requests.request_id)")
+		if s.complete && r.APIRequestID != nil {
+			differs = append(differs, `(cost_source IS NOT ? AND EXISTS (SELECT 1 FROM requests twin
+				WHERE twin.request_id = ? AND twin.source = ? AND twin.request_id != requests.request_id))`)
+			args = append(args, SourceLedger, *r.APIRequestID, SourceLedger)
+		}
+	}
+	args = append(args, r.SessionID, r.AgentID, r.RequestID)
+	var unsettled, owned bool
 	err := s.db.QueryRowContext(ctx,
-		"SELECT "+strings.Join(names, ", ")+" FROM requests WHERE request_id = ?", r.RequestID).Scan(targets...)
+		"SELECT "+strings.Join(differs, " OR ")+", "+ownedBy("requests.")+" FROM requests WHERE request_id = ?", args...).Scan(&unsettled, &owned)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r.TS == nil || *r.TS >= since, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("callmeter store %s: read stored request %q: %w", s.path, r.RequestID, err)
 	}
-	for _, value := range values {
-		if value == nil {
-			return true, nil
-		}
+	if unsettled || !owned {
+		return owned, nil
 	}
 	if s.complete {
+		same := "request_id = ? AND seq = ?"
+		if mode == Overwrite {
+			same += " AND " + strings.Join(iterationColumns, " IS ? AND ") + " IS ?"
+		}
 		for _, it := range r.Iterations {
+			key := []any{r.RequestID, it.Seq}
+			if mode == Overwrite {
+				key = append(key, it.values()...)
+			}
 			var stored int
-			if err := s.db.QueryRowContext(ctx,
-				"SELECT COUNT(*) FROM request_iterations WHERE request_id = ? AND seq = ?", r.RequestID, it.Seq).Scan(&stored); err != nil {
+			if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM request_iterations WHERE "+same, key...).Scan(&stored); err != nil {
 				return false, fmt.Errorf("callmeter store %s: read iteration %d of request %q: %w", s.path, it.Seq, r.RequestID, err)
 			}
 			if stored == 0 {

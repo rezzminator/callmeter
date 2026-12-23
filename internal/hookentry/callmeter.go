@@ -728,7 +728,7 @@ func (run *callmeterRun) record() {
 			if run.gaveUp {
 				return
 			}
-			run.deadline = clock.Real.Now().Add(clock.Bound(sessionEndBudget))
+			run.deadline = budgetClock.Now().Add(clock.Bound(sessionEndBudget))
 			run.resolvePending("", p.TranscriptPath)
 			run.resolveUnfinished()
 			run.resolveAgentsPending(p.TranscriptPath)
@@ -776,13 +776,18 @@ var unfinishedSettle = 400 * time.Millisecond
 var budgetContext = context.WithDeadline
 
 // settleClock times the waits for a transcript line another process is still
-// writing (agentSettle, unfinishedSettle): the wall clock, never a run's fake.
+// writing (agentSettle, unfinishedSettle) and the pauses between two batches of
+// a sweep (callmeter.WritePause): the wall clock, never a run's fake.
 // A test sets one that steps itself.
 var settleClock clock.Clock = clock.Real
 
+// budgetClock is the clock sessionEndBudget runs on. A test sets one it
+// advances itself.
+var budgetClock clock.Clock = clock.Real
+
 // spent reports whether SessionEnd's budget has run out.
 func (run *callmeterRun) spent() bool {
-	return !run.deadline.IsZero() && !clock.Real.Now().Before(run.deadline)
+	return !run.deadline.IsZero() && !budgetClock.Now().Before(run.deadline)
 }
 
 // overBudget reports, and counts, a transcript read SessionEnd's budget cuts off.
@@ -1471,10 +1476,20 @@ func (run *callmeterRun) sweepSession(allAgents bool) {
 	}
 }
 
-// sweepRequests writes every request of one chat's or sub-agent's transcript
-// (callmeter.ReadTranscript) through Tx.SettleRequest, and the marks of the
-// same read the store lacks through Tx.PutMarks. Every transcript and store
-// read happens before the write closure, which only writes. settle waits, as
+// sweepBatch is how many requests one write transaction of a sweep settles. A
+// request is a dozen statements, up to 20 ms on a loaded machine, and the
+// writers with the shortest waits (a sync hook, `callmeter meter`) give up after
+// about a second.
+const sweepBatch = 10
+
+// sweepRequests writes the requests of one chat's or sub-agent's transcript
+// (callmeter.ReadTranscript) that the store does not hold as the transcript
+// does (Store.RequestUnsettled) through Tx.SettleRequest, sweepBatch to a
+// transaction, and the marks of the same read the store lacks through
+// Tx.PutMarks with the last. Every Stop reads the whole transcript again, so
+// writing all of it each time held the write lock for the length of the chat.
+// Every transcript and store read happens before the write closures, which only
+// write; a sweep cut short is finished by the next. settle waits, as
 // SubagentStop does, until the last message is on disk: Claude Code fires the
 // hook before flushing it. A path holding no transcript file is skipped, as
 // resolveAgentsPending skips one: an untyped internal agent and a session run
@@ -1495,8 +1510,7 @@ func (run *callmeterRun) sweepRequests(agentID, transcript string, settle bool) 
 			return
 		}
 	}
-	requests := read.Requests
-	if len(requests) == 0 && read.Marks.Empty() {
+	if len(read.Requests) == 0 && read.Marks.Empty() {
 		return
 	}
 	// A session with no run recorded yet back-fills nothing older than now:
@@ -1521,6 +1535,11 @@ func (run *callmeterRun) sweepRequests(agentID, transcript string, settle bool) 
 			marks = marks.Since(since, known)
 		}
 	}
+	requests, err := run.unsettled(read.Requests, agentID, since)
+	if err != nil {
+		run.fault(callmeter.StageStore, "", err)
+		return
+	}
 	if len(requests) == 0 && marks.Empty() {
 		return
 	}
@@ -1528,28 +1547,66 @@ func (run *callmeterRun) sweepRequests(agentID, transcript string, settle bool) 
 	if run.seat.dir != nil {
 		seatDir = *run.seat.dir
 	}
-	run.write("", func(tx *callmeter.Tx) error {
-		for _, read := range requests {
-			request := callmeter.Request{
-				RequestID:   read.MessageID,
-				SessionID:   callmeter.Ptr(p.SessionID),
-				PromptID:    presentString(read.PromptID),
-				Pending:     callmeter.Ptr(false),
-				Source:      callmeter.Ptr(callmeter.SourceHook),
-				ConfigDir:   run.seat.configDir,
-				SeatDir:     run.seat.dir,
-				AccountUUID: run.accountUUID(),
+	for {
+		batch := requests[:min(sweepBatch, len(requests))]
+		requests = requests[len(batch):]
+		if !run.write("", func(tx *callmeter.Tx) error {
+			for _, write := range batch {
+				if err := tx.SettleRequest(run.ctx, write.request, write.toolUseIDs, since); err != nil {
+					return err
+				}
 			}
-			if agentID != "" {
-				request.AgentID = callmeter.Ptr(agentID)
+			if len(requests) > 0 {
+				return nil
 			}
-			callmeter.ApplyUsage(&request, read.RequestUsage)
-			if err := tx.SettleRequest(run.ctx, request, read.ToolUseIDs, since); err != nil {
-				return err
-			}
+			return tx.PutMarks(run.ctx, p.SessionID, agentID, seatDir, run.now, marks)
+		}) || len(requests) == 0 {
+			return
 		}
-		return tx.PutMarks(run.ctx, p.SessionID, agentID, seatDir, run.now, marks)
-	})
+		if err := settleClock.Sleep(run.ctx, callmeter.WritePause); err != nil {
+			run.fault(callmeter.StageStore, "", fmt.Errorf("pause the sweep of %s: %w", transcript, err))
+			return
+		}
+		if run.overBudget() {
+			return
+		}
+	}
+}
+
+// sweptRequest is one request a sweep writes, with the calls it issued.
+type sweptRequest struct {
+	request    callmeter.Request
+	toolUseIDs []string
+}
+
+// unsettled is the rows of the transcript requests reads whose write would
+// change the store (Store.RequestUnsettled), in the transcript's order.
+func (run *callmeterRun) unsettled(reads []callmeter.TranscriptRequest, agentID string, since int64) ([]sweptRequest, error) {
+	var requests []sweptRequest
+	for _, read := range reads {
+		request := callmeter.Request{
+			RequestID:   read.MessageID,
+			SessionID:   callmeter.Ptr(run.payload.SessionID),
+			PromptID:    presentString(read.PromptID),
+			Pending:     callmeter.Ptr(false),
+			Source:      callmeter.Ptr(callmeter.SourceHook),
+			ConfigDir:   run.seat.configDir,
+			SeatDir:     run.seat.dir,
+			AccountUUID: run.accountUUID(),
+		}
+		if agentID != "" {
+			request.AgentID = callmeter.Ptr(agentID)
+		}
+		callmeter.ApplyUsage(&request, read.RequestUsage)
+		unsettled, err := run.store.RequestUnsettled(run.ctx, request, read.ToolUseIDs, since)
+		if err != nil {
+			return nil, err
+		}
+		if unsettled {
+			requests = append(requests, sweptRequest{request: request, toolUseIDs: read.ToolUseIDs})
+		}
+	}
+	return requests, nil
 }
 
 // transcriptRequests reads the transcript's requests and marks; settle re-reads until
@@ -1700,16 +1757,17 @@ func (run *callmeterRun) resolveUnfinished() {
 }
 
 // write runs one event's writes in one transaction, the run's own rows with
-// them (runRows); a failure is a store fault. fn nil writes the run's rows only.
+// them (runRows), and reports whether it committed; a failure is a store fault.
+// fn nil writes the run's rows only.
 // While the run's event is not accounted for, the signal handler is held off
 // from the moment the batch holds the store's write lock until it committed
 // or, failed, until its fault row was written when the store is free at once
 // (faultHeld); never across the wait for a busy store, the fault's included,
 // so a signal during that wait is decided at once.
-func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) {
+func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) (committed bool) {
 	run.batches++
 	if run.gaveUp {
-		return
+		return false
 	}
 	var hold termHold
 	held := false
@@ -1729,20 +1787,16 @@ func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) {
 	})
 	if err != nil {
 		run.faultHeld(&hold, held, false, callmeter.StageStore, toolUseID, err)
-		return
+		return false
 	}
 	hold.account()
 	run.accounted = true
 	if afterEventCommit != nil {
 		afterEventCommit()
 	}
+	return true
 }
 
-// fault says a failure to record: stderr and callmeter.log always, and a
-// faults row when the store is open. While the run's event is not accounted
-// for, a fault with no store or one the store refuses leaves the run's
-// missed.log line instead (giveUp); after it, such a fault is logged only, and
-// so is every fault of a run that gave up.
 // accountUUID is the account the seat is signed in to as this run writes a
 // request: nil for a seat with no subscription sign-in or an unresolved account
 // file. An unreadable file is a fault, once per run, and the request lands
@@ -1763,6 +1817,11 @@ func (run *callmeterRun) accountUUID() *string {
 	return run.account
 }
 
+// fault says a failure to record: stderr and callmeter.log always, and a
+// faults row when the store is open. While the run's event is not accounted
+// for, a fault with no store or one the store refuses leaves the run's
+// missed.log line instead (giveUp); after it, such a fault is logged only, and
+// so is every fault of a run that gave up.
 func (run *callmeterRun) fault(stage, toolUseID string, cause error) {
 	run.faultRow(false, stage, toolUseID, cause)
 }

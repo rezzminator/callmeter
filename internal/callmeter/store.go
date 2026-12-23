@@ -1265,7 +1265,7 @@ func (s *Store) deleteArchived(ctx context.Context, conn *sql.Conn, cutoff int64
 				break
 			}
 			// Give a waiting hook a chance to acquire the lock before the next chunk.
-			if err := clock.Real.Sleep(ctx, time.Millisecond); err != nil {
+			if err := pauseClock.Sleep(ctx, WritePause); err != nil {
 				return removed, err
 			}
 		}

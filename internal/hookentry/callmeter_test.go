@@ -2916,6 +2916,89 @@ func TestCallmeterSessionEdgeSweepsEveryRequest(t *testing.T) {
 	}
 }
 
+// TestCallmeterSweepHoldsTheStoreInShortBatches: a sweep of many requests
+// commits them ten at a time and leaves the store to the other writers between
+// two batches, and a later sweep of the same transcript writes only what
+// changed since. A SessionEnd whose budget runs out between two batches keeps
+// the ones it committed and says it stopped.
+func TestCallmeterSweepHoldsTheStoreInShortBatches(t *testing.T) {
+	const before = 1790125140000 // 2026-09-23T00:59:00Z, before the transcript's entries
+	setup := func(t *testing.T) (lab *callmeterLab, main, transcript string) {
+		lab = newCallmeterLab(t)
+		main = lab.transcript(cmSessionA)
+		for i := range 21 {
+			transcript += sweepEntry(fmt.Sprintf("msg_batch_%02d", i), fmt.Sprintf("%02d", i), `"end_turn"`, 5, `{"type":"text","text":"ok"}`)
+		}
+		lab.write(main, []byte(transcript))
+		lab.feedAt(before, hookPayload(t, callmeter.EventSessionStart, map[string]any{"source": "startup", "transcript_path": main}))
+		return lab, main, transcript
+	}
+	t.Run(eventStop, func(t *testing.T) {
+		lab, main, transcript := setup(t)
+		var stored []int // the requests another writer finds at each pause
+		settle := stepSettle(t, func() {
+			if _, err := lab.db().DB().ExecContext(lab.ctx, "UPDATE sessions SET session_id = session_id"); err != nil {
+				t.Errorf("another writer between two batches: %v", err)
+			}
+			stored = append(stored, lab.count("SELECT count(*) FROM requests"))
+		})
+		stop := hookPayload(t, eventStop, map[string]any{"transcript_path": main})
+		lab.feedAt(before+1000, stop)
+		if want := []int{10, 20}; !slices.Equal(stored, want) {
+			t.Errorf("requests stored at each pause = %v, want %v", stored, want)
+		}
+		if want := 200 * time.Millisecond; settle.slept != want {
+			t.Errorf("paused %v, want %v", settle.slept, want)
+		}
+		if n := lab.count("SELECT count(*) FROM requests"); n != 21 {
+			t.Errorf("requests after the sweep = %d, want 21", n)
+		}
+		for _, statement := range []string{
+			"CREATE TABLE written (id TEXT)",
+			"CREATE TRIGGER written_insert AFTER INSERT ON requests BEGIN INSERT INTO written VALUES (new.request_id); END",
+			"CREATE TRIGGER written_update AFTER UPDATE ON requests BEGIN INSERT INTO written VALUES (new.request_id); END",
+		} {
+			if _, err := lab.db().DB().ExecContext(lab.ctx, statement); err != nil {
+				t.Fatalf("%s: %v", statement, err)
+			}
+		}
+		lab.feedAt(before+90000, stop)
+		if n := lab.count("SELECT count(*) FROM written"); n != 0 {
+			t.Errorf("a sweep with nothing new wrote %d requests rows, want 0", n)
+		}
+		lab.write(main, []byte(strings.Replace(transcript, `"output_tokens":5}`, `"output_tokens":6}`, 1)+
+			sweepEntry("msg_batch_new", "30", `"end_turn"`, 7, `{"type":"text","text":"ok"}`)))
+		lab.feedAt(before+100000, stop)
+		expect(t, "requests written", lab.row("SELECT group_concat(id, ' ') AS ids FROM (SELECT DISTINCT id FROM written ORDER BY id)"),
+			map[string]any{"ids": "msg_batch_00 msg_batch_new"})
+		expect(t, "corrected request", lab.row("SELECT output_tokens FROM requests WHERE request_id = 'msg_batch_00'"),
+			map[string]any{"output_tokens": 6})
+		if n := lab.count("SELECT count(*) FROM events WHERE event = 'Stop'"); n != 3 {
+			t.Errorf("Stop events = %d, want 3", n)
+		}
+	})
+	t.Run(callmeter.EventSessionEnd, func(t *testing.T) {
+		lab, main, _ := setup(t)
+		budget := clock.NewFake(time.Now())
+		saved := budgetClock
+		budgetClock = budget
+		t.Cleanup(func() { budgetClock = saved })
+		stepSettle(t, func() { budget.Advance(clock.Bound(sessionEndBudget)) })
+		lab.feedAt(before+1000, hookPayload(t, callmeter.EventSessionEnd, map[string]any{"reason": "other", "transcript_path": main}))
+		if n := lab.count("SELECT count(*) FROM requests"); n != 10 {
+			t.Errorf("requests stored by the budget's end = %d, want 10", n)
+		}
+		// The rest of the sweep, every sub-agent on disk and the main transcript's turn-end read (recoverTurnEnd).
+		agents, err := filepath.Glob(filepath.Join(filepath.Dir(callmeter.SubagentTranscriptPath(main, "any")), "agent-*.jsonl"))
+		if err != nil {
+			t.Fatalf("list sub-agent transcripts: %v", err)
+		}
+		expect(t, "fault", lab.row("SELECT error FROM faults"), map[string]any{
+			"error": (&sessionEndBudgetSpent{budget: sessionEndBudget, skipped: 2 + len(agents)}).Error(),
+		})
+	})
+}
+
 // TestCallmeterForkSweepLeavesItsParentsRequest: a forked session's
 // transcript opens with a copy of its parent's history under the same message
 // ids, and Claude Code wrote one copied message with all-zero usage. The

@@ -115,7 +115,7 @@ type LedgerSummary struct {
 	Partial          int // lines kept with a field unknown: absent, of another JSON type, past its bound, or a ts that does not parse
 	FilesSkipped     int // ledger files that could not be read whole (stat, open or read failed, or no regular file): their unread calls are not counted
 	Held             int // calls a transcript of their session records
-	HeldUnrecorded   int // held calls the store has no request for yet: not counted until a hook or recovery writes it
+	HeldUnrecorded   int // of Held, those the store has no request for yet: their cost is unwritten until a hook or recovery writes the request
 	Side             int // calls no transcript records: ingested as source 'ledger' requests
 	Unreadable       int // sessions whose transcripts could not be read whole (none named, a file unread, a requestId line not JSON): their unknown calls count as side calls
 }
@@ -127,6 +127,11 @@ type LedgerSummary struct {
 //  3. each call no transcript holds is written as a 'ledger' request, at the
 //     ledger's price (the table's when its cost has not arrived yet);
 //  4. the ledger's price is copied onto the requests transcripts hold.
+//
+// The calls the store already holds as the ledger states them are left out
+// before the write, and the rest are written in batches (inBatches): the ledger
+// holds every call of the machine, and one transaction over all of them kept
+// every hook waiting. A run cut short is finished by the next.
 //
 // With a retention set (SetRetention) only calls inside its window are read, so
 // the prune never takes one out for the next run to bring back. dir "" and a
@@ -176,7 +181,9 @@ func (s *Store) IngestLedger(ctx context.Context, dir string, now time.Time) (Le
 		switch {
 		case isKnown && stored.source != SourceLedger:
 			sum.Held++
-			overlay = append(overlay, r)
+			if !stored.holds(r) {
+				overlay = append(overlay, r)
+			}
 		case isKnown:
 			if _, held := scanned.held[r.id]; held && scanned.twin(r.id) {
 				sum.Held++
@@ -200,30 +207,78 @@ func (s *Store) IngestLedger(ctx context.Context, dir string, now time.Time) (Le
 			}
 		}
 	}
-	err = s.Batch(ctx, func(tx *Tx) error { return tx.applyReportLedger(ctx, fills, overlay, side, &sum) })
+	sum.Side = len(side)
+	if side, err = s.unstoredSideCalls(ctx, side); err != nil {
+		return sum, err
+	}
+	// A request takes its requestId in the batch that drops the ledger row of the
+	// same call, so no batch leaves the call counted twice.
+	fillOf := map[string]ledgerFill{}
+	for _, fill := range fills {
+		fillOf[fill.apiID] = fill
+	}
+	if err := inBatches(ctx, s, overlay, func(tx *Tx, batch []ledgerRow) error {
+		var fills []ledgerFill
+		for _, r := range batch {
+			if fill, ok := fillOf[r.id]; ok {
+				fills = append(fills, fill)
+			}
+		}
+		return tx.applyLedger(ctx, fills, batch, nil)
+	}); err != nil {
+		return sum, err
+	}
+	err = inBatches(ctx, s, side, func(tx *Tx, batch []ledgerRow) error { return tx.applyReportSideCalls(ctx, batch, &sum) })
 	return sum, err
 }
 
-// applyReportLedger is a report run's applyLedger. Its side calls were decided
-// before the write lock, so they are decided again under it: a call a request
-// of another source holds by now (a hook wrote it in between) is held, priced
-// like any held call, and counted so; sum's Side counts the rest.
-func (t *Tx) applyReportLedger(ctx context.Context, fills []ledgerFill, overlay, side []ledgerRow, sum *LedgerSummary) error {
+// unstoredSideCalls is the rows of side the store does not hold as they are.
+func (s *Store) unstoredSideCalls(ctx context.Context, side []ledgerRow) (unstored []ledgerRow, err error) {
+	if len(side) == 0 {
+		return nil, nil
+	}
+	stmt, err := s.db.PrepareContext(ctx, `SELECT COUNT(*) FROM requests WHERE request_id = ?1 AND source = ?11 AND NOT `+sideCallDiffers)
+	if err != nil {
+		return nil, fmt.Errorf("callmeter store %s: prepare to read ledger requests: %w", s.path, err)
+	}
+	defer func() {
+		if closeErr := stmt.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("callmeter store %s: close a ledger statement: %w", s.path, closeErr))
+		}
+	}()
+	for _, r := range side {
+		var stored int
+		if err := stmt.QueryRowContext(ctx, r.sideCallArgs()...).Scan(&stored); err != nil {
+			return nil, fmt.Errorf("callmeter store %s: read ledger request %q: %w", s.path, r.id, err)
+		}
+		if stored == 0 {
+			unstored = append(unstored, r)
+		}
+	}
+	return unstored, nil
+}
+
+// applyReportSideCalls is a report run's applyLedger of side calls. They were
+// decided before the write lock, so they are decided again under it: a call a
+// request of another source holds by now (a hook wrote it in between) is held,
+// priced like any held call, and moves from sum's Side to its Held.
+func (t *Tx) applyReportSideCalls(ctx context.Context, side []ledgerRow, sum *LedgerSummary) error {
 	known, err := t.knownLedgerRequests(ctx, side)
 	if err != nil {
 		return err
 	}
+	var overlay []ledgerRow
 	stillSide := side[:0:0]
 	for _, r := range side {
 		if stored, isKnown := known[r.id]; isKnown && stored.source != SourceLedger {
 			sum.Held++
+			sum.Side--
 			overlay = append(overlay, r)
 			continue
 		}
 		stillSide = append(stillSide, r)
 	}
-	sum.Side = len(stillSide)
-	return t.applyLedger(ctx, fills, overlay, stillSide)
+	return t.applyLedger(ctx, nil, overlay, stillSide)
 }
 
 // ledgerFill gives the stored transcript request messageID the requestId apiID.
@@ -233,7 +288,7 @@ type ledgerFill struct{ apiID, messageID string }
 // settled on: the requestIds of the transcript requests that lack theirs, the
 // ledger price (and the drop of a ledger row a transcript request now holds)
 // for each held call, and each side call as a 'ledger' request. Each statement
-// is prepared once: a report run applies hundreds of thousands of calls, and
+// is prepared once a call, however many rows it writes: a report run applies hundreds of thousands of calls, and
 // parsing each statement again for each call was most of the step's time.
 func (t *Tx) applyLedger(ctx context.Context, fills []ledgerFill, overlay, side []ledgerRow) (err error) {
 	prepare := func(query, what string) *sql.Stmt {
@@ -314,13 +369,14 @@ const upsertSideCallSQL = `INSERT INTO requests (request_id, session_id, agent_i
 			context_tokens = excluded.context_tokens, output_tokens = excluded.output_tokens,
 			query_source = excluded.query_source, cost_usd_micros = excluded.cost_usd_micros,
 			cost_source = excluded.cost_source
-		WHERE requests.source = ?11
-		AND (requests.session_id IS NOT excluded.session_id OR requests.agent_id IS NOT excluded.agent_id
-			OR requests.ts IS NOT excluded.ts OR requests.model IS NOT excluded.model
-			OR requests.input_tokens IS NOT excluded.input_tokens OR requests.cache_read_tokens IS NOT excluded.cache_read_tokens
-			OR requests.cache_creation_tokens IS NOT excluded.cache_creation_tokens
-			OR requests.output_tokens IS NOT excluded.output_tokens OR requests.query_source IS NOT excluded.query_source
-			OR requests.cost_usd_micros IS NOT excluded.cost_usd_micros OR requests.cost_source IS NOT excluded.cost_source)`
+		WHERE requests.source = ?11 AND ` + sideCallDiffers
+
+// sideCallDiffers is the condition that a stored requests row is not the side
+// call bound as sideCallArgs.
+const sideCallDiffers = `(requests.session_id IS NOT ?2 OR requests.agent_id IS NOT ?3 OR requests.ts IS NOT ?4
+			OR requests.model IS NOT ?5 OR requests.input_tokens IS NOT ?6 OR requests.cache_read_tokens IS NOT ?7
+			OR requests.cache_creation_tokens IS NOT ?8 OR requests.output_tokens IS NOT ?10 OR requests.query_source IS NOT ?12
+			OR requests.cost_usd_micros IS NOT ?13 OR requests.cost_source IS NOT ?14)`
 
 // upsertSideCall writes a ledger row no transcript holds as a requests row,
 // keyed by its request id; a row already there (a source 'ledger' one) is
@@ -331,6 +387,14 @@ const upsertSideCallSQL = `INSERT INTO requests (request_id, session_id, agent_i
 // DELETE of applyLedger shares, so a hook that gave a transcript request the
 // call in between leaves it counted once.
 func (t *Tx) upsertSideCall(ctx context.Context, upsert *sql.Stmt, r ledgerRow) error {
+	if _, err := upsert.ExecContext(ctx, r.sideCallArgs()...); err != nil {
+		return fmt.Errorf("callmeter store %s: write ledger request %q: %w", t.path, r.id, err)
+	}
+	return nil
+}
+
+// sideCallArgs is r as upsertSideCallSQL's arguments, in their order.
+func (r ledgerRow) sideCallArgs() []any {
 	var agent any
 	if r.AgentID != nil && *r.AgentID != "" {
 		agent = *r.AgentID
@@ -356,13 +420,10 @@ func (t *Tx) upsertSideCall(ctx context.Context, upsert *sql.Stmt, r ledgerRow) 
 	if !r.at.IsZero() {
 		ts = r.at.UnixMilli()
 	}
-	_, err := upsert.ExecContext(ctx,
+	return []any{
 		r.id, r.session, agent, ts, nullablePtr(r.Model), r.Input, r.CacheRead, r.CacheCreation,
-		contextTokens, r.Output, SourceLedger, nullablePtr(r.QuerySource), cost, source)
-	if err != nil {
-		return fmt.Errorf("callmeter store %s: write ledger request %q: %w", t.path, r.id, err)
+		contextTokens, r.Output, SourceLedger, nullablePtr(r.QuerySource), cost, source,
 	}
-	return nil
 }
 
 // readLedger reads every ledger file of dir touched at or after cutoff and
@@ -509,15 +570,37 @@ func ledgerField[T any](raw map[string]json.RawMessage, key string, required boo
 
 // storedAPIRequest is a stored request holding a requestId.
 type storedAPIRequest struct {
-	messageID string
-	source    string
+	messageID   string
+	source      string
+	micros      sql.NullInt64
+	costSource  string
+	querySource string
+	several     bool // more than one stored request holds the requestId
+}
+
+// holds reports whether the ledger's r would leave the stored transcript
+// request as it stands (applyLedger): its price and query source are r's, and
+// no ledger row of the same call is left to drop. A row with no cost changes
+// nothing, whatever is stored.
+func (stored storedAPIRequest) holds(r ledgerRow) bool {
+	if stored.several {
+		return false
+	}
+	if r.Cost == nil {
+		return true
+	}
+	querySource := ""
+	if r.QuerySource != nil {
+		querySource = *r.QuerySource
+	}
+	return stored.costSource == SourceLedger && stored.micros.Valid && stored.micros.Int64 == *r.Cost && stored.querySource == querySource
 }
 
 // knownAPIRequests maps each requestId the store holds to its request, a
 // transcript's request before a ledger row's.
 func (s *Store) knownAPIRequests(ctx context.Context) (map[string]storedAPIRequest, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT api_request_id, request_id, COALESCE(source, '') FROM requests
+		`SELECT api_request_id, request_id, COALESCE(source, ''), cost_usd_micros, COALESCE(cost_source, ''), COALESCE(query_source, '') FROM requests
 		WHERE api_request_id IS NOT NULL AND api_request_id != ''`)
 	if err != nil {
 		return nil, fmt.Errorf("callmeter store %s: list stored requestIds: %w", s.path, err)
@@ -526,12 +609,15 @@ func (s *Store) knownAPIRequests(ctx context.Context) (map[string]storedAPIReque
 	for rows.Next() {
 		var apiID string
 		var stored storedAPIRequest
-		if err := rows.Scan(&apiID, &stored.messageID, &stored.source); err != nil {
+		if err := rows.Scan(&apiID, &stored.messageID, &stored.source, &stored.micros, &stored.costSource, &stored.querySource); err != nil {
 			return nil, errors.Join(fmt.Errorf("callmeter store %s: read stored requestId: %w", s.path, err), rows.Close())
 		}
-		if prior, ok := known[apiID]; !ok || prior.source == SourceLedger {
-			known[apiID] = stored
+		prior, ok := known[apiID]
+		if ok && prior.source != SourceLedger {
+			stored = prior
 		}
+		stored.several = ok
+		known[apiID] = stored
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, fmt.Errorf("callmeter store %s: list stored requestIds: %w", s.path, err)
@@ -556,7 +642,7 @@ func (h transcriptHold) twin(requestID string) bool { return h.stored[h.held[req
 // unread, or a line naming a requestId that is not JSON. What was read still holds its calls.
 func (s *Store) scanUnknownSessions(ctx context.Context, rows []ledgerRow, known map[string]storedAPIRequest, sum *LedgerSummary) (transcriptHold, error) {
 	hold := transcriptHold{held: map[string]string{}, stored: map[string]bool{}}
-	sessions := map[string]bool{}
+	sessions := map[string]bool{} // of each call the store does not know, or holds only as a ledger row
 	for _, r := range rows {
 		if _, isKnown := known[r.id]; !isKnown {
 			sessions[r.session] = true
@@ -840,8 +926,8 @@ func (s *Store) PriceUnpriced(ctx context.Context) (priced, unpriced int, err er
 	if len(prices) == 0 {
 		return 0, unpriced, nil
 	}
-	err = s.Batch(ctx, func(tx *Tx) error {
-		for _, p := range prices {
+	err = inBatches(ctx, s, prices, func(tx *Tx, batch []price) error {
+		for _, p := range batch {
 			if _, err := tx.tx.ExecContext(ctx,
 				"UPDATE requests SET cost_usd_micros = ?, cost_source = ? WHERE request_id = ? AND cost_source IS NULL",
 				p.micros, CostSourceTable, p.id); err != nil {

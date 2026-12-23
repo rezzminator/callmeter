@@ -20,6 +20,8 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ### Fixed
 
+- A long chat no longer locks the other chats out of the store. Every `Stop`, `SubagentStop` and `SessionEnd` wrote every request of the whole transcript again in one transaction, which on a busy machine held the store for up to 20 seconds; the hooks with a short wait then gave up (`store-busy-gave-up`) and a usage-meter reading was lost (`meter-failed`). Now only the requests that changed are written, a few at a time.
+- A report no longer holds the store while it brings in a large cost ledger (over a minute with a million calls, even when none had changed): it writes only the calls that changed, 500 at a time, and leaves the store to the hooks between two batches; a prune now leaves a gap a waiting hook can see.
 - `callmeter meter` passes a status line payload over 1 MiB on whole. When the next command of the pipe has already exited, it still stores the reading and exits 0.
 - A plugin log, `callmeter.log` or `missed.log` row written after an append cut short (a full disk) starts on its own line, so only the torn row is lost, not the next one too.
 

@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
+
+	"github.com/rezzminator/callmeter/internal/clock"
 )
 
 // Mode is how an upsert treats a column the caller provided.
@@ -298,6 +301,38 @@ func (s *Store) BatchHeld(ctx context.Context, held func(), fn func(*Tx) error) 
 	return nil
 }
 
+// WritePause is how long a writer of many batches leaves the store free between
+// two: SQLite's busy wait looks again at most every 100 ms, so a shorter gap
+// could pass a waiting writer unseen.
+const WritePause = 100 * time.Millisecond
+
+// reportBatch is how many rows one write transaction of a report's upkeep
+// writes, each a few indexed statements: a fraction of a second even on a
+// loaded machine, inside the shortest wait of another writer.
+const reportBatch = 500
+
+// pauseClock times inBatches' pauses. A test sets one that never waits.
+var pauseClock clock.Clock = clock.Real
+
+// inBatches runs write over items, reportBatch to a transaction, pausing
+// WritePause between two so other writers get the store.
+func inBatches[T any](ctx context.Context, s *Store, items []T, write func(*Tx, []T) error) error {
+	for len(items) > 0 {
+		batch := items[:min(reportBatch, len(items))]
+		items = items[len(batch):]
+		if err := s.Batch(ctx, func(tx *Tx) error { return write(tx, batch) }); err != nil {
+			return err
+		}
+		if len(items) == 0 {
+			return nil
+		}
+		if err := pauseClock.Sleep(ctx, WritePause); err != nil {
+			return fmt.Errorf("callmeter store %s: pause between two write batches: %w", s.path, err)
+		}
+	}
+	return nil
+}
+
 // UpsertCall writes c's provided columns in its own transaction.
 func (s *Store) UpsertCall(ctx context.Context, c Call, mode Mode) error {
 	return s.Batch(ctx, func(tx *Tx) error { return tx.UpsertCall(ctx, c, mode) })
@@ -505,6 +540,14 @@ var iterationColumns = []string{
 	"cache_creation_5m_tokens", "cache_creation_1h_tokens", "output_tokens",
 }
 
+// values is it's iterationColumns, in their order.
+func (it Iteration) values() []any {
+	return []any{
+		nullString(it.Type), nullString(it.Model), it.InputTokens, it.CacheReadTokens, it.CacheCreationTokens,
+		it.CacheCreation5m, it.CacheCreation1h, it.OutputTokens,
+	}
+}
+
 // writeIterations upserts each of iterations as the request_iterations row
 // (requestID, Seq), its ts the stored request's ts, after the request's own
 // row was written. Overwrite replaces the stored values and FillEmpty only
@@ -523,10 +566,7 @@ func (t *Tx) writeIterations(ctx context.Context, requestID string, iterations [
 		VALUES (?, ?, (SELECT ts FROM requests WHERE request_id = ?), ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(request_id, seq) DO UPDATE SET ` + strings.Join(sets, ", ")
 	for _, it := range iterations {
-		if _, err := t.tx.ExecContext(ctx, statement,
-			requestID, it.Seq, requestID, nullString(it.Type), nullString(it.Model), it.InputTokens, it.CacheReadTokens,
-			it.CacheCreationTokens, it.CacheCreation5m, it.CacheCreation1h, it.OutputTokens,
-		); err != nil {
+		if _, err := t.tx.ExecContext(ctx, statement, append([]any{requestID, it.Seq, requestID}, it.values()...)...); err != nil {
 			return fmt.Errorf("callmeter store %s: upsert iteration %d of request %q: %w", t.path, it.Seq, requestID, err)
 		}
 	}
@@ -757,16 +797,7 @@ func (t *Tx) RecoverRequest(ctx context.Context, r Request, toolUseIDs []string,
 // columns (the ones SettleRequest overwrites) merge; the owner, prompt, ts,
 // source and seat columns only fill in both.
 func (t *Tx) settleRequest(ctx context.Context, r Request, toolUseIDs []string, since int64, mode Mode) error {
-	if !t.complete {
-		r.ThinkingTokens, r.APIRequestID = nil, nil
-	}
-	columns := r.columns()
-	for i := range columns {
-		switch columns[i].name {
-		case "ts", "session_id", "agent_id", "prompt_id", "source", "config_dir", "seat_dir":
-			columns[i] = columns[i].withMode(FillEmpty)
-		}
-	}
+	columns := r.settleColumns(t.complete)
 	if r.TS == nil || *r.TS >= since {
 		written, err := t.upsertWhere(ctx, "requests", "request_id", r.RequestID, columns, mode,
 			ownedBy("requests."), r.SessionID, r.AgentID)
@@ -837,6 +868,24 @@ func (t *Tx) settleRequest(ctx context.Context, r Request, toolUseIDs []string, 
 		}
 	}
 	return t.RecountRequest(ctx, r.RequestID)
+}
+
+// settleColumns is the columns settleRequest writes for r: the owner, prompt,
+// ts, source and seat columns only fill, whatever the mode of the rest, and a
+// store that is not complete (Store.SchemaComplete) gets none of the columns it
+// may lack.
+func (r Request) settleColumns(complete bool) []column {
+	if !complete {
+		r.ThinkingTokens, r.APIRequestID, r.AccountUUID = nil, nil, nil
+	}
+	columns := r.columns()
+	for i := range columns {
+		switch columns[i].name {
+		case "ts", "session_id", "agent_id", "prompt_id", "source", "config_dir", "seat_dir":
+			columns[i] = columns[i].withMode(FillEmpty)
+		}
+	}
+	return columns
 }
 
 // ownedBy is the condition that a stored requests row belongs to the writing

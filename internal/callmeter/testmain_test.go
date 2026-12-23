@@ -17,5 +17,7 @@ func TestMain(m *testing.M) {
 	// A loaded machine must drop no parsed file: no call spends its glob time
 	// unless a test says so.
 	cmdparse.GlobClock = clock.NewFake(time.Now())
+	// No test waits out the pause between two write batches.
+	pauseClock = steppedPause{Clock: clock.Real, onSleep: func(time.Duration) {}}
 	os.Exit(testjail.Run(m))
 }

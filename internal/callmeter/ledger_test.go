@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/rezzminator/callmeter/internal/clock"
 	"github.com/rezzminator/callmeter/internal/sqlitedb"
 )
 
@@ -238,6 +240,96 @@ func TestIngestLedgerIsIdempotent(t *testing.T) {
 	if n, micros := e.sum("1 = 1"); n != 13 || micros != 1294100-160066-31036 {
 		t.Errorf("requests = %d rows, %d micros; want 13 rows, %d micros", n, micros, 1294100-160066-31036)
 	}
+}
+
+// steppedPause is a pause clock that never waits: each Sleep runs onSleep.
+type steppedPause struct {
+	clock.Clock
+	onSleep func(time.Duration)
+}
+
+func (c steppedPause) Sleep(ctx context.Context, d time.Duration) error {
+	c.onSleep(d)
+	return ctx.Err()
+}
+
+// TestReportUpkeepHoldsTheStoreInShortBatches: a report's ledger ingest and its
+// pricing commit 500 rows at a time and leave the store to the other writers
+// between two batches, and an ingest of a ledger the store already holds writes
+// only the calls whose line changed, held by a transcript or not.
+func TestReportUpkeepHoldsTheStoreInShortBatches(t *testing.T) {
+	ctx := context.Background()
+	e := newLedgerEnv(t)
+	const calls = 1001
+	lines := make([]string, calls)
+	line := func(n int, micros float64) string {
+		return e.line(7, map[string]any{"request_id": fmt.Sprintf("req_batch_%04d", n), "cost_usd_micros": micros})
+	}
+	for n := range calls {
+		lines[n] = line(n, 100)
+	}
+	e.writeLedger(ledgerSession, lines...)
+	var written []int
+	where := "source = 'ledger'"
+	saved := pauseClock
+	t.Cleanup(func() { pauseClock = saved })
+	pauseClock = steppedPause{Clock: clock.Real, onSleep: func(d time.Duration) {
+		if d != 100*time.Millisecond {
+			t.Errorf("pause = %v, want 100ms", d)
+		}
+		if err := e.store.Batch(ctx, func(*Tx) error { return nil }); err != nil {
+			t.Errorf("another writer between two batches: %v", err)
+		}
+		n, _ := e.sum(where)
+		written = append(written, n)
+	}}
+	inBatches := func(what string) {
+		t.Helper()
+		if want := []int{500, 1000}; !slices.Equal(written, want) {
+			t.Errorf("%s: rows written at each pause = %v, want %v", what, written, want)
+		}
+		written = nil
+	}
+	first := e.ingest()
+	inBatches("ingest")
+	if first.Side != calls || first.Held != 0 {
+		t.Errorf("summary = %+v, want %d side calls and none held", first, calls)
+	}
+
+	for _, statement := range []string{
+		"UPDATE requests SET request_id = 'msg_held_' || request_id, source = 'hook' WHERE request_id IN ('req_batch_0001', 'req_batch_0002')",
+		"CREATE TABLE written (id TEXT)",
+		"CREATE TRIGGER written_update AFTER UPDATE ON requests BEGIN INSERT INTO written VALUES (new.request_id); END",
+	} {
+		if _, err := e.store.DB().Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	lines[2], lines[3] = line(2, 200), line(3, 200)
+	e.writeLedger(ledgerSession, lines...)
+	second := e.ingest()
+	if len(written) != 0 {
+		t.Errorf("an ingest of two changed calls paused %d times, want one batch", len(written))
+	}
+	if second.Side != calls-2 || second.Held != 2 {
+		t.Errorf("second summary = %+v, want %d side calls and 2 held", second, calls-2)
+	}
+	if got := keys(t, e.store.DB(), "SELECT id FROM written ORDER BY id"); got != keys(t, e.store.DB(),
+		"SELECT request_id FROM requests WHERE request_id IN ('msg_held_req_batch_0002', 'req_batch_0003') ORDER BY request_id") {
+		t.Errorf("rows written by the second ingest = %q, want the two whose line changed", got)
+	}
+	if n, micros := e.sum("1 = 1"); n != calls || micros != calls*100+200 {
+		t.Errorf("requests = %d rows, %d micros; want %d rows, %d micros", n, micros, calls, calls*100+200)
+	}
+
+	if _, err := e.store.DB().Exec("DROP TRIGGER written_update; UPDATE requests SET cost_usd_micros = NULL, cost_source = NULL"); err != nil {
+		t.Fatal(err)
+	}
+	written, where = nil, "cost_source = 'table'"
+	if priced, unpriced, err := e.store.PriceUnpriced(ctx); err != nil || priced != calls || unpriced != 0 {
+		t.Errorf("PriceUnpriced = %d, %d, %v; want %d, 0, nil", priced, unpriced, err, calls)
+	}
+	inBatches("pricing")
 }
 
 // TestIngestLedgerMergesATranscriptLineThatArrivesLate: a call the ledger holds
@@ -927,10 +1019,10 @@ func TestIngestLedgerHoldsASideCallAHookStoredInBetween(t *testing.T) {
 	e := newLedgerEnv(t)
 	e.transcribe("", 15)
 	e.storeRequest(15, true) // the hook, after the report read which calls the store holds
-	sum := LedgerSummary{Held: 4}
+	sum := LedgerSummary{Held: 4, Side: 2}
 	ctx := context.Background()
 	if err := e.store.Batch(ctx, func(tx *Tx) error {
-		return tx.applyReportLedger(ctx, nil, nil, []ledgerRow{e.sideRow(15), e.sideRow(7)}, &sum)
+		return tx.applyReportSideCalls(ctx, []ledgerRow{e.sideRow(15), e.sideRow(7)}, &sum)
 	}); err != nil {
 		t.Fatal(err)
 	}

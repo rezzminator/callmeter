@@ -289,23 +289,38 @@ var rebuiltTurnEndSQL = `SELECT event_id FROM events WHERE event IN ('Stop', 'St
 			WHERE session_id = ?1 AND ` + SessionEventIs("event", "'UserPromptSubmit'") + ` AND COALESCE(agent_id, '') = ''
 			AND ts <= ?3 AND (?4 = '' OR prompt_id = ?4) ORDER BY ts DESC, event_id DESC LIMIT 1), 0)`
 
-// dropRecoveredTurnEndSQL are the two deletes of DropRecoveredTurnEnd, the
-// turns row first, each taking rebuiltTurnEndSQL's arguments.
-var dropRecoveredTurnEndSQL = []string{
-	`DELETE FROM turns WHERE event_id IN (` + rebuiltTurnEndSQL + `)`,
-	`DELETE FROM events WHERE event_id IN (` + rebuiltTurnEndSQL + `)`,
-}
-
 // DropRecoveredTurnEnd deletes the session's rebuilt turn ends (RecoverTurnEnd)
 // of the prompt a Stop or StopFailure hook delivered at hookTS answers, a
 // rebuilt Stop's turns row with its events row: the hook's own row replaces
 // them. Only a rebuilt main-chat row (RecoveredDetail) at or after that prompt
 // goes; a non-empty hook prompt id limits both the prompt and rebuilt row.
-// A rebuilt row with no prompt id matches by timestamp alone.
+// A rebuilt row with no prompt id matches by timestamp alone. The rows are
+// listed once: it runs under the store's write lock, and the list reads every
+// event of the session since that prompt.
 func (t *Tx) DropRecoveredTurnEnd(ctx context.Context, sessionID string, hookTS int64, hookPromptID string) error {
-	for _, statement := range dropRecoveredTurnEndSQL {
-		if _, err := t.tx.ExecContext(ctx, statement, sessionID, RecoveredDetail, hookTS, hookPromptID); err != nil {
-			return fmt.Errorf("callmeter store %s: drop the rebuilt turn end of session %q: %w", t.path, sessionID, err)
+	fail := func(err error) error {
+		return fmt.Errorf("callmeter store %s: drop the rebuilt turn end of session %q: %w", t.path, sessionID, err)
+	}
+	rows, err := t.tx.QueryContext(ctx, rebuiltTurnEndSQL, sessionID, RecoveredDetail, hookTS, hookPromptID)
+	if err != nil {
+		return fail(err)
+	}
+	var rebuilt []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return fail(errors.Join(err, rows.Close()))
+		}
+		rebuilt = append(rebuilt, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return fail(err)
+	}
+	for _, id := range rebuilt {
+		for _, table := range []string{"turns", "events"} {
+			if _, err := t.tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE event_id = ?", id); err != nil {
+				return fail(err)
+			}
 		}
 	}
 	return nil
