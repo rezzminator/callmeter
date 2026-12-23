@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rezzminator/callmeter/internal/clock"
 	"github.com/rezzminator/callmeter/internal/sqlitedb"
 )
 
@@ -116,6 +117,8 @@ func count(t *testing.T, store *Store, table string) int {
 }
 
 func TestOpenSetsPragmasAndVersion(t *testing.T) {
+	raised := clock.SetBoundFloor(0) // the shipped busy timeout is the subject
+	t.Cleanup(func() { clock.SetBoundFloor(raised) })
 	store := openTestStore(t)
 	for pragma, want := range map[string]string{
 		"journal_mode": "wal",
@@ -357,13 +360,8 @@ func TestCreateSchemaWaitsOutAConcurrentWriter(t *testing.T) {
 	if _, err := writer.ExecContext(ctx, "COMMIT"); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("createSchema after the writer committed: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("createSchema did not finish within 5s of the writer's commit")
+	if err := <-done; err != nil {
+		t.Fatalf("createSchema after the writer committed: %v", err)
 	}
 	if got := keys(t, creatorDB, "SELECT CAST(user_version AS TEXT) FROM pragma_user_version"); got != "1" {
 		t.Errorf("user_version = %s, want 1", got)
@@ -427,16 +425,12 @@ func TestOpenDBRetriesABusyOpenUntilTheCreatorIsDone(t *testing.T) {
 	if _, err := creator.ExecContext(ctx, "COMMIT"); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case got := <-done:
-		if got.err != nil {
-			t.Fatalf("OpenDB after the creator finished: %v", got.err)
-		}
-		if err := got.store.Close(); err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("OpenDB did not finish within 5s of the creator's commit")
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("OpenDB after the creator finished: %v", got.err)
+	}
+	if err := got.store.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1443,13 +1437,9 @@ func seedPruneLoad(t *testing.T, store *Store, cutoff time.Time) {
 }
 
 // TestPruneNeverHoldsTheWriteLockLong pins design.md's "a hook waits on one
-// chunk at a time, within its own busy bound": a probe sampling BEGIN IMMEDIATE
-// every 2 ms sees the delete phase's lock released between its chunks, many
-// busy streaks rather than one per table or one for the phase, and no streak
-// reaching BusyTimeout. A chunk's hold is wall time that a loaded host
-// stretches (seen past 250 ms with every CPU busy), so the release is judged by
-// the streak count, which load does not shrink: the read selecting the next
-// chunk runs between the commits.
+// chunk at a time, within its own busy bound": after each delete chunk another
+// connection takes the write lock, and there are as many chunks as the rows
+// need, never one per table or one for the phase.
 func TestPruneNeverHoldsTheWriteLockLong(t *testing.T) {
 	store := openTestStore(t)
 	cutoff := time.Now()
@@ -1459,83 +1449,28 @@ func TestPruneNeverHoldsTheWriteLockLong(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer probe.Close()
-	ready, stop := make(chan struct{}), make(chan struct{})
-	type observation struct {
-		longest             time.Duration
-		busy, free, streaks int
-		err                 error
+	chunks := 0
+	pruneAfterChunk = func() {
+		chunks++
+		if _, err := probe.Exec("BEGIN IMMEDIATE"); err != nil {
+			t.Errorf("the write lock after delete chunk %d: %v, want it free", chunks, err)
+			return
+		}
+		if _, err := probe.Exec("ROLLBACK"); err != nil {
+			t.Errorf("release the probe's lock: %v", err)
+		}
 	}
-	done := make(chan observation, 1)
-	go func() {
-		var result observation
-		var busySince time.Time
-		sample := func() {
-			_, err := probe.Exec("BEGIN IMMEDIATE")
-			now := time.Now()
-			if IsBusy(err) {
-				result.busy++
-				if busySince.IsZero() {
-					busySince = now
-				}
-			} else {
-				if err == nil {
-					result.free++
-					_, err = probe.Exec("ROLLBACK")
-				}
-				if err != nil {
-					result.err = err
-				}
-				if !busySince.IsZero() {
-					result.streaks++
-					if elapsed := now.Sub(busySince); elapsed > result.longest {
-						result.longest = elapsed
-					}
-					busySince = time.Time{}
-				}
-			}
-		}
-		sample()
-		close(ready)
-		ticker := time.NewTicker(2 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				sample()
-			case <-stop:
-				sample()
-				done <- result
-				return
-			}
-		}
-	}()
-	<-ready
-	started := time.Now()
+	t.Cleanup(func() { pruneAfterChunk = nil })
 	removed, err := store.Prune(context.Background(), cutoff)
-	took := time.Since(started)
-	close(stop)
-	result := <-done
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.err != nil {
-		t.Fatalf("non-busy probe error: %v", result.err)
-	}
-	t.Logf("prune elapsed %v; longest busy streak %v; busy streaks %d; busy probes %d, free probes %d",
-		took, result.longest, result.streaks, result.busy, result.free)
 	if removed != 50000 {
 		t.Errorf("removed %d, want 50000", removed)
 	}
-	if result.busy == 0 {
-		t.Error("probe never observed the prune's write lock")
-	}
-	// 50,000 rows in 5 tables delete in 25 chunks of pruneChunk: one lock per
-	// table would show 5 streaks, one for the phase 1.
-	if result.streaks < 10 {
-		t.Errorf("%d busy streaks, want at least 10 of the 25 delete chunks: the write lock is held across chunks", result.streaks)
-	}
-	if result.longest >= BusyTimeout {
-		t.Errorf("longest busy streak %v, want under BusyTimeout %v", result.longest, BusyTimeout)
+	// 50,000 rows in 5 tables delete in 25 chunks of pruneChunk.
+	if chunks != 25 {
+		t.Errorf("%d delete chunks, want 25", chunks)
 	}
 }
 

@@ -111,11 +111,7 @@ func TestFaultsSessionChatNameFromSameStore(t *testing.T) {
 		defer close(done)
 		table, err = Faults(ctx, store, Filter{}, nameOf)
 	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Faults did not return: the name lookup waits on the open scan")
-	}
+	<-done
 	if err != nil {
 		t.Fatalf("Faults: %v", err)
 	}

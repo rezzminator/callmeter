@@ -443,7 +443,7 @@ func (s *Store) ViewVersions(ctx context.Context, name string) (stored, shipped 
 
 // OpenDB opens the store at path with the default wait (OpenDBWaiting).
 func OpenDB(ctx context.Context, path string) (*Store, error) {
-	return OpenDBWaiting(ctx, path, BusyTimeout)
+	return OpenDBWaiting(ctx, path, clock.Bound(BusyTimeout))
 }
 
 // OpenDBWaiting opens (creating it and its directory) the store at path: WAL,
@@ -1049,6 +1049,10 @@ func deriveTables(ddl string, omit map[string]bool) map[string]archiveTable {
 // error it returns ends Prune before phase 2) or to act between the phases.
 var pruneAfterArchive func() error
 
+// pruneAfterChunk runs after each committed delete chunk: nil in production, a
+// test sets it to see the write lock free between chunks.
+var pruneAfterChunk func()
+
 // Prune removes every row older than before from the store and keeps its copy
 // in archive.db beside the store (see archiveTables): calls, requests, turns,
 // events, faults, compactions, stop_hooks, stop_hook_runs and turn_durations by
@@ -1231,6 +1235,9 @@ func (s *Store) deleteArchived(ctx context.Context, conn *sql.Conn, cutoff int64
 				return removed, err
 			}
 			removed += deleted
+			if pruneAfterChunk != nil {
+				pruneAfterChunk()
+			}
 			if deleted == 0 {
 				break
 			}

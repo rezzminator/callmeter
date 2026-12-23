@@ -29,6 +29,7 @@ func TestFailureWritesTheStderrLineAndOneJSONLine(t *testing.T) {
 	var stderr bytes.Buffer
 	SetVersion("9.9.9")
 	t.Cleanup(func() { SetVersion("") })
+	before := time.Now().Truncate(time.Millisecond)
 	Failure(&stderr, Sink{Log: logPath, Levels: filepath.Dir(logPath)}, "store", "sess-1", "toolu_9", errors.New("disk full"))
 
 	want := `callmeter: store: session "sess-1" call "toolu_9": disk full` + "\n"
@@ -55,7 +56,7 @@ func TestFailureWritesTheStderrLineAndOneJSONLine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ts %q is not RFC 3339 with milliseconds: %v", record["ts"], err)
 	}
-	if !strings.HasSuffix(record["ts"], "Z") || time.Since(ts) > time.Minute {
+	if !strings.HasSuffix(record["ts"], "Z") || ts.Before(before) || ts.After(time.Now()) {
 		t.Errorf("ts = %q, want a UTC time from now", record["ts"])
 	}
 	if !strings.Contains(lines[0], `","version":"9.9.9","level":"error","msg":"callmeter.record"`) {
@@ -93,6 +94,18 @@ func TestFailureLogModesAndAppend(t *testing.T) {
 	}
 	if got := fileInfo.Mode().Perm(); got != 0o600 {
 		t.Errorf("log file mode = %o, want 600", got)
+	}
+	// An append cut short (a full disk) leaves no newline: the next row starts on its own.
+	if err := os.WriteFile(logPath, []byte(`{"ts":"20`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	Failure(&stderr, Sink{Log: logPath, Levels: filepath.Dir(logPath)}, "parse", "s", "t3", errors.New("three"))
+	lines := readLines(t, logPath)
+	var row struct {
+		Target string `json:"target"`
+	}
+	if len(lines) != 2 || lines[0] != `{"ts":"20` || json.Unmarshal([]byte(lines[1]), &row) != nil || row.Target != "t3" {
+		t.Errorf("%s after a torn row = %q, want the torn row, then the row of target t3", logPath, lines)
 	}
 }
 

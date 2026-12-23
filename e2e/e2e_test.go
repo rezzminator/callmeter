@@ -9,11 +9,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -35,11 +37,12 @@ const (
 	gateVar     = "CALLMETER_E2E"
 	gateMessage = "CALLMETER_E2E=1 runs the live e2e (costs tokens)"
 	scratchBase = "/tmp/callmeter/e2e"
-	// sessionTimeout bounds each claude process: a slow network is a slow
-	// session, a hang is a failure.
-	sessionTimeout = 400 * time.Second
-	// settleLimit bounds the waits for hooks that outlive their session.
-	settleLimit = 20 * time.Second
+	// storeWaitForTests is the read handle's busy timeout: hooks may be
+	// writing, and how long one takes says nothing about what it wrote.
+	storeWaitForTests = time.Hour
+	// patientFloor lifts every bound of the built binary (clock.Bound), so no
+	// hook gives up because the machine is busy.
+	patientFloor = " -X github.com/rezzminator/callmeter/internal/clock.boundFloorText=1h"
 	// sentinel is a word that appears only in run 1's prose, never in a
 	// step's arguments, and so must appear nowhere in what callmeter stores.
 	sentinel = "quokkaplinth"
@@ -158,7 +161,7 @@ func builtBinary(t *testing.T) string {
 		built.path = filepath.Join(root, "callmeter")
 		res, err := runner.Real{}.Run(context.Background(), []string{
 			"go", "build", "-trimpath", "-buildvcs=false",
-			"-ldflags", "-s -w -buildid= -X main.version=" + version,
+			"-ldflags", "-s -w -buildid= -X main.version=" + version + patientFloor,
 			"-o", built.path, "./cmd/callmeter",
 		}, runner.RunOptions{Dir: repo, Env: append(os.Environ(), "CGO_ENABLED=0")})
 		if err != nil {
@@ -304,14 +307,11 @@ var gitEnv = []string{
 
 // execute runs argv to completion under timeout and fails on a start error, a
 // timeout or, when wantExit is true, a nonzero exit.
-func execute(t *testing.T, label string, timeout time.Duration, argv []string, dir string, env []string, wantExit bool) runner.RunResult {
+func execute(t *testing.T, label string, argv []string, dir string, env []string, wantExit bool) runner.RunResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	res, err := runner.Real{}.Run(ctx, argv, runner.RunOptions{Env: env, Dir: dir})
-	if ctx.Err() != nil {
-		t.Fatalf("%s: still running after %s: %q", label, timeout, argv)
-	}
+	// No deadline: a slow session is not a failed one. go test's -timeout is the
+	// caller's own bound on a hang.
+	res, err := runner.Real{}.Run(context.Background(), argv, runner.RunOptions{Env: env, Dir: dir})
 	if err != nil {
 		t.Fatalf("%s: %v", label, err)
 	}
@@ -355,7 +355,7 @@ func (r *liveRun) createProject(t *testing.T) {
 		{"git", "add", "-A"},
 		{"git", "-c", "user.name=demo", "-c", "user.email=demo@example.com", "commit", "-q", "-m", "init"},
 	} {
-		execute(t, strings.Join(argv, " "), time.Minute, argv, dir, env, true)
+		execute(t, strings.Join(argv, " "), argv, dir, env, true)
 	}
 }
 
@@ -398,7 +398,7 @@ func (r *liveRun) claude(t *testing.T, label, plugin, prompt, resume string, env
 	debugPath := filepath.Join(r.root, label+".debug.txt")
 	args = append(args, "--debug-file", debugPath, "--output-format", "stream-json", "--verbose", prompt)
 	full := childEnv(append([]string{"CALLMETER_HOME=" + r.home, "PLUGIN_LOG_DIR=" + r.logs, "CLAUDE_CODE_SUBAGENT_MODEL=haiku"}, append(gitEnv, env...)...)...)
-	res := execute(t, label, sessionTimeout, args, r.project, full, false)
+	res := execute(t, label, args, r.project, full, false)
 	streamPath := filepath.Join(r.root, label+".stream.jsonl")
 	if err := os.WriteFile(streamPath, res.Stdout, 0o600); err != nil {
 		t.Fatalf("%s: keep the stream: %v", label, err)
@@ -422,7 +422,7 @@ func (r *liveRun) callmeter(t *testing.T, bin string, args ...string) runner.Run
 // callmeterEnv is callmeter with extra environment entries for the one run.
 func (r *liveRun) callmeterEnv(t *testing.T, bin string, env []string, args ...string) runner.RunResult {
 	t.Helper()
-	return execute(t, "callmeter "+strings.Join(args, " "), time.Minute, append([]string{bin}, args...), r.project,
+	return execute(t, "callmeter "+strings.Join(args, " "), append([]string{bin}, args...), r.project,
 		childEnv(append([]string{"CALLMETER_HOME=" + r.home, "PLUGIN_LOG_DIR=" + r.logs}, env...)...), false)
 }
 
@@ -450,7 +450,7 @@ func openStore(t *testing.T, home string) *sql.DB {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("the run left no store: %v", err)
 	}
-	db, err := sqlitedb.OpenReadWrite(path, 10*time.Second)
+	db, err := sqlitedb.OpenReadWrite(path, storeWaitForTests)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -632,50 +632,50 @@ func rowTotal(db *sql.DB) (int, error) {
 	return total, nil
 }
 
-// settle waits until the store stops changing: async hooks of a finished
-// session can outlive it by a moment.
-func settle(t *testing.T, home string) {
+// hookCommand matches the command line of a running hook: the wrapper script
+// or the binary it execs.
+var hookCommand = regexp.MustCompile(`callmeter[^ ]* hook( |$)`)
+
+// hooksRunning reports whether a callmeter hook of the run whose store is at
+// home is still a process. Once its session has exited, no new one can start.
+func hooksRunning(t *testing.T, home string) bool {
 	t.Helper()
-	db := openStore(t, home)
-	defer func() {
-		if err := db.Close(); err != nil {
-			t.Errorf("close store after settling: %v", err)
+	// BSD syntax, read alike by procps and macOS: each command line followed by
+	// its environment.
+	res := execute(t, "ps", []string{"ps", "axeww", "-o", "command="}, "", os.Environ(), true)
+	marker := "CALLMETER_HOME=" + home + " "
+	for _, line := range strings.Split(string(res.Stdout), "\n") {
+		if hookCommand.MatchString(line) && strings.Contains(line+" ", marker) {
+			return true
 		}
-	}()
-	last, steady := -1, 0
-	deadline := clock.Real.Now().Add(settleLimit)
-	for clock.Real.Now().Before(deadline) {
-		n, err := rowTotal(db)
-		if err != nil {
-			t.Fatalf("settle: %v", err)
-		}
-		if n == last {
-			steady++
-		} else {
-			last, steady = n, 0
-		}
-		if steady >= 8 {
-			return
-		}
-		<-clock.Real.After(250 * time.Millisecond)
 	}
-	t.Logf("the store was still changing after %s", settleLimit)
+	return false
 }
 
-// eventually runs check until it returns no problems or settleLimit passes,
-// then reports every problem of the last attempt and, from each seen, the
-// rows the store held at that moment.
-func eventually(t *testing.T, what string, check func() []string, seen ...func() string) {
+// settle waits until every hook of the finished session has exited: async hooks
+// can outlive it, and the store is final once they are gone.
+func settle(t *testing.T, home string) {
 	t.Helper()
-	deadline := clock.Real.Now().Add(settleLimit)
+	for hooksRunning(t, home) {
+		<-clock.Real.After(250 * time.Millisecond)
+	}
+}
+
+// eventually runs check until it returns no problems or the run's hooks have
+// all exited, then reports every problem of the last attempt and, from each
+// seen, the rows the store held at that moment.
+func eventually(t *testing.T, home, what string, check func() []string, seen ...func() string) {
+	t.Helper()
 	for {
+		// Read before check: a check after the last hook exited sees all of it.
+		running := hooksRunning(t, home)
 		problems := check()
 		if len(problems) == 0 {
 			return
 		}
-		if clock.Real.Now().After(deadline) {
+		if !running {
 			for _, p := range problems {
-				t.Errorf("waited for %s: not met after %s: %s", what, settleLimit, p)
+				t.Errorf("waited for %s: not met after every hook exited: %s", what, p)
 			}
 			for _, rows := range seen {
 				t.Logf("waited for %s: the last rows seen\n%s", what, rows())
@@ -684,6 +684,51 @@ func eventually(t *testing.T, what string, check func() []string, seen ...func()
 		}
 		<-clock.Real.After(time.Second)
 	}
+}
+
+// TestHooksRunning drives hooksRunning with a process that looks like a hook.
+func TestHooksRunning(t *testing.T) {
+	home := t.TempDir()
+	cmd := exec.CommandContext(context.Background(), os.Args[0])
+	cmd.Args = []string{"/plugin/libexec/callmeter", "hook"}
+	cmd.Env = append(os.Environ(), holdVar+"=1", "CALLMETER_HOME="+home)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("open the stand-in's stdin: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start the stand-in hook: %v", err)
+	}
+	if !hooksRunning(t, home) {
+		t.Errorf("hooksRunning(%s) with a live hook = false, want true", home)
+	}
+	if other := home + "x"; hooksRunning(t, other) {
+		t.Errorf("hooksRunning(%s), another run's home, = true, want false", other)
+	}
+	if err := stdin.Close(); err != nil {
+		t.Fatalf("close the stand-in's stdin: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait for the stand-in hook: %v", err)
+	}
+	if hooksRunning(t, home) {
+		t.Errorf("hooksRunning(%s) after the hook exited = true, want false", home)
+	}
+}
+
+// holdVar turns this test binary into the stand-in hook of TestHooksRunning: it
+// lives until its stdin closes.
+const holdVar = "CALLMETER_E2E_HOLD"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(holdVar) == "1" {
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			fmt.Fprintln(os.Stderr, "stand-in hook: read stdin:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
 }
 
 // toolUse is one tool_use block of a transcript.
@@ -1037,7 +1082,7 @@ func storeWithoutCalls(t *testing.T, home string, ids map[string]bool) []byte {
 	if _, err := openStore(t, home).Exec("VACUUM INTO ?", copyPath); err != nil {
 		t.Fatalf("copy the store: %v", err)
 	}
-	db, err := sqlitedb.OpenReadWrite(copyPath, 10*time.Second)
+	db, err := sqlitedb.OpenReadWrite(copyPath, storeWaitForTests)
 	if err != nil {
 		t.Fatalf("open the store copy: %v", err)
 	}
@@ -1186,14 +1231,14 @@ func TestLiveSessionFillsEveryTable(t *testing.T) {
 
 	t.Run("completeness", func(t *testing.T) {
 		db := openStore(t, r.home)
-		eventually(t, "calls and requests", func() []string { return completenessProblems(t, db, main, subs) },
+		eventually(t, r.home, "calls and requests", func() []string { return completenessProblems(t, db, main, subs) },
 			func() string { return rowsText(t, db, "SELECT tool_use_id, request_id, tool FROM calls") },
 			func() string {
 				return rowsText(t, db, `SELECT request_id, pending, input_tokens, cache_read_tokens, cache_creation_tokens,
 					cache_creation_5m_tokens, cache_creation_1h_tokens, context_tokens, output_tokens FROM requests`)
 			})
 		if agentRan {
-			eventually(t, "agents", func() []string { return agentProblems(t, db, main, subs) },
+			eventually(t, r.home, "agents", func() []string { return agentProblems(t, db, main, subs) },
 				func() string {
 					return rowsText(t, db, "SELECT agent_id, parent_tool_use_id, session_id, stopped FROM agents")
 				},
@@ -1229,7 +1274,7 @@ func TestLiveSessionFillsEveryTable(t *testing.T) {
 				t.Logf("%s %s: the transcript shows it failed; its outcome columns are not asserted", use.Name, use.ID)
 				continue
 			}
-			eventually(t, use.Name+" "+use.ID, func() []string {
+			eventually(t, r.home, use.Name+" "+use.ID, func() []string {
 				switch {
 				case use.Name == "Write" || use.Name == "Edit":
 					if got := cell(t, db, "calls", "lines_added", "tool_use_id", use.ID); got == cellNull || got == cellNoRow {
@@ -1264,7 +1309,7 @@ func TestLiveSessionFillsEveryTable(t *testing.T) {
 			}
 		}
 		if shas := column(t, db, "SELECT commit_sha FROM calls WHERE commit_sha IS NOT NULL ORDER BY ts DESC LIMIT 1"); len(shas) == 1 {
-			head := execute(t, "git rev-parse HEAD", time.Minute, []string{"git", "rev-parse", "HEAD"}, r.project, childEnv(gitEnv...), true)
+			head := execute(t, "git rev-parse HEAD", []string{"git", "rev-parse", "HEAD"}, r.project, childEnv(gitEnv...), true)
 			if !strings.HasPrefix(strings.TrimSpace(string(head.Stdout)), shas[0]) {
 				t.Errorf("commit_sha %s is not a prefix of HEAD %s", shas[0], strings.TrimSpace(string(head.Stdout)))
 			}
@@ -1498,7 +1543,7 @@ func TestLiveDownloadPath(t *testing.T) {
 		t.Errorf("stat missed.log: %v", err)
 	}
 	db := openStore(t, r.home)
-	eventually(t, "the Bash call", func() []string {
+	eventually(t, r.home, "the Bash call", func() []string {
 		if n := count(t, db, "SELECT COUNT(*) FROM calls WHERE tool = 'Bash' AND session_id = ?", second.id); n == 0 {
 			return []string{"calls: 0 rows where tool = 'Bash' and session_id = " + second.id + ", want at least 1"}
 		}

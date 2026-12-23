@@ -848,13 +848,15 @@ func ownedBy(prefix string) string {
 	return fmt.Sprintf("(%[1]ssession_id IS NULL OR %[1]ssession_id = ?) AND %[1]sagent_id IS ?", prefix)
 }
 
+const recountCallsSQL = "UPDATE requests SET calls = (SELECT COUNT(*) FROM calls WHERE request_id = ?) WHERE request_id = ?"
+
 // RecountRequest sets requestID's calls to the number of calls rows carrying
 // it, so the count is the same in any landing order and under a duplicate
 // delivery. A request with no row is left absent.
 func (t *Tx) RecountRequest(ctx context.Context, requestID string) error {
 	if _, err := t.tx.ExecContext(
 		ctx,
-		"UPDATE requests SET calls = (SELECT COUNT(*) FROM calls WHERE request_id = ?) WHERE request_id = ?",
+		recountCallsSQL,
 		requestID,
 		requestID,
 	); err != nil {

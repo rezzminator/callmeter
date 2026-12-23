@@ -88,7 +88,7 @@ The plugin's binary is cached at `{CALLMETER_HOME}/bin/{version}/callmeter` (def
 ```sh
 git clone https://github.com/rezzminator/callmeter.git
 cd callmeter
-CGO_ENABLED=0 go build -o callmeter ./cmd/callmeter   # Go 1.27.1
+CGO_ENABLED=0 go build -o callmeter ./cmd/callmeter   # Go 1.27.5
 ```
 
 Point the plugin's wrapper at your build with `CALLMETER_BIN=/path/to/callmeter` (see Configuration below).
@@ -280,7 +280,7 @@ scripts/                  build-release.sh, release-check.sh, leak-check.sh, san
 docs/                     design.md, testing.md
 ```
 
-Go 1.27.1, CGO off. The design is [docs/design.md](./docs/design.md); how to test is [docs/testing.md](./docs/testing.md).
+Go 1.27.5, CGO off. The design is [docs/design.md](./docs/design.md); how to test is [docs/testing.md](./docs/testing.md).
 
 ```sh
 go test ./internal/<pkg>/ -run <Test> -count=1   # affected
@@ -290,7 +290,7 @@ scripts/leak-check.sh
 claude plugin validate --strict plugins/callmeter
 scripts/release-check.sh
 make release-check                                # every check of a release pull request
-CALLMETER_E2E=1 go test ./e2e/... -count=1        # real Claude Code, costs tokens
+CALLMETER_E2E=1 go test ./e2e/... -count=1 -timeout 0        # real Claude Code, costs tokens
 ```
 
 Work lands on `develop`, the default branch; `main` is release-only. A release bumps the version places (`plugins/callmeter/.claude-plugin/plugin.json`, the README badge, the CHANGELOG heading), refreshes `plugins/callmeter/libexec/SHA256SUMS` with `scripts/build-release.sh --write-sums` (the sums bake in the sources, so only the release commit carries a fresh set; a plain `scripts/release-check.sh` leaves them uncompared), passes `make release-check`, and goes to `main` as a `develop` -> `main` pull request; merging it is the release: [`publish.yml`](.github/workflows/publish.yml) tags `v{version}`, builds the four binaries and publishes them. No tag is pushed by hand.

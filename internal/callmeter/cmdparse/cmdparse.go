@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/rezzminator/callmeter/internal/clock"
 )
 
 // Part languages.
@@ -87,6 +89,10 @@ var (
 	maxGlobEntries = 1 << 17
 	maxGlobTime    = 250 * time.Millisecond
 )
+
+// GlobClock times each call's glob budget: the wall clock. A test suite sets a
+// frozen one, so a loaded machine never spends the budget.
+var GlobClock clock.Clock = clock.Real
 
 // Call is one Bash tool call: its tool_use_id, its command string, the
 // absolute directory it ran in, and the home directory a leading unquoted
@@ -184,7 +190,7 @@ func ParseBatch(ctx context.Context, calls []Call, py PythonRunner) (map[string]
 			return nil, fmt.Errorf("cmdparse: call %q: cwd %q is not absolute", call.ID, call.Cwd)
 		}
 		p := parseCall(call)
-		pausedAt[call.ID] = time.Now()
+		pausedAt[call.ID] = GlobClock.Now()
 		parsers[call.ID] = p
 		out[call.ID] = p.parts
 		snippets = append(snippets, p.snippets...)
@@ -205,7 +211,7 @@ func ParseBatch(ctx context.Context, calls []Call, py PythonRunner) (map[string]
 		// Time spent on other calls or Python analysis is outside this call's
 		// IO budget. A deadline already spent in the shell phase stays spent.
 		if !p.globDeadline.IsZero() && p.globDeadline.After(pausedAt[call.ID]) {
-			p.globDeadline = p.globDeadline.Add(time.Since(pausedAt[call.ID]))
+			p.globDeadline = p.globDeadline.Add(GlobClock.Now().Sub(pausedAt[call.ID]))
 		}
 		for snipID, pp := range p.pyParts {
 			part := &p.parts[pp.idx]

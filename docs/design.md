@@ -97,7 +97,7 @@ The binary's CLI:
 - `callmeter version`: `callmeter {version}`, set at build by `-ldflags "-X main.version={v}"`, default `dev`.
 - `callmeter help`, `-h`, `--help`: usage on stdout, exit 0; no argument or an unknown subcommand: usage on stderr, exit 2.
 
-Release assets are raw binaries `callmeter_{version}_{os}_{arch}` for linux/amd64, linux/arm64, darwin/amd64 and darwin/arm64 under the tag `v{version}`, built with `CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-s -w -buildid= -X main.version={v}"` on Go 1.27.1 exactly, so the `SHA256SUMS` committed with a release reproduces from that release's source; `scripts/release-check.sh --release` compares them, a plain `scripts/release-check.sh` does not.
+Release assets are raw binaries `callmeter_{version}_{os}_{arch}` for linux/amd64, linux/arm64, darwin/amd64 and darwin/arm64 under the tag `v{version}`, built with `CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-s -w -buildid= -X main.version={v}"` on Go 1.27.5 exactly, so the `SHA256SUMS` committed with a release reproduces from that release's source; `scripts/release-check.sh --release` compares them, a plain `scripts/release-check.sh` does not.
 
 ## What the harness gives a hook
 

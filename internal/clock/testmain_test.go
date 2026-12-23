@@ -1,4 +1,4 @@
-package clock
+package clock_test
 
 import (
 	"os"

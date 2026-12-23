@@ -96,8 +96,7 @@ func TestEnsureParsedCrashBetweenPartsAndFaultLeavesTheFault(t *testing.T) {
 }
 
 func TestEnsureParsedInterleavedReportsKeepOneFault(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	store := openStore(t)
 	seed(t, store, bash("b1", "s", "", ms(time.Hour), workDir(t), `python3 -c "def ("`, 10))
 	const reports = 32
@@ -114,9 +113,9 @@ func TestEnsureParsedInterleavedReportsKeepOneFault(t *testing.T) {
 	for range reports {
 		select {
 		case <-arrived:
-		case <-ctx.Done():
+		case err := <-errs:
 			close(release)
-			t.Fatal("reports did not all reach the Python scan")
+			t.Fatalf("a report returned (%v) before all reached the Python scan", err)
 		}
 	}
 	close(release)

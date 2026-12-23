@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -641,12 +640,13 @@ func (p *callParser) globIO(lookups int, io func()) error {
 // parser, or to stderr when the parser has already left.
 func (p *callParser) ioWithin(io func()) error {
 	if p.globDeadline.IsZero() {
-		p.globDeadline = time.Now().Add(maxGlobTime)
+		p.globDeadline = GlobClock.Now().Add(maxGlobTime)
 	}
-	left := time.Until(p.globDeadline)
+	left := p.globDeadline.Sub(GlobClock.Now())
 	if left <= 0 {
 		return errGlobTime()
 	}
+	expired := GlobClock.After(left) // armed before the IO, which a test's IO may rely on
 	done := make(chan struct{})
 	var mu sync.Mutex
 	waiting := true
@@ -671,12 +671,10 @@ func (p *callParser) ioWithin(io func()) error {
 		}()
 		io()
 	}()
-	timer := time.NewTimer(left)
-	defer timer.Stop()
 	var waitErr error
 	select {
 	case <-done:
-	case <-timer.C:
+	case <-expired:
 		waitErr = errGlobTime()
 	}
 	mu.Lock()

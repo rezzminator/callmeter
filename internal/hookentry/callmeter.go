@@ -423,7 +423,7 @@ func terminateOnSignal(
 // (callmeter.MissedSessionID), the wrapper's own layout, so recovery ties a
 // lost SessionEnd to its session; event is `unknown` when it is empty or would
 // break the line (missedEvent). It creates the file and its directory when
-// absent: one write, so concurrent appenders never interleave a line.
+// absent; pluginlog.AppendLine writes it, on its own line after a torn one.
 func AppendMissed(path, event, session, reason string, now time.Time) error {
 	if path == "" {
 		return errors.New("no missed.log: no plugin log directory (PLUGIN_LOG_DIR or HOME)")
@@ -431,22 +431,11 @@ func AppendMissed(path, event, session, reason string, now time.Time) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create the directory of %s: %w", path, err)
 	}
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", path, err)
-	}
 	line := fmt.Sprintf("%d\t%s\t%s (pid %d)", now.Unix(), missedEvent(event), reason, os.Getpid())
 	if callmeter.MissedSessionID(session) {
 		line += "\t" + session
 	}
-	line += "\n"
-	if _, err := file.WriteString(line); err != nil {
-		return errors.Join(fmt.Errorf("append to %s: %w", path, err), file.Close())
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", path, err)
-	}
-	return nil
+	return pluginlog.AppendLine(path, []byte(line+"\n"))
 }
 
 // missedEvent is the event field of a missed.log line: the payload's
@@ -513,7 +502,7 @@ func runCallmeter(
 		}
 		run.state.setPayload(run.payload.HookEventName, run.payload.SessionID)
 	}
-	store, err := callmeter.OpenDBWaiting(ctx, files.store, storeWait(run.payload.HookEventName))
+	store, err := callmeter.OpenDBWaiting(ctx, files.store, clock.Bound(storeWait(run.payload.HookEventName)))
 	if err != nil {
 		for _, id := range run.payload.callIDs() {
 			run.fault(callmeter.StageStore, id, errors.Join(payloadErr, err))
@@ -591,7 +580,7 @@ func (run *callmeterRun) ingestLedger() {
 	ctx := run.ctx
 	if !run.deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, run.deadline)
+		ctx, cancel = budgetContext(ctx, run.deadline)
 		defer cancel()
 	}
 	sum, err := run.store.IngestLedgerSession(ctx, dir, run.payload.SessionID, time.UnixMilli(run.now))
@@ -739,7 +728,7 @@ func (run *callmeterRun) record() {
 			if run.gaveUp {
 				return
 			}
-			run.deadline = clock.Real.Now().Add(sessionEndBudget)
+			run.deadline = clock.Real.Now().Add(clock.Bound(sessionEndBudget))
 			run.resolvePending("", p.TranscriptPath)
 			run.resolveUnfinished()
 			run.resolveAgentsPending(p.TranscriptPath)
@@ -781,6 +770,15 @@ var sessionEndBudget = 1200 * time.Millisecond
 // transcript short. Bounded so the sweeps after it keep their share of
 // sessionEndBudget.
 var unfinishedSettle = 400 * time.Millisecond
+
+// budgetContext ends SessionEnd's ledger ingest at the run's deadline. A test
+// replaces it to spend the budget at a point it chooses.
+var budgetContext = context.WithDeadline
+
+// settleClock times the waits for a transcript line another process is still
+// writing (agentSettle, unfinishedSettle): the wall clock, never a run's fake.
+// A test sets one that steps itself.
+var settleClock clock.Clock = clock.Real
 
 // spent reports whether SessionEnd's budget has run out.
 func (run *callmeterRun) spent() bool {
@@ -1352,13 +1350,13 @@ var agentSettle = 3 * time.Second
 // killed agent never writes one — and returns the last read. It waits on
 // another process's write, so it runs on the wall clock, never a test's fake.
 func (run *callmeterRun) settledAgentTotals(transcript string) (callmeter.AgentTotals, error) {
-	deadline := clock.Real.Now().Add(agentSettle)
+	deadline := settleClock.Now().Add(agentSettle)
 	for {
 		sum, err := callmeter.ReadAgentTotals(transcript, run.payload.PromptID)
-		if (err != nil && !callmeter.LinesSkipped(err)) || sum.Final || !clock.Real.Now().Before(deadline) {
+		if (err != nil && !callmeter.LinesSkipped(err)) || sum.Final || !settleClock.Now().Before(deadline) {
 			return sum, err
 		}
-		if err := clock.Real.Sleep(run.ctx, 25*time.Millisecond); err != nil {
+		if err := settleClock.Sleep(run.ctx, 25*time.Millisecond); err != nil {
 			return sum, fmt.Errorf("wait for the final message of %s: %w", transcript, err)
 		}
 	}
@@ -1561,13 +1559,13 @@ func (run *callmeterRun) sweepRequests(agentID, transcript string, settle bool) 
 // interrupted mid-call never writes one), on the wall clock as
 // settledAgentTotals does. A transcript with no request is not waited on.
 func (run *callmeterRun) transcriptRequests(transcript string, settle bool) (callmeter.TranscriptRead, error) {
-	deadline := clock.Real.Now().Add(agentSettle)
+	deadline := settleClock.Now().Add(agentSettle)
 	for {
 		read, err := callmeter.ReadTranscript(transcript, run.payload.PromptID)
-		if (err != nil && !callmeter.LinesSkipped(err)) || !settle || read.Final || len(read.Requests) == 0 || !clock.Real.Now().Before(deadline) {
+		if (err != nil && !callmeter.LinesSkipped(err)) || !settle || read.Final || len(read.Requests) == 0 || !settleClock.Now().Before(deadline) {
 			return read, err
 		}
-		if err := clock.Real.Sleep(run.ctx, 25*time.Millisecond); err != nil {
+		if err := settleClock.Sleep(run.ctx, 25*time.Millisecond); err != nil {
 			return read, fmt.Errorf("wait for the final message of %s: %w", transcript, err)
 		}
 	}
@@ -1591,10 +1589,10 @@ func (run *callmeterRun) awaitResults(
 				missing = append(missing, id)
 			}
 		}
-		if len(missing) == 0 || run.spent() || !clock.Real.Now().Before(began.Add(unfinishedSettle)) {
+		if len(missing) == 0 || run.spent() || !settleClock.Now().Before(began.Add(unfinishedSettle)) {
 			return found, readErr
 		}
-		if err := clock.Real.Sleep(run.ctx, 25*time.Millisecond); err != nil {
+		if err := settleClock.Sleep(run.ctx, 25*time.Millisecond); err != nil {
 			return found, fmt.Errorf("wait for the results of %s: %w", transcript, err)
 		}
 		info, err := os.Stat(transcript)
@@ -1643,7 +1641,7 @@ func (run *callmeterRun) resolveUnfinished() {
 			continue
 		}
 		ids := idsOf[transcript]
-		began := clock.Real.Now()
+		began := settleClock.Now()
 		size := int64(-1)
 		if !run.deadline.IsZero() {
 			if info, err := os.Stat(transcript); err == nil {

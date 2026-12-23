@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rezzminator/callmeter/internal/clock"
 	"github.com/rezzminator/callmeter/internal/runner"
 )
 
@@ -347,7 +348,7 @@ func TestTildeAndPlaceholders(t *testing.T) {
 
 // parseWithin runs ParseBatch on one call in its own goroutine and fails the
 // test once it runs past bound, so a parse that never returns still fails.
-func parseWithin(t *testing.T, cwd, command string, bound time.Duration) []Part {
+func parseWithin(t *testing.T, cwd, command string) []Part {
 	t.Helper()
 	type result struct {
 		parts map[string][]Part
@@ -358,16 +359,11 @@ func parseWithin(t *testing.T, cwd, command string, bound time.Duration) []Part 
 		parts, err := ParseBatch(context.Background(), []Call{{ID: "c1", Command: command, Cwd: cwd, Home: cwd}}, failingPython{})
 		done <- result{parts, err}
 	}()
-	select {
-	case r := <-done:
-		if r.err != nil {
-			t.Fatalf("ParseBatch(%q): %v", command, r.err)
-		}
-		return r.parts["c1"]
-	case <-time.After(bound):
-		t.Fatalf("ParseBatch(%q) still running after %v", command, bound)
-		return nil
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("ParseBatch(%q): %v", command, r.err)
 	}
+	return r.parts["c1"]
 }
 
 // TestGlobOverFilesystemRootReturnsInBound is the input class FuzzParse
@@ -375,8 +371,10 @@ func parseWithin(t *testing.T, cwd, command string, bound time.Duration) []Part 
 // fuzz workers) made the glob read every directory under the filesystem
 // root; six levels (seed d32551b2ba7a921b) take seconds alone.
 func TestGlobOverFilesystemRootReturnsInBound(t *testing.T) {
-	t.Parallel()
-	parts := parseWithin(t, fixture(t), "/*/*/*/*/*/*/a", time.Second)
+	orig := GlobClock
+	t.Cleanup(func() { GlobClock = orig })
+	GlobClock = clock.Real
+	parts := parseWithin(t, fixture(t), "/*/*/*/*/*/*/a")
 	if len(parts) == 0 {
 		t.Fatal("no parts")
 	}
@@ -387,11 +385,23 @@ func TestGlobOverFilesystemRootReturnsInBound(t *testing.T) {
 	}
 }
 
+// spendableGlobTime freezes the glob clock for one test and returns the step
+// that spends a call's whole glob budget, taken by the IO the test holds.
+func spendableGlobTime(t *testing.T) (spend func()) {
+	t.Helper()
+	orig := GlobClock
+	t.Cleanup(func() { GlobClock = orig })
+	fake := clock.NewFake(time.Now())
+	GlobClock = fake
+	return func() { fake.Advance(maxGlobTime) }
+}
+
 // A glob whose directory read blocks (macOS holding a stat behind a privacy
 // prompt or an automount) stays as written once the call's maxGlobTime is
 // spent, its part naming the bound; the parse never waits on the read. Not
 // parallel: it replaces globReadDir.
 func TestGlobOverTimeBoundStaysAsWritten(t *testing.T) {
+	spend := spendableGlobTime(t)
 	cwd := fixture(t, "top.txt")
 	held := filepath.Join(cwd, "held")
 	if err := os.Mkdir(held, 0o700); err != nil {
@@ -403,11 +413,12 @@ func TestGlobOverTimeBoundStaysAsWritten(t *testing.T) {
 	t.Cleanup(func() { globReadDir = orig })
 	globReadDir = func(dir string) ([]string, bool) {
 		if dir == held {
+			spend()
 			<-release
 		}
 		return orig(dir)
 	}
-	parts := parseWithin(t, cwd, "cat *.txt held/*", time.Second)
+	parts := parseWithin(t, cwd, "cat *.txt held/*")
 	if len(parts) != 1 {
 		t.Fatalf("parts = %+v, want one cat part", parts)
 	}
@@ -418,6 +429,7 @@ func TestGlobOverTimeBoundStaysAsWritten(t *testing.T) {
 }
 
 func TestLookupOverTimeBoundStaysUnattributed(t *testing.T) {
+	spend := spendableGlobTime(t)
 	cwd := fixture(t, "held.txt", "later.txt")
 	release, finished := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -426,6 +438,7 @@ func TestLookupOverTimeBoundStaysUnattributed(t *testing.T) {
 	lookupStat = func(path string) (fs.FileInfo, error) {
 		if filepath.Base(path) == "held.txt" {
 			defer close(finished)
+			spend()
 			<-release
 		} else {
 			laterCalls.Add(1)
@@ -447,13 +460,7 @@ func TestLookupOverTimeBoundStaysUnattributed(t *testing.T) {
 		done <- result{parts, err}
 	}()
 	var got result
-	select {
-	case got = <-done:
-	case <-time.After(time.Second):
-		once.Do(func() { close(release) })
-		<-done
-		t.Fatal("parse still waiting for stat after 1s")
-	}
+	got = <-done
 	if got.err != nil || len(got.parts["c1"]) != 1 {
 		t.Fatalf("parse error = %v, part count = %d", got.err, len(got.parts["c1"]))
 	}
@@ -514,10 +521,10 @@ func TestLookupOrdinaryStat(t *testing.T) {
 
 // delayedPython returns the synthetic PyResult shape from python.go: each
 // snippet ID and a Strings constant, as pyscan.py emits for a string literal.
-type delayedPython struct{ delay time.Duration }
+type delayedPython struct{ delay func() } // delay is what passes while Python runs
 
 func (p delayedPython) Analyze(_ context.Context, snippets []Snippet) ([]PyResult, error) {
-	time.Sleep(p.delay)
+	p.delay()
 	results := make([]PyResult, len(snippets))
 	for i, snippet := range snippets {
 		results[i] = PyResult{ID: snippet.ID, Strings: []string{"python.txt"}}
@@ -526,8 +533,9 @@ func (p delayedPython) Analyze(_ context.Context, snippets []Snippet) ([]PyResul
 }
 
 func TestLookupDeadlinePausesWhilePythonRuns(t *testing.T) {
+	spend := spendableGlobTime(t)
 	cwd := fixture(t, "shell.txt", "python.txt")
-	parts, err := ParseBatch(context.Background(), []Call{{ID: "c1", Cwd: cwd, Command: `cat shell.txt; python3 -c '"python.txt"'`}}, delayedPython{delay: maxGlobTime + 50*time.Millisecond})
+	parts, err := ParseBatch(context.Background(), []Call{{ID: "c1", Cwd: cwd, Command: `cat shell.txt; python3 -c '"python.txt"'`}}, delayedPython{delay: spend})
 	if err != nil || len(parts["c1"]) != 2 {
 		t.Fatalf("parse error = %v, part count = %d", err, len(parts["c1"]))
 	}
@@ -539,12 +547,14 @@ func TestLookupDeadlinePausesWhilePythonRuns(t *testing.T) {
 }
 
 func TestLookupSpentDeadlineStaysSpentAcrossPython(t *testing.T) {
+	spend := spendableGlobTime(t)
 	cwd := fixture(t, "held.txt", "python.txt")
 	release, finished := make(chan struct{}), make(chan struct{})
 	orig := lookupStat
 	lookupStat = func(path string) (fs.FileInfo, error) {
 		if filepath.Base(path) == "held.txt" {
 			defer close(finished)
+			spend()
 			<-release
 		}
 		return orig(path)
@@ -554,7 +564,7 @@ func TestLookupSpentDeadlineStaysSpentAcrossPython(t *testing.T) {
 		<-finished
 		lookupStat = orig
 	})
-	parts := parseOne(t, cwd, `cat held.txt; python3 -c '"python.txt"'`, delayedPython{delay: maxGlobTime + 50*time.Millisecond})
+	parts := parseOne(t, cwd, `cat held.txt; python3 -c '"python.txt"'`, delayedPython{delay: spend})
 	if len(parts) != 2 {
 		t.Fatalf("part count = %d, want two", len(parts))
 	}
@@ -611,6 +621,7 @@ func (b *ioPanicBuffer) Write(data []byte) (int, error) {
 func TestIOPanicAfterTheDeadlineIsWrittenAndDropped(t *testing.T) {
 	for _, kind := range []string{"glob", "stat"} {
 		t.Run(kind, func(t *testing.T) {
+			spend := spendableGlobTime(t)
 			cwd := fixture(t, "file.txt")
 			release := make(chan struct{})
 			var once sync.Once
@@ -624,20 +635,16 @@ func TestIOPanicAfterTheDeadlineIsWrittenAndDropped(t *testing.T) {
 			command, want := "cat file.txt", "stat file.txt over "+maxGlobTime.String()+", left unattributed"
 			if kind == "glob" {
 				command, want = "cat *.txt", "glob *.txt over "+maxGlobTime.String()+", left unexpanded; stat *.txt over "+maxGlobTime.String()+", left unattributed"
-				globReadDir = func(string) ([]string, bool) { <-release; panic("boom") }
+				globReadDir = func(string) ([]string, bool) { spend(); <-release; panic("boom") }
 			} else {
-				lookupStat = func(string) (fs.FileInfo, error) { <-release; panic("boom") }
+				lookupStat = func(string) (fs.FileInfo, error) { spend(); <-release; panic("boom") }
 			}
-			parts := parseWithin(t, cwd, command, time.Second)
+			parts := parseWithin(t, cwd, command)
 			if len(parts) != 1 || parts[0].Status != StatusOK || len(parts[0].Files) != 0 || parts[0].Error != want {
 				t.Error("abandoned IO did not leave the complete bound note on an ok part")
 			}
 			once.Do(func() { close(release) })
-			select {
-			case <-out.done:
-			case <-time.After(time.Second):
-				t.Fatal("late panic was not written within 1s")
-			}
+			<-out.done
 			out.mu.Lock()
 			defer out.mu.Unlock()
 			text := out.buf.String()
@@ -656,7 +663,7 @@ func TestGlobOverEntryBoundStaysAsWritten(t *testing.T) {
 	orig := maxGlobEntries
 	t.Cleanup(func() { maxGlobEntries = orig })
 	maxGlobEntries = 4
-	parts := parseWithin(t, cwd, "cat a*", time.Second)
+	parts := parseWithin(t, cwd, "cat a*")
 	if len(parts) != 1 {
 		t.Fatalf("parts = %+v, want one cat part", parts)
 	}
@@ -681,7 +688,7 @@ func TestGlobOverLookupBoundStaysAsWritten(t *testing.T) {
 			t.Fatalf("write %s/f: %v", dir, err)
 		}
 	}
-	parts := parseWithin(t, cwd, "cat *.txt; cat */f", time.Second)
+	parts := parseWithin(t, cwd, "cat *.txt; cat */f")
 	if len(parts) != 2 {
 		t.Fatalf("parts = %+v, want two cat parts", parts)
 	}

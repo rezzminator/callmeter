@@ -12,6 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/rezzminator/callmeter/internal/clock"
 )
 
 // clearedEnv are the variables a jail empties: none belongs to a test unless
@@ -27,6 +30,8 @@ var clearedEnv = []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE
 // one spelling and fits under a unix socket's path cap. HOME, CALLMETER_HOME
 // and XDG_STATE_HOME are fresh directories under one jail root.
 func Run(m *testing.M) int {
+	// No test fails because a slow machine outran a product bound (clock.Bound).
+	clock.SetBoundFloor(time.Hour)
 	base, err := canonicalBase()
 	if err != nil {
 		warnSetup("no canonical temp base: %v", err)

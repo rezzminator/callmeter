@@ -1230,16 +1230,13 @@ func TestCallmeterSubagentStopWaitsForTheFinalMessage(t *testing.T) {
 	cut := bytes.Index(full, []byte(`"uuid":"s-a3"`))
 	cut = bytes.LastIndexByte(full[:cut], '\n') + 1
 	lab.write(agentTranscript, full[:cut])
-	flushed := make(chan struct{})
-	go func() {
-		defer close(flushed)
-		time.Sleep(150 * time.Millisecond)
+	// The final message is flushed once the hook waits for it.
+	stepSettle(t, func() {
 		if err := os.WriteFile(agentTranscript, full, 0o644); err != nil {
 			t.Errorf("flush the final message: %v", err)
 		}
-	}()
+	})
 	lab.feed(scripted[5], asyncAgentResult(t, scripted[9]), scripted[8])
-	<-flushed
 	expect(t, "agent", lab.row("SELECT * FROM agents WHERE agent_id = ?", cmSubagent), map[string]any{
 		"total_tokens": 18107, "tool_uses": 2,
 	})
@@ -1317,27 +1314,21 @@ func TestCallmeterSubagentStopWaitsForAWokenTurnsTextReply(t *testing.T) {
 	}
 	woken := append(append([]byte{}, full...), wakePrompt(promptID)...)
 	lab.write(agentTranscript, woken)
-	flushed := make(chan struct{})
-	go func() {
-		defer close(flushed)
-		time.Sleep(150 * time.Millisecond)
+	settle := stepSettle(t, func() {
 		if err := os.WriteFile(agentTranscript, append(woken, wakeReply...), 0o644); err != nil {
 			t.Errorf("flush the woken turn's reply: %v", err)
 		}
-	}()
+	})
 	lab.clock.Advance(20 * time.Minute)
-	began := time.Now()
 	lab.feed(scripted[8])
-	took := time.Since(began)
-	<-flushed
 	expect(t, "woken turn's reply", lab.row("SELECT * FROM requests WHERE request_id = 'msg_demo_S7'"), map[string]any{
 		"agent_id": cmSubagent, "output_tokens": 60, "stop_reason": "end_turn", "calls": 0, "pending": 0,
 	})
 	expect(t, "woken agent", lab.row("SELECT * FROM agents WHERE agent_id = ?", cmSubagent), map[string]any{
 		"total_tokens": 18107 + (2 + 7600 + 20 + 60), "tool_uses": 2,
 	})
-	if took >= agentSettle {
-		t.Errorf("SubagentStop took %v, want under agentSettle %v: it stops once the reply is on disk", took, agentSettle)
+	if settle.sleeps != 1 {
+		t.Errorf("SubagentStop waited %d times, want 1: it stops once the reply is on disk", settle.sleeps)
 	}
 }
 
@@ -1356,24 +1347,18 @@ func TestCallmeterStopWaitsForASecondTurnsTextReply(t *testing.T) {
 	lab.feedAt(before, hookPayload(t, eventStop, map[string]any{"transcript_path": main, "prompt_id": "prompt-turn-1"}))
 	turns := first + `{"type":"user","promptId":"prompt-turn-2","message":{"role":"user","content":"invented"}}` + "\n"
 	lab.write(main, []byte(turns))
-	flushed := make(chan struct{})
-	go func() {
-		defer close(flushed)
-		time.Sleep(150 * time.Millisecond)
+	settle := stepSettle(t, func() {
 		if err := os.WriteFile(main, []byte(turns+
 			sweepEntry("msg_turntwo0001", "05", `"end_turn"`, 44, `{"type":"text","text":"invented"}`)), 0o644); err != nil {
 			t.Errorf("flush the second turn's reply: %v", err)
 		}
-	}()
-	began := time.Now()
+	})
 	lab.feedAt(before+60000, hookPayload(t, eventStop, map[string]any{"transcript_path": main, "prompt_id": "prompt-turn-2"}))
-	took := time.Since(began)
-	<-flushed
 	expect(t, "second turn's reply", lab.row("SELECT * FROM requests WHERE request_id = 'msg_turntwo0001'"), map[string]any{
 		"output_tokens": 44, "stop_reason": "end_turn", "prompt_id": "prompt-turn-2", "agent_id": "<nil>", "pending": 0,
 	})
-	if took >= agentSettle {
-		t.Errorf("Stop took %v, want under agentSettle %v: it stops once the reply is on disk", took, agentSettle)
+	if settle.sleeps != 1 {
+		t.Errorf("Stop waited %d times, want 1: it stops once the reply is on disk", settle.sleeps)
 	}
 }
 
@@ -3141,21 +3126,8 @@ func TestCallmeterSessionEndWaitsForAnInFlightCallsResult(t *testing.T) {
 	}
 	t.Run("result lands after SessionEnd starts", func(t *testing.T) {
 		lab, main := setup(t)
-		appended := make(chan error, 1)
-		go func() {
-			time.Sleep(100 * time.Millisecond)
-			file, err := os.OpenFile(main, os.O_APPEND|os.O_WRONLY, 0o644)
-			if err != nil {
-				appended <- err
-				return
-			}
-			_, err = file.WriteString(toolResultLine(id, "Exit code 137"))
-			appended <- errors.Join(err, file.Close())
-		}()
+		landResult(t, main, id)
 		lab.feed(end(t, main))
-		if err := <-appended; err != nil {
-			t.Fatalf("append the tool_result: %v", err)
-		}
 		expect(t, "call", lab.call(id), map[string]any{"failed": 1, "bytes_delivered": len("Exit code 137"), "error": "Exit code 137"})
 		if n := lab.count("SELECT count(*) FROM faults WHERE tool_use_id = ?", id); n != 0 {
 			t.Errorf("faults naming the call = %d, want 0: its result was found", n)
@@ -3177,21 +3149,8 @@ func TestCallmeterSessionEndWaitsForAnInFlightCallsResult(t *testing.T) {
 		if err := errors.Join(err, torn.Close()); err != nil {
 			t.Fatalf("append the bad line: %v", err)
 		}
-		appended := make(chan error, 1)
-		go func() {
-			time.Sleep(100 * time.Millisecond)
-			file, err := os.OpenFile(main, os.O_APPEND|os.O_WRONLY, 0o644)
-			if err != nil {
-				appended <- err
-				return
-			}
-			_, err = file.WriteString(toolResultLine(id, "Exit code 137"))
-			appended <- errors.Join(err, file.Close())
-		}()
+		landResult(t, main, id)
 		lab.feed(end(t, main))
-		if err := <-appended; err != nil {
-			t.Fatalf("append the tool_result: %v", err)
-		}
 		expect(t, "call", lab.call(id), map[string]any{"failed": 1, "bytes_delivered": len("Exit code 137"), "error": "Exit code 137"})
 		want := fmt.Sprintf("1 undecodable transcript line(s) skipped, the first: transcript %s at byte %d: "+
 			"decode transcript line: unexpected end of JSON input", main, info.Size())
@@ -3202,11 +3161,10 @@ func TestCallmeterSessionEndWaitsForAnInFlightCallsResult(t *testing.T) {
 	})
 	t.Run("result never lands", func(t *testing.T) {
 		lab, main := setup(t)
-		began := time.Now()
+		settle := stepSettle(t, nil)
 		lab.feed(end(t, main))
-		took := time.Since(began)
-		if took < unfinishedSettle || took >= sessionEndBudget {
-			t.Errorf("SessionEnd took %v, want from unfinishedSettle %v to under sessionEndBudget %v", took, unfinishedSettle, sessionEndBudget)
+		if settle.slept != unfinishedSettle {
+			t.Errorf("SessionEnd waited %v, want unfinishedSettle %v", settle.slept, unfinishedSettle)
 		}
 		expect(t, "call", lab.call(id), map[string]any{"failed": "<nil>", "bytes_delivered": "<nil>", "error": "<nil>"})
 		fault := lab.row("SELECT * FROM faults WHERE tool_use_id = ?", id)
@@ -3217,13 +3175,37 @@ func TestCallmeterSessionEndWaitsForAnInFlightCallsResult(t *testing.T) {
 	})
 	t.Run("Stop leaves a running call alone", func(t *testing.T) {
 		lab, main := setup(t)
-		began := time.Now()
+		settle := stepSettle(t, nil)
 		lab.feed(hookPayload(t, eventStop, map[string]any{"transcript_path": main}))
-		if took := time.Since(began); took >= unfinishedSettle {
-			t.Errorf("Stop took %v, want no wait: a background call may still be running", took)
+		if settle.sleeps != 0 {
+			t.Errorf("Stop waited %v, want no wait: a background call may still be running", settle.slept)
 		}
 		if n := lab.count("SELECT count(*) FROM faults WHERE tool_use_id = ?", id); n != 0 {
 			t.Errorf("faults naming the call = %d, want 0 at Stop", n)
+		}
+	})
+}
+
+// landResult appends id's tool_result to the transcript once the hook waits
+// for it, as Claude Code flushes a killed call's result after SessionEnd starts.
+func landResult(t *testing.T, transcript, id string) {
+	t.Helper()
+	var once sync.Once
+	settle := stepSettle(t, func() {
+		once.Do(func() {
+			file, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o644)
+			if err == nil {
+				_, err = file.WriteString(toolResultLine(id, "Exit code 137"))
+				err = errors.Join(err, file.Close())
+			}
+			if err != nil {
+				t.Errorf("append the tool_result: %v", err)
+			}
+		})
+	})
+	t.Cleanup(func() {
+		if settle.sleeps == 0 {
+			t.Error("the hook never waited for the call's result")
 		}
 	})
 }
@@ -3700,6 +3682,18 @@ func TestAppendMissedIsPrivateAndNeedsAPath(t *testing.T) {
 	if err := AppendMissed("", "Stop", "", callmeter.PanicReason, time.Unix(1790000001, 0)); err == nil {
 		t.Error(`AppendMissed("") = nil, want a refusal`)
 	}
+	// An append cut short (a full disk) leaves no newline: the next line starts on its own.
+	if err := os.WriteFile(path, []byte("1790000000\tSto"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendMissed(path, "Stop", "", callmeter.PanicReason, time.Unix(1790000001, 0)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	want := fmt.Sprintf("1790000000\tSto\n1790000001\tStop\t%s (pid %d)\n", callmeter.PanicReason, os.Getpid())
+	if err != nil || string(got) != want {
+		t.Errorf("%s after a torn line = %q (%v), want %q", path, got, err, want)
+	}
 }
 
 // TestCallmeterStopWritesTheTranscriptMarks: a Stop whose transcript holds the
@@ -3951,8 +3945,16 @@ func TestCallmeterSessionEndIngestStaysInsideItsBudget(t *testing.T) {
 	})
 
 	t.Run("a budget that runs out during the ingest", func(t *testing.T) {
-		sessionEndBudget = 600 * time.Millisecond
+		sessionEndBudget = time.Hour
 		lab, main, file := setup(t)
+		// The budget is spent when the test says, not when the clock does.
+		expired := &expirableContext{done: make(chan struct{})}
+		orig := budgetContext
+		t.Cleanup(func() { budgetContext = orig })
+		budgetContext = func(ctx context.Context, _ time.Time) (context.Context, context.CancelFunc) {
+			expired.Context = ctx
+			return expired, func() {}
+		}
 		// The ingest's write stalls in a trigger past the deadline.
 		if _, err := lab.db().DB().ExecContext(lab.ctx, "CREATE TRIGGER stall_ledger_offset AFTER UPDATE OF ledger_offset ON sessions BEGIN "+
 			"SELECT callmeter_test_stall(); END"); err != nil {
@@ -3961,20 +3963,23 @@ func TestCallmeterSessionEndIngestStaysInsideItsBudget(t *testing.T) {
 		stall := &batchStall{entered: make(chan struct{}), release: make(chan struct{})}
 		currentStall.Store(stall)
 		t.Cleanup(func() { currentStall.Store(nil) })
-		entered := make(chan bool, 1)
+		entered := make(chan struct{})
+		fed := make(chan struct{})
 		go func() {
+			defer close(stall.release)
 			select {
 			case <-stall.entered:
-				entered <- true
-				time.Sleep(sessionEndBudget + 100*time.Millisecond)
-			case <-time.After(10 * time.Second):
-				entered <- false
+				close(expired.done)
+				close(entered)
+			case <-fed:
 			}
-			close(stall.release)
 		}()
 		lab.feedAt(at, hookPayload(t, "SessionEnd", map[string]any{"transcript_path": main, "reason": "other"}))
-		if !<-entered {
-			t.Fatal("the ingest never reached its write: the SessionEnd budget was spent before it")
+		close(fed)
+		select {
+		case <-entered:
+		default:
+			t.Fatal("the ingest never reached its write")
 		}
 		if got := offset(lab); got != "<nil>" {
 			t.Errorf("ledger_offset = %s after an ingest that ran out of budget, want it unmoved", got)
@@ -4217,5 +4222,22 @@ func TestCallmeterDropsAPromptTheUserPulledBackFromTheQueue(t *testing.T) {
 				t.Errorf("prompt rows in %s = %q, want %q", main, got, tc.want)
 			}
 		})
+	}
+}
+
+// expirableContext is SessionEnd's budget context ending when done closes.
+type expirableContext struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *expirableContext) Done() <-chan struct{} { return c.done }
+
+func (c *expirableContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return c.Context.Err()
 	}
 }

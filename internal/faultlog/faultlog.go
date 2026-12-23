@@ -135,17 +135,7 @@ func appendLine(logPath string, record line) error {
 			return fmt.Errorf("rotate log: %w", err)
 		}
 	}
-	file, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("open log: %w", err)
-	}
-	if _, err := file.Write(append(encoded, '\n')); err != nil {
-		return fmt.Errorf("write log: %w", errors.Join(err, file.Close()))
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("close log: %w", err)
-	}
-	return nil
+	return pluginlog.AppendLine(logPath, append(encoded, '\n'))
 }
 
 // eventMsg is a level row's msg: the event in words, then the cause.

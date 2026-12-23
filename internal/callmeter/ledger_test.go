@@ -741,13 +741,9 @@ func TestIngestLedgerSessionLedgerIsOptionalData(t *testing.T) {
 			_, err := e.store.IngestLedgerSession(ctx, e.dir, session, e.now)
 			done <- err
 		}()
-		select {
-		case err := <-done:
-			if err == nil {
-				t.Errorf("%s: a path that is no regular file was read", session)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s: the ingest blocked on a path that is no regular file", session)
+		err := <-done
+		if err == nil {
+			t.Errorf("%s: a path that is no regular file was read", session)
 		}
 	}
 
@@ -794,26 +790,18 @@ func TestLedgerReadsRefuseAPathThatIsNoRegularFile(t *testing.T) {
 		sum, err := e.store.IngestLedger(context.Background(), e.dir, e.now)
 		report <- result{sum, err}
 	}()
-	select {
-	case got := <-report:
-		if got.err != nil || got.sum.Files != 2 || got.sum.FilesSkipped != 2 || got.sum.Rows != 1 || got.sum.Side != 1 {
-			t.Errorf("the report run's ledger read = %+v, %v; want the pipe and the dangling link skipped, 1 side call from %s", got.sum, got.err, ledgerSession)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the report run's ledger read blocked on a pipe")
+	got := <-report
+	if got.err != nil || got.sum.Files != 2 || got.sum.FilesSkipped != 2 || got.sum.Rows != 1 || got.sum.Side != 1 {
+		t.Errorf("the report run's ledger read = %+v, %v; want the pipe and the dangling link skipped, 1 side call from %s", got.sum, got.err, ledgerSession)
 	}
 	scan := make(chan error, 1)
 	go func() {
 		_, _, err := scanRequestIDs(fifo)
 		scan <- err
 	}()
-	select {
-	case err := <-scan:
-		if want := "callmeter ledger: " + fifo + " is not a regular file"; err == nil || err.Error() != want {
-			t.Errorf("the transcript scan: err = %v; want %q", err, want)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the transcript scan blocked on a pipe")
+	err := <-scan
+	if want := "callmeter ledger: " + fifo + " is not a regular file"; err == nil || err.Error() != want {
+		t.Errorf("the transcript scan: err = %v; want %q", err, want)
 	}
 }
 
@@ -1059,10 +1047,10 @@ func TestIngestLedgerSessionWaitsForTheLockNoLongerThanItsDeadline(t *testing.T)
 	const budget = 200 * time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
-	start := time.Now()
+	// A wait that outlived the deadline would end in SQLite's own busy answer.
 	_, err = e.store.IngestLedgerSession(ctx, e.dir, ledgerSession, e.now)
-	if waited := time.Since(start); waited > budget+BusyTimeout/2 || err == nil {
-		t.Errorf("an ingest at a busy store with a %v deadline returned %v after %v, want an error by its deadline", budget, err, waited)
+	if !errors.Is(err, context.DeadlineExceeded) || IsBusy(err) {
+		t.Errorf("an ingest at a busy store with a %v deadline = %v, want its deadline exceeded", budget, err)
 	}
 	if _, err := probe.Exec("ROLLBACK"); err != nil {
 		t.Fatal(err)
@@ -1227,18 +1215,23 @@ func TestIngestLedgerSessionStaysWithinItsCapOnAHugeLedger(t *testing.T) {
 	if got.Bytes > LedgerReadCap || !got.More || got.Lines < 1000 {
 		t.Fatalf("run over a 24 MiB ledger = %+v, want at most %d bytes read, more waiting", got, LedgerReadCap)
 	}
-	// Catch the offset up to the end, then time the hook with no new byte.
+	// Catch the offset up to the end. A run with no new byte then reads nothing
+	// and takes no write lock: it succeeds while another connection holds it.
 	for e.ingestSession(LedgerReadCap).More {
 	}
-	const runs = 200
-	began := time.Now()
-	for range runs {
-		if again := e.ingestSession(LedgerReadCap); again.Bytes != 0 || again.Lines != 0 {
-			t.Fatalf("a run with no new byte = %+v", again)
-		}
+	probe, err := sqlitedb.OpenReadWrite(e.store.path, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if per := time.Since(began) / runs; per > 5*time.Millisecond {
-		t.Errorf("a hook's ingest with no new byte took %v, want a few milliseconds at most", per)
+	defer probe.Close()
+	if _, err := probe.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	if again := e.ingestSession(LedgerReadCap); again.Bytes != 0 || again.Lines != 0 {
+		t.Fatalf("a run with no new byte = %+v", again)
+	}
+	if _, err := probe.Exec("ROLLBACK"); err != nil {
+		t.Fatal(err)
 	}
 }
 

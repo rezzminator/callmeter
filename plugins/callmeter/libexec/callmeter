@@ -163,10 +163,13 @@ log_missed() {
   # The log directory is 0700 and missed.log 0600, as every plugin log file.
   if [ -n "$logs" ]; then
     if [ -d "$logs" ] || (umask 077 && mkdir -p "$logs") 2>/dev/null; then
+      # After an append cut short (a full disk) the line starts with a newline, in the same write.
+      lead=
+      [ -n "$(tail -c 1 "$logs/missed.log" 2>/dev/null)" ] && lead='\n'
       if [ -n "$session" ]; then
-        (umask 077 && printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$event" "$1 (pid $$)" "$session" >>"$logs/missed.log") 2>/dev/null && return 0
+        (umask 077 && printf '%b%s\t%s\t%s\t%s\n' "$lead" "$(date +%s)" "$event" "$1 (pid $$)" "$session" >>"$logs/missed.log") 2>/dev/null && return 0
       else
-        (umask 077 && printf '%s\t%s\t%s\n' "$(date +%s)" "$event" "$1 (pid $$)" >>"$logs/missed.log") 2>/dev/null && return 0
+        (umask 077 && printf '%b%s\t%s\t%s\n' "$lead" "$(date +%s)" "$event" "$1 (pid $$)" >>"$logs/missed.log") 2>/dev/null && return 0
       fi
     fi
   fi

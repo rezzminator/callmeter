@@ -2,6 +2,16 @@
 
 Every release of callmeter. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `v<version>`, with a GitHub release carrying the section below and the four platform binaries.
 
+## Unreleased
+
+### Changed
+
+- Built with Go 1.27.5, modernc.org/sqlite 1.64.0 and mvdan.cc/sh 3.15.0.
+
+### Fixed
+
+- A plugin log, `callmeter.log` or `missed.log` row written after an append cut short (a full disk) starts on its own line, so only the torn row is lost, not the next one too.
+
 ## [0.8.2] — 2026-12-22
 
 ### Fixed

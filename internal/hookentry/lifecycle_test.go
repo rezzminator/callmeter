@@ -487,10 +487,10 @@ func TestLifecycleSubagentStopReplacesARebuiltStop(t *testing.T) {
 // written: its events and turns rows land, no agent, no fault, no wait.
 func TestLifecycleCompactionStop(t *testing.T) {
 	lab := newCallmeterLab(t)
-	began := time.Now()
+	settle := stepSettle(t, nil)
 	lab.feed(lifecyclePayloads(t, "x")["SubagentStop"])
-	if took := time.Since(began); took >= agentSettle {
-		t.Errorf("compaction stop took %v, want no settle wait (%v)", took, agentSettle)
+	if settle.sleeps != 0 {
+		t.Errorf("compaction stop waited %d times (%v), want no settle wait", settle.sleeps, settle.slept)
 	}
 	for query, want := range map[string]int{
 		"SELECT count(*) FROM events WHERE event = 'SubagentStop'": 1,
@@ -840,10 +840,10 @@ func TestLifecycleSessionEnd(t *testing.T) {
 	if err := os.MkdirAll(unreadable, 0o755); err != nil {
 		t.Fatalf("create a directory where the transcript is: %v", err)
 	}
-	began := time.Now()
+	settle := stepSettle(t, nil)
 	lab.feed(hookPayload(t, "SessionEnd", map[string]any{"reason": "other", "transcript_path": unreadable}))
-	if took := time.Since(began); took >= agentSettle {
-		t.Errorf("SessionEnd took %v, want no settle wait", took)
+	if settle.sleeps != 0 {
+		t.Errorf("SessionEnd waited %d times (%v), want no settle wait", settle.sleeps, settle.slept)
 	}
 	expect(t, "event", lab.event("SessionEnd"), map[string]any{"reason": "other"})
 	expect(t, "session", lab.row("SELECT * FROM sessions"), map[string]any{"end_reason": "other"})

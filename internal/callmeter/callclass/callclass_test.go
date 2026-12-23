@@ -13,7 +13,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // A case is one real mis-parsed or edge command, genericized: invented paths
@@ -147,13 +146,9 @@ func TestLoadRulesRefusesABadFile(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { _, err := LoadRules(fifo); done <- err }()
-	select {
-	case err := <-done:
-		if err == nil || !strings.Contains(err.Error(), fifo) || !strings.Contains(err.Error(), "not a regular file") {
-			t.Fatalf("LoadRules(fifo) = %v, want an error naming %s as not a regular file", err, fifo)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatalf("LoadRules(fifo) still blocked after 10s")
+	err := <-done
+	if err == nil || !strings.Contains(err.Error(), fifo) || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("LoadRules(fifo) = %v, want an error naming %s as not a regular file", err, fifo)
 	}
 	missing := filepath.Join(dir, "no-such-rules.json")
 	if _, err := LoadRules(missing); err == nil || !strings.Contains(err.Error(), missing) || !errors.Is(err, fs.ErrNotExist) {
