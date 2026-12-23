@@ -101,7 +101,27 @@ func TestIngestUnhookedReadsTheHomesTheHooksMiss(t *testing.T) {
 	writeFile(t, at("torn", ".claude.json"), `{"oauthAcc`)
 	writeFile(t, at("torn", "projects", "-p", "s8.jsonl"), usageLine("m99", 4))
 
-	search := UnhookedSearch{Roots: []string{root, at("absent default")}, Named: []string{at("named but gone")}, Since: since, Budget: time.Minute}
+	// A directory the search cannot list is counted, never read as empty.
+	closed := at("closed")
+	if err := os.MkdirAll(closed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(closed, 0o700); err != nil {
+			t.Errorf("reopen %s: %v", closed, err)
+		}
+	})
+
+	// A default root that is there and cannot be listed counts too.
+	closedRoot := filepath.Join(t.TempDir(), "closed root")
+	if err := os.Mkdir(closedRoot, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	search := UnhookedSearch{Roots: []string{root, at("absent default"), closedRoot}, Named: []string{at("named but gone")}, Since: since, Budget: time.Minute}
 	ingest := func() string {
 		t.Helper()
 		summary, err := store.IngestUnhooked(ctx, search)
@@ -110,7 +130,7 @@ func TestIngestUnhookedReadsTheHomesTheHooksMiss(t *testing.T) {
 		}
 		return strings.ReplaceAll(fmt.Sprintf("%+v", summary), root, "")
 	}
-	if got, want := ingest(), "{Homes:3 Files:5 Unreadable:1 Partial:1 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
+	if got, want := ingest(), "{Homes:3 Files:5 Unreadable:1 Closed:2 Partial:1 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
 		t.Errorf("first ingest = %s, want %s", got, want)
 	}
 	rows := func() string {
@@ -120,11 +140,11 @@ func TestIngestUnhookedReadsTheHomesTheHooksMiss(t *testing.T) {
 	if got := rows(); got != want {
 		t.Errorf("rows = %s, want %s", got, want)
 	}
-	if got, want := ingest(), "{Homes:3 Files:0 Unreadable:1 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
+	if got, want := ingest(), "{Homes:3 Files:0 Unreadable:1 Closed:2 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
 		t.Errorf("a second ingest = %s, want nothing read: %s", got, want)
 	}
 	writeFile(t, chat, usageLine("m1", 5)+usageLine("m9", 3))
-	if got, want := ingest(), "{Homes:3 Files:1 Unreadable:1 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
+	if got, want := ingest(), "{Homes:3 Files:1 Unreadable:1 Closed:2 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
 		t.Errorf("an ingest after one chat grew = %s, want that one read: %s", got, want)
 	}
 	if got, want := rows(), strings.Replace(want, ",missed", ",m9 s1 acct-1 3,missed", 1); got != want {
@@ -134,7 +154,7 @@ func TestIngestUnhookedReadsTheHomesTheHooksMiss(t *testing.T) {
 		t.Errorf("the hooks' requests = %s, want them untouched", got)
 	}
 	writeHome(t, at("torn"), at("torn", ".claude.json"), "acct-1")
-	if got, want := ingest(), "{Homes:4 Files:1 Unreadable:0 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
+	if got, want := ingest(), "{Homes:4 Files:1 Unreadable:0 Closed:2 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
 		t.Errorf("an ingest once the account file is whole = %s, want %s", got, want)
 	}
 	if got := keys(t, store.DB(), "SELECT account_uuid || ' ' || api_request_id FROM unhooked_requests WHERE request_id = 'm99'"); got != "acct-1 req_m99" {

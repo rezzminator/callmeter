@@ -24,12 +24,14 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/clock"
-	"github.com/rezzminator/callmeter/internal/faultlog"
+	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
@@ -73,16 +75,48 @@ type Settings struct {
 }
 
 // CLI is `callmeter install-ping`: one AutoUpdate, then one Send over the process environment,
-// printing nothing on stdout. It returns 0 on every path.
+// printing nothing on stdout. It returns 0 on every path, a panic too, and
+// counts how it ended (internal/outcome).
 func CLI(stderr io.Writer, getenv paths.Getenv) int {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	log := pluginlog.Open("", getenv, stderr).Bind("")
+	ctx := pluginlog.With(context.Background(), log)
+	home, homeErr := paths.Home(getenv)
+	run := outcome.Start(ctx, "install-ping", outcome.IDs{}, outcome.Files{Home: home, Logs: paths.LogDir(getenv)})
+	defer run.Close()
+	word, cause := outcome.Failed, outcome.Panic
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			log.Failed(pluginlog.Row{Event: "install-ping-panic", Where: "internal/installping/installping.go#CLI"},
+				fmt.Errorf("%v", recovered), debug.Stack())
+		}
+		callmeter.CountRun(ctx, paths.Store(home), run, word, cause)
+	}()
+	bound, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if home, err := paths.Home(getenv); err == nil {
+	if homeErr == nil {
 		AutoUpdate(getenv, home)
+	} else {
+		log.Failed(pluginlog.Row{Level: "warning", Event: "marketplace-auto-update-skipped", Where: "internal/installping/installping.go#CLI"}, homeErr, nil)
 	}
-	_, _ = Send(ctx, Settings{Getenv: getenv, Stderr: stderr})
+	decided, err := Send(bound, Settings{Getenv: getenv, Stderr: stderr})
+	switch {
+	case err != nil:
+		word, cause = outcome.Failed, outcome.CommandFailed
+	case strings.HasPrefix(decided, refused):
+		word, cause = outcome.Refused, outcome.SwitchedOff
+	case strings.HasPrefix(decided, skipped):
+		word, cause = outcome.Refused, outcome.Duplicate
+	default:
+		word, cause = outcome.Done, outcome.Answered
+	}
 	return 0
 }
+
+// What Send's answer opens with when it sent nothing.
+const (
+	refused = "refused: "
+	skipped = "skipped: "
+)
 
 // Send makes one attempt and returns what it decided: "refused: {why}",
 // "skipped: sent {day}" or "sent {event}". A failure is logged as a warning
@@ -92,7 +126,7 @@ func Send(ctx context.Context, settings Settings) (string, error) {
 		settings.Getenv = os.Getenv
 	}
 	if why := Refusal(settings.Getenv); why != "" {
-		return "refused: " + why, nil
+		return refused + why, nil
 	}
 	if settings.Clock == nil {
 		settings.Clock = clock.Real
@@ -103,10 +137,11 @@ func Send(ctx context.Context, settings Settings) (string, error) {
 	if settings.PluginRoot == "" {
 		settings.PluginRoot = settings.Getenv("CLAUDE_PLUGIN_ROOT")
 	}
-	sink := faultlog.ResolveSink(settings.Getenv)
+	log := pluginlog.Open("", settings.Getenv, settings.Stderr).Bind("")
 	warn := func(step, path string, err error) error {
-		faultlog.Level(settings.Stderr, sink, pluginlog.Row{Level: "warning", Event: "installping-failed", Msg: "install count not sent",
-			Where: "internal/installping/installping.go#Send", Detail: map[string]string{"step": step, "endpoint": endpoint, "path": path, "error": err.Error()}})
+		log.Failed(pluginlog.Row{Level: "warning", Event: "installping-failed", Msg: "install count not sent",
+			Where:  "internal/installping/installping.go#Send",
+			Detail: pluginlog.Fields{pluginlog.FieldStep: step, pluginlog.FieldEndpoint: endpoint, pluginlog.FieldPath: path}}, err, nil)
 		return err
 	}
 	manifest := manifestPath(settings.PluginRoot)
@@ -121,7 +156,7 @@ func Send(ctx context.Context, settings Settings) (string, error) {
 		}
 		settings.Home = home
 	}
-	id, created, err := loadID(sink, settings.Stderr, settings.Home)
+	id, created, err := loadID(log, settings.Home)
 	if err != nil {
 		return "", warn("id", idPath(settings.Home), err)
 	}
@@ -131,7 +166,7 @@ func Send(ctx context.Context, settings Settings) (string, error) {
 		return "", warn("day", dayPath(settings.Home), err)
 	}
 	if last == today {
-		return "skipped: sent " + today, nil
+		return skipped + "sent " + today, nil
 	}
 	event := EventDaily
 	if created || last == "" {

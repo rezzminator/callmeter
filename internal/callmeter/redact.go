@@ -2,12 +2,15 @@ package callmeter
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"runtime"
+	"math"
+	"slices"
 	"strings"
+	"time"
+
+	"github.com/rezzminator/callmeter/internal/clock"
 )
 
 // RedactCount is how many rows of one column a Redact pass changed, and the
@@ -18,78 +21,203 @@ type RedactCount struct {
 	Unreadable []string
 }
 
-// Redact rewrites the rows already stored the way they are written now, in one
-// transaction that takes the write lock at BEGIN IMMEDIATE: every calls.input
-// through SanitizeInput (a Bash command's heredoc bodies cut out, free text
-// sized), every calls.error through SanitizeError, every events.detail through
-// SanitizeDetail for its event, every faults.error through sanitizeFault, every stop_hook_runs.name
-// StopHookName could not store through redactHookName. A call whose input changed loses its command_parts rows,
-// which the next report parses again from the redacted input. A row whose
-// value cannot be read is left exactly as stored, its command_parts too, and
-// named in Unreadable; the pass goes on. A failed write fails the whole pass
-// and changes nothing. Redact is an
-// explicit command, never a migration; a second pass changes nothing. It
+// Redact rewrites the rows already stored the way they are written now: every
+// calls.input through SanitizeInput (a Bash command's heredoc bodies cut out,
+// free text sized), every calls.error through SanitizeError, every
+// events.detail through SanitizeDetail for its event, every faults.error
+// through sanitizeFault, every stop_hook_runs.name StopHookName could not store
+// through redactHookName. A call whose input changed loses its command_parts
+// rows in the same write, which the next report parses again from the redacted
+// input. Rows are read and rewritten outside the write lock, and written in
+// b's short writes: a row another writer changed since it was read is left to
+// that writer. A row whose value cannot be read is left exactly as stored, its
+// command_parts too, and named in Unreadable; the pass goes on. A failed write
+// stops the pass: what was written stays, every row whole, and the next pass
+// finishes. Redact is an explicit command, never a migration; a second pass
+// changes nothing. It sets secure_delete on the store's connection, so the
+// bytes it removes are zeroed where they were (TruncateWAL then drops them from
+// the log); a copy SQLite left in a page's unused space when it moved rows can
+// stay until a VACUUM, which would hold the write lock for the whole store. It
 // returns the rows changed per column: calls.input, calls.error,
 // events.detail, faults.error, stop_hook_runs.name, then the command_parts
-// rows deleted.
-func (s *Store) Redact(ctx context.Context) (counts []RedactCount, err error) {
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("callmeter store %s: take a connection to redact: %w", s.path, err)
+// rows deleted; with an error, the columns it reached.
+func (b *Backfiller) Redact(ctx context.Context) ([]RedactCount, error) {
+	if _, err := b.Store.db.ExecContext(ctx, "PRAGMA secure_delete=ON"); err != nil {
+		return nil, fmt.Errorf("callmeter store %s: redact: set secure_delete: %w", b.Store.path, err)
 	}
-	defer func() {
-		if closeErr := conn.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("callmeter store %s: release the redact connection: %w", s.path, closeErr))
+	var counts []RedactCount
+	var parts int64
+	for _, r := range redactions {
+		count, deleted, err := b.redactColumn(ctx, r)
+		counts, parts = append(counts, count), parts+deleted
+		if err != nil {
+			return append(counts, RedactCount{Column: "command_parts", Rows: parts}),
+				fmt.Errorf("callmeter store %s: redact %s: %w", b.Store.path, r.column, err)
 		}
-	}()
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return nil, fmt.Errorf("callmeter store %s: begin redact: %w", s.path, err)
 	}
-	counts, err = redactRows(ctx, conn)
-	if err == nil {
-		if _, err = conn.ExecContext(ctx, "COMMIT"); err == nil {
-			return counts, nil
-		}
-		err = fmt.Errorf("commit: %w", err)
-	}
-	err = fmt.Errorf("callmeter store %s: redact: %w", s.path, err)
-	if _, rollbackErr := conn.ExecContext(ctx, "ROLLBACK"); rollbackErr != nil {
-		err = errors.Join(err, fmt.Errorf("callmeter store %s: roll back redact: %w", s.path, rollbackErr))
-	}
-	return nil, err
+	return append(counts, RedactCount{Column: "command_parts", Rows: parts}), nil
 }
 
-// redactRows is Redact's work inside its transaction.
-func redactRows(ctx context.Context, conn *sql.Conn) ([]RedactCount, error) {
-	inputs, unreadableInputs, err := rewriteColumn(ctx, conn, "calls.input",
-		`SELECT tool_use_id, COALESCE(tool, ''), input FROM calls WHERE input IS NOT NULL`,
-		`UPDATE calls SET input = ? WHERE tool_use_id = ?`,
-		func(tool, input string) (string, error) { return SanitizeInput(tool, json.RawMessage(input)) })
-	if err != nil {
-		return nil, err
-	}
-	var parts int64
-	for _, id := range inputs {
-		result, err := conn.ExecContext(ctx, `DELETE FROM command_parts WHERE tool_use_id = ?`, id)
+// rewritten is one value to write back: its row, and what it was read as.
+type rewritten struct {
+	rowid      int64
+	old, value string
+}
+
+// redactColumn rewrites one column, a page of checkBatch rows at a time so no
+// read pins the write-ahead log, and returns its count and the command_parts
+// rows deleted with it. A row that cannot be redacted keeps its text, never
+// loses it, and never stops the rows after it.
+func (b *Backfiller) redactColumn(ctx context.Context, r redaction) (count RedactCount, parts int64, err error) {
+	count.Column = r.column
+	table, column := r.table(), r.value()
+	update := fmt.Sprintf("UPDATE %s SET %s = ? WHERE rowid = ? AND CAST(%s AS TEXT) = ?", table, column, column)
+	after := int64(-1 << 62)
+	for tries := 0; ; {
+		var todo []rewritten
+		read, err := b.redactPage(ctx, r, &after, func(rowid int64, key any, aux, old string) {
+			value, err := r.rewrite(aux, old)
+			switch {
+			case err != nil:
+				if id := fmt.Sprint(key); !slices.Contains(count.Unreadable, id) { // a row read twice counts once
+					count.Unreadable = append(count.Unreadable, id)
+				}
+			case value != old:
+				todo = append(todo, rewritten{rowid, old, value})
+			}
+		})
 		if err != nil {
-			return nil, fmt.Errorf("delete the command_parts of call %v: %w", id, err)
+			return count, parts, err
 		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return nil, fmt.Errorf("count the command_parts deleted for call %v: %w", id, err)
+		missed := int64(math.MaxInt64) // the first row changed under this pass
+		rows, deleted, err := writeBatches(ctx, b, todo, func(tx *Tx, w rewritten) (int64, int64, error) {
+			n, err := tx.exec(ctx, "rewrite "+r.column, update, w.value, w.rowid, w.old)
+			if err == nil && n == 0 {
+				missed = min(missed, w.rowid)
+			}
+			if err != nil || n == 0 || r.column != "calls.input" {
+				return n, 0, err
+			}
+			deleted, err := tx.exec(ctx, "delete a rewritten call's command_parts",
+				"DELETE FROM command_parts WHERE tool_use_id = (SELECT tool_use_id FROM calls WHERE rowid = ?)", w.rowid)
+			return n, deleted, err
+		})
+		count.Rows, parts = count.Rows+rows, parts+deleted
+		// A hook rewrote a row between the read and the write: its new value
+		// is read again, or the row keeps text the pass says it removed.
+		if err == nil && missed != math.MaxInt64 && tries < truncateTries {
+			tries++
+			after = missed - 1
+			continue
 		}
-		parts += n
+		if err != nil || read < checkBatch {
+			return count, parts, err
+		}
 	}
-	errorRows, unreadableErrors, err := rewriteColumn(ctx, conn, "calls.error",
-		`SELECT tool_use_id, '', error FROM calls WHERE error IS NOT NULL`,
-		`UPDATE calls SET error = ? WHERE tool_use_id = ?`,
-		func(_, text string) (string, error) { return SanitizeError(text), nil })
+}
+
+// redactPage hands each of the next checkBatch rows of r past after to each,
+// moving after past them, and returns how many there were.
+func (b *Backfiller) redactPage(ctx context.Context, r redaction, after *int64,
+	each func(rowid int64, key any, aux, value string),
+) (read int, err error) {
+	type stored struct {
+		key        any
+		aux, value string
+	}
+	rows, err := b.Store.db.QueryContext(ctx, fmt.Sprintf("SELECT rowid, %s, %s, %s FROM %s WHERE rowid > ? AND %s IS NOT NULL ORDER BY rowid LIMIT %d",
+		r.key, r.aux, r.value(), r.table(), r.value(), checkBatch), *after)
 	if err != nil {
-		return nil, err
+		return 0, fmt.Errorf("read: %w", err)
 	}
-	details, unreadableDetails, err := rewriteColumn(ctx, conn, "events.detail",
-		`SELECT event_id, COALESCE(event, '') || char(9) || COALESCE(tool_name, ''), detail FROM events WHERE detail IS NOT NULL`,
-		`UPDATE events SET detail = ? WHERE event_id = ?`,
+	var page []stored
+	var rowids []int64
+	for rows.Next() {
+		var rowid int64
+		var s stored
+		if err := rows.Scan(&rowid, &s.key, &s.aux, &s.value); err != nil {
+			return 0, errors.Join(fmt.Errorf("scan: %w", err), rows.Close())
+		}
+		page, rowids = append(page, s), append(rowids, rowid)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, fmt.Errorf("read: %w", err)
+	}
+	// The connection is free again before the values are sanitized.
+	for i, s := range page {
+		*after = rowids[i]
+		each(rowids[i], s.key, s.aux, s.value)
+	}
+	return len(page), nil
+}
+
+const (
+	// truncateTries and truncateWait bound TruncateWAL: each try holds the
+	// write lock while it waits for readers, truncateWait at most.
+	truncateTries = 50
+	truncateWait  = 100 * time.Millisecond
+)
+
+// TruncateWAL copies the write-ahead log into the store and empties it, so text
+// a write removed does not stay in the log. The copy takes no write lock; the
+// emptying does, in tries that count in LongestMS, b.Pause after each failed one. false
+// means a reader or writer kept the log in use through every try.
+func (b *Backfiller) TruncateWAL(ctx context.Context) (emptied bool, err error) {
+	s := b.Store
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, fmt.Errorf("callmeter store %s: take a connection to empty the log: %w", s.path, err)
+	}
+	defer func() { err = errors.Join(err, conn.Close()) }()
+	restore, err := s.shortenBusyWait(ctx, conn, truncateWait.Milliseconds())
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, restore()) }()
+	var busy, frames, copied int64
+	if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &copied); err != nil {
+		return false, fmt.Errorf("callmeter store %s: checkpoint the log: %w", s.path, err)
+	}
+	for range truncateTries {
+		started := clock.Real.Now()
+		if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &copied); err != nil {
+			return false, fmt.Errorf("callmeter store %s: empty the log: %w", s.path, err)
+		}
+		b.LongestMS = max(b.LongestMS, clock.Real.Now().Sub(started).Milliseconds())
+		if busy == 0 {
+			return true, nil
+		}
+		if b.Pause != nil {
+			b.Pause()
+		}
+	}
+	return false, nil
+}
+
+// redaction is one column Redact rewrites ("table.column"): the key that names
+// an unreadable row, what the rule needs beside the value, and today's rule for
+// that value. Redact applies it and Check counts what it would change.
+type redaction struct {
+	column, key, aux string
+	rewrite          func(aux, value string) (string, error)
+}
+
+func (r redaction) table() string { table, _, _ := strings.Cut(r.column, "."); return table }
+
+func (r redaction) value() string { _, value, _ := strings.Cut(r.column, "."); return value }
+
+// selectRows reads every (key, aux, value) row of the column.
+func (r redaction) selectRows() string {
+	return fmt.Sprintf("SELECT %s, %s, %s FROM %s WHERE %s IS NOT NULL", r.key, r.aux, r.value(), r.table(), r.value())
+}
+
+// redactions is every column Redact rewrites, in the order it reports them.
+var redactions = []redaction{
+	{"calls.input", "tool_use_id", "COALESCE(tool, '')",
+		func(tool, input string) (string, error) { return SanitizeInput(tool, json.RawMessage(input)) }},
+	{"calls.error", "tool_use_id", "''",
+		func(_, text string) (string, error) { return SanitizeError(text), nil }},
+	{"events.detail", "event_id", "COALESCE(event, '') || char(9) || COALESCE(tool_name, '')",
 		func(eventTool, detail string) (string, error) {
 			// The tool from its column, which omits it from the detail; a
 			// PermissionDenied stored before it filled the column names it there.
@@ -98,32 +226,11 @@ func redactRows(ctx context.Context, conn *sql.Conn) ([]RedactCount, error) {
 				_, tool = detailHead(json.RawMessage(detail))
 			}
 			return sanitizeEventDetail(event, tool, json.RawMessage(detail), nil)
-		})
-	if err != nil {
-		return nil, err
-	}
-	faults, unreadableFaults, err := rewriteColumn(ctx, conn, "faults.error",
-		`SELECT fault_id, COALESCE(stage, ''), error FROM faults WHERE error IS NOT NULL`,
-		`UPDATE faults SET error = ? WHERE fault_id = ?`,
-		func(stage, text string) (string, error) { return sanitizeFault(stage, text), nil })
-	if err != nil {
-		return nil, err
-	}
-	hookNames, unreadableHookNames, err := rewriteColumn(ctx, conn, "stop_hook_runs.name",
-		`SELECT rowid, entry_id || char(0) || seq, name FROM stop_hook_runs WHERE name IS NOT NULL`,
-		`UPDATE stop_hook_runs SET name = ? WHERE rowid = ?`,
-		func(row, name string) (string, error) { return redactHookName(row, name), nil })
-	if err != nil {
-		return nil, err
-	}
-	return []RedactCount{
-		{Column: "calls.input", Rows: int64(len(inputs)), Unreadable: unreadableInputs},
-		{Column: "calls.error", Rows: int64(len(errorRows)), Unreadable: unreadableErrors},
-		{Column: "events.detail", Rows: int64(len(details)), Unreadable: unreadableDetails},
-		{Column: "faults.error", Rows: int64(len(faults)), Unreadable: unreadableFaults},
-		{Column: "stop_hook_runs.name", Rows: int64(len(hookNames)), Unreadable: unreadableHookNames},
-		{Column: "command_parts", Rows: parts},
-	}, nil
+		}},
+	{"faults.error", "fault_id", "COALESCE(stage, '')",
+		func(stage, text string) (string, error) { return sanitizeFault(stage, text), nil }},
+	{"stop_hook_runs.name", "rowid", "entry_id || char(0) || seq",
+		func(row, name string) (string, error) { return redactHookName(row, name), nil }},
 }
 
 // redactHookName is a stored Stop-hook name as StopHookName could store it.
@@ -137,137 +244,4 @@ func redactHookName(row, name string) string {
 		return name
 	}
 	return "prompt#" + shortSum(name+"\x00"+row)
-}
-
-// rewriteColumn reads every (key, aux, value) row selectRows yields, then
-// writes each value rewrite changes back through update (value, key). It
-// returns the keys of the rows it changed and of the rows rewrite could not
-// read, which it leaves as stored: a row that cannot be redacted keeps its
-// text, never loses it, and never stops the rows after it.
-func rewriteColumn(
-	ctx context.Context,
-	conn *sql.Conn,
-	column, selectRows, update string,
-	rewrite func(aux, value string) (string, error),
-) (changed []any, unreadable []string, err error) {
-	type row struct {
-		key        any
-		aux, value string
-	}
-	var rows []row
-	result, err := conn.QueryContext(ctx, selectRows)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read %s: %w", column, err)
-	}
-	for result.Next() {
-		var r row
-		if err := result.Scan(&r.key, &r.aux, &r.value); err != nil {
-			return nil, nil, errors.Join(fmt.Errorf("scan %s: %w", column, err), result.Close())
-		}
-		rows = append(rows, r)
-	}
-	if err := errors.Join(result.Err(), result.Close()); err != nil {
-		return nil, nil, fmt.Errorf("read %s: %w", column, err)
-	}
-	for _, r := range rows {
-		value, err := rewrite(r.aux, r.value)
-		if err != nil {
-			unreadable = append(unreadable, fmt.Sprint(r.key))
-			continue
-		}
-		if value == r.value {
-			continue
-		}
-		if _, err := conn.ExecContext(ctx, update, value, r.key); err != nil {
-			return nil, nil, fmt.Errorf("write %s of row %v: %w", column, r.key, err)
-		}
-		changed = append(changed, r.key)
-	}
-	return changed, unreadable, nil
-}
-
-// UnredactedCalls counts the calls Redact would rewrite: a stored input that
-// SanitizeInput, run again over it, changes or cannot read, or a stored error
-// that SanitizeError changes. Both sanitizers leave their own output
-// unchanged, so a call written under the current rules never counts and a
-// rule added later counts every call stored before it. It reads the whole
-// calls table, whatever a report's window, and writes nothing. The sanitizers
-// run on every CPU the process may use: over half a million calls they are
-// the cost, the read is not.
-func (s *Store) UnredactedCalls(ctx context.Context) (n int64, err error) {
-	type storedCall struct {
-		tool        string
-		input, text sql.NullString
-	}
-	batches := make(chan []storedCall)
-	counts := make(chan int64)
-	workers := runtime.GOMAXPROCS(0)
-	var crash workerPanic
-	for range workers {
-		go func() {
-			var found int64
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					crash.keep(recovered)
-					for range batches {
-					}
-				}
-				counts <- found
-			}()
-			for batch := range batches {
-				for _, c := range batch {
-					if c.input.Valid {
-						if again, err := SanitizeInput(c.tool, json.RawMessage(c.input.String)); err != nil || again != c.input.String {
-							found++
-							continue
-						}
-					}
-					if c.text.Valid && SanitizeError(c.text.String) != c.text.String {
-						found++
-					}
-				}
-			}
-		}()
-	}
-	// The workers end and are summed on every return: a read that fails still
-	// closes batches and waits for them, and a worker's panic is raised here.
-	defer func() {
-		close(batches)
-		for range workers {
-			n += <-counts
-		}
-		crash.rethrow()
-		if err != nil {
-			n = 0
-		}
-	}()
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT COALESCE(tool, ''), input, error FROM calls WHERE input IS NOT NULL OR error IS NOT NULL`)
-	if err != nil {
-		return 0, fmt.Errorf("callmeter store %s: read calls to check their privacy form: %w", s.path, err)
-	}
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("callmeter store %s: close calls read: %w", s.path, closeErr))
-		}
-	}()
-	const batchSize = 512
-	batch := make([]storedCall, 0, batchSize)
-	for rows.Next() {
-		var c storedCall
-		if err := rows.Scan(&c.tool, &c.input, &c.text); err != nil {
-			return 0, fmt.Errorf("callmeter store %s: scan a call's input and error: %w", s.path, err)
-		}
-		if batch = append(batch, c); len(batch) == batchSize {
-			batches <- batch
-			batch = make([]storedCall, 0, batchSize)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("callmeter store %s: read calls to check their privacy form: %w", s.path, err)
-	}
-	if len(batch) > 0 {
-		batches <- batch
-	}
-	return 0, nil
 }

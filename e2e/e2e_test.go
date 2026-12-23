@@ -238,7 +238,7 @@ func refuseRealState(t *testing.T, home string) {
 type liveRun struct {
 	root    string
 	home    string
-	logs    string // PLUGIN_LOG_DIR: callmeter.log and missed.log sit in {logs}/callmeter
+	logs    string // PLUGIN_LOG_DIR: errors.jsonl and missed.log sit in {logs}/callmeter
 	project string
 }
 
@@ -292,10 +292,13 @@ func logTail(path string, n int) string {
 	return fmt.Sprintf("--- last %d lines of %s ---\n%s", n, path, lastLines(data, n))
 }
 
-// logTails is the tail of callmeter.log and of missed.log of the run's plugin
+// errorLog is the error rows of the plugin log directory logs.
+func errorLog(logs string) string { return filepath.Join(logs, "errors.jsonl") }
+
+// logTails is the tail of errors.jsonl and of missed.log of the run's plugin
 // log directory.
 func (r *liveRun) logTails() string {
-	return logTail(paths.Log(r.logDir()), logTailLines) + "\n" + logTail(paths.Missed(r.logDir()), logTailLines)
+	return logTail(errorLog(r.logDir()), logTailLines) + "\n" + logTail(paths.Missed(r.logDir()), logTailLines)
 }
 
 // gitEnv makes git deterministic and independent of the host's configuration.
@@ -397,7 +400,8 @@ func (r *liveRun) claude(t *testing.T, label, plugin, prompt, resume string, env
 	// dispatched, timed out or was killed shows only there.
 	debugPath := filepath.Join(r.root, label+".debug.txt")
 	args = append(args, "--debug-file", debugPath, "--output-format", "stream-json", "--verbose", prompt)
-	full := childEnv(append([]string{"CALLMETER_HOME=" + r.home, "PLUGIN_LOG_DIR=" + r.logs, "CLAUDE_CODE_SUBAGENT_MODEL=haiku"}, append(gitEnv, env...)...)...)
+	full := childEnv(append([]string{"CALLMETER_HOME=" + r.home, "PLUGIN_LOG_DIR=" + r.logs, "CLAUDE_CODE_SUBAGENT_MODEL=haiku",
+		"CALLMETER_ALARMS=off", "CALLMETER_SELF_CHECK=off"}, append(gitEnv, env...)...)...)
 	res := execute(t, label, args, r.project, full, false)
 	streamPath := filepath.Join(r.root, label+".stream.jsonl")
 	if err := os.WriteFile(streamPath, res.Stdout, 0o600); err != nil {
@@ -1052,11 +1056,15 @@ func assertSilentStream(t *testing.T, label string, stream []byte) {
 }
 
 // storeBytes is every byte callmeter keeps for a home and its plugin log
-// directory logs: the store, its WAL and the log.
+// directory logs: the store, its WAL and every log file.
 func storeBytes(t *testing.T, home, logs string) map[string][]byte {
 	t.Helper()
 	out := map[string][]byte{}
-	for _, path := range []string{paths.Store(home), paths.Store(home) + "-wal", paths.Log(logs)} {
+	files, err := filepath.Glob(filepath.Join(logs, "*"))
+	if err != nil {
+		t.Fatalf("list %s: %v", logs, err)
+	}
+	for _, path := range append(files, paths.Store(home), paths.Store(home)+"-wal") {
 		data, err := os.ReadFile(path)
 		if os.IsNotExist(err) {
 			continue
@@ -1416,6 +1424,7 @@ func assertReport(t *testing.T, r *liveRun, bin, topic string) {
 	var got struct {
 		Topic   string     `json:"topic"`
 		Store   string     `json:"store"`
+		Looked  string     `json:"looked_at"`
 		Title   string     `json:"title"`
 		Columns []string   `json:"columns"`
 		Rows    [][]string `json:"rows"`
@@ -1429,8 +1438,9 @@ func assertReport(t *testing.T, r *liveRun, bin, topic string) {
 		t.Errorf("report %s --json: topic %q, store %q, want %q and present", topic, got.Topic, got.Store, topic)
 	}
 	lines := strings.Split(strings.TrimRight(string(text.Stdout), "\n"), "\n")
-	if len(lines) < 2 || lines[0] != got.Title {
-		t.Errorf("report %s: text heading does not match the JSON title %q: %q", topic, got.Title, lines)
+	// The first line says what was looked at; its age moves between the two runs.
+	if len(lines) < 2 || !strings.HasPrefix(lines[0], "looked at: ") || !strings.HasPrefix(got.Looked, "looked at: ") || lines[1] != got.Title {
+		t.Errorf("report %s: the text does not open with what was looked at, then the JSON title %q: %q (JSON looked_at %q)", topic, got.Title, lines, got.Looked)
 		return
 	}
 	notes := 0
@@ -1445,11 +1455,11 @@ func assertReport(t *testing.T, r *liveRun, bin, topic string) {
 	if len(got.Rows) == 0 {
 		return // an empty window prints no header
 	}
-	if want := 2 + len(got.Rows) + notes; len(lines) != want {
-		t.Errorf("report %s: %d text lines, want heading + header + %d rows + %d notes", topic, len(lines), len(got.Rows), notes)
+	if want := 3 + len(got.Rows) + notes; len(lines) != want {
+		t.Errorf("report %s: %d text lines, want looked at + heading + header + %d rows + %d notes", topic, len(lines), len(got.Rows), notes)
 		return
 	}
-	if header, columns := strings.Fields(lines[1]), strings.Fields(strings.Join(got.Columns, " ")); !slices.Equal(header, columns) {
+	if header, columns := strings.Fields(lines[2]), strings.Fields(strings.Join(got.Columns, " ")); !slices.Equal(header, columns) {
 		t.Errorf("report %s: text header %q, JSON columns %q", topic, header, columns)
 	}
 }
@@ -1518,7 +1528,8 @@ func TestLiveDownloadPath(t *testing.T) {
 		t.Fatalf("write the copied plugin's SHA256SUMS: %v", err)
 	}
 
-	second := r.claude(t, "run2", plugin, "Run Bash: echo ok", "", "CALLMETER_RELEASE_BASE="+srv.URL)
+	// Alarms on: a chat's start on a healthy store says nothing (assertSilentStream below).
+	second := r.claude(t, "run2", plugin, "Run Bash: echo ok", "", "CALLMETER_RELEASE_BASE="+srv.URL, "CALLMETER_ALARMS=on")
 	settle(t, r.home)
 
 	installed := paths.BinCache(r.home, version)
@@ -1555,13 +1566,56 @@ func TestLiveDownloadPath(t *testing.T) {
 	assertSilentStream(t, "run2", second.stream)
 }
 
+// TestLiveRecordingStopped starts a chat over a store that cannot be written:
+// the person is told that nothing is recorded, and the model is told nothing.
+func TestLiveRecordingStopped(t *testing.T) {
+	requireE2E(t)
+	bin := builtBinary(t)
+	r := newLiveRun(t, "run3")
+	r.createProject(t)
+	writeFile(t, paths.Store(r.home), strings.Repeat("this is no database\n", 64))
+
+	third := r.claude(t, "run3", pluginDir(t), "Reply with the word ok.", "", "CALLMETER_BIN="+bin, "CALLMETER_ALARMS=on")
+
+	const want = "callmeter records nothing on this machine: the store is corrupt — run `callmeter doctor`"
+	var told []string
+	for _, line := range bytes.Split(third.stream, []byte("\n")) {
+		var event struct {
+			Subtype   string `json:"subtype"`
+			HookEvent string `json:"hook_event"`
+			Stdout    string `json:"stdout"`
+		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Fatalf("run3: a stream line is not JSON: %v", err)
+		}
+		if event.Subtype != "hook_response" || event.HookEvent != "SessionStart" || event.Stdout == "" {
+			continue
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(event.Stdout), &out); err != nil {
+			t.Fatalf("run3: the SessionStart hook printed %q, not one JSON object: %v", event.Stdout, err)
+		}
+		if len(out) != 1 {
+			t.Errorf("run3: the SessionStart hook printed %v, want only systemMessage", out)
+		}
+		message, _ := out["systemMessage"].(string)
+		told = append(told, message)
+	}
+	if !slices.Equal(told, []string{want}) {
+		t.Errorf("run3: the chat's start told the person %q, want %q once; stream %s\n%s", told, want, third.debug, r.logTails())
+	}
+}
+
 func TestLogTailRendersTheLastLinesAbsenceAndErrors(t *testing.T) {
 	dir := t.TempDir()
 	var lines []string
 	for i := 1; i <= 100; i++ {
 		lines = append(lines, fmt.Sprintf("line %d", i))
 	}
-	long := filepath.Join(dir, "callmeter.log")
+	long := filepath.Join(dir, "errors.jsonl")
 	writeFile(t, long, strings.Join(lines, "\n")+"\n")
 	got := logTail(long, logTailLines)
 	if !strings.HasPrefix(got, "--- last 40 lines of "+long+" ---\n") || !strings.HasSuffix(got, "\nline 100") || !strings.Contains(got, "\nline 61\n") || strings.Contains(got, "line 60\n") {
@@ -1607,10 +1661,10 @@ func TestSessionEndRanReadsTheDebugLog(t *testing.T) {
 
 func TestLiveRunLogTailsNameBothLogs(t *testing.T) {
 	r := &liveRun{home: t.TempDir(), logs: t.TempDir()}
-	writeFile(t, paths.Log(r.logDir()), "hook said hello\n")
+	writeFile(t, errorLog(r.logDir()), "hook said hello\n")
 	got := r.logTails()
-	if !strings.Contains(got, paths.Log(r.logDir())+" ---\nhook said hello") || !strings.Contains(got, paths.Missed(r.logDir())+": absent") {
-		t.Errorf("log tails of a run with callmeter.log and no missed.log: %q", got)
+	if !strings.Contains(got, errorLog(r.logDir())+" ---\nhook said hello") || !strings.Contains(got, paths.Missed(r.logDir())+": absent") {
+		t.Errorf("log tails of a run with errors.jsonl and no missed.log: %q", got)
 	}
 }
 

@@ -83,6 +83,9 @@ func run(tests func() int, base string) int {
 		"TMPDIR":         base,
 		"CALLMETER_HOME": filepath.Join(root, "callmeter"),
 		"XDG_STATE_HOME": filepath.Join(root, "state"),
+		// A test never raises an alarm or starts the self check.
+		"CALLMETER_ALARMS":     "off",
+		"CALLMETER_SELF_CHECK": "off",
 	}
 	for _, dir := range []string{home, jailed["CALLMETER_HOME"], jailed["XDG_STATE_HOME"]} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {

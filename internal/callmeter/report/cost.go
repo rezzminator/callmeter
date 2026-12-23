@@ -96,6 +96,7 @@ func ledgerPricedCalls(where string) string {
 }
 
 type chatCost struct {
+	forkUnknown            bool // a fork whose parent's total at the fork is not known
 	session                string
 	cc                     *float64
 	exit                   *int64 // costExit
@@ -170,10 +171,49 @@ func costChats(ctx context.Context, store *callmeter.Store, f Filter, n *names) 
 	if err != nil {
 		return nil, err
 	}
+	marks, err := chatMarks(ctx, store)
+	if err != nil {
+		return nil, err
+	}
+	var less, unknown int
+	for id, c := range chats {
+		if marks[id].startSource != "fork" || c.cc == nil {
+			continue
+		}
+		parent, known, err := forkParentCost(ctx, store, marks, id)
+		if err != nil {
+			return nil, err
+		}
+		if known {
+			own := *c.cc - parent.cost
+			c.cc, c.models = &own, lessModelCosts(c.models, parent.models)
+			less++
+		} else {
+			c.cc, c.models, c.forkUnknown = nil, nil, true
+			unknown++
+		}
+	}
+	var perChat [3]struct { // attended, unattended, unknown
+		chats int
+		usd   float64
+	}
+	for id, c := range chats {
+		if c.cc == nil {
+			continue
+		}
+		kind := 2
+		if attended := marks[id].attended; attended != nil {
+			kind = 1 - int(*attended)
+		}
+		perChat[kind].chats++
+		perChat[kind].usd += *c.cc
+	}
 	var ccCount int64
 	var ccTotal float64
 	for _, c := range chats {
-		ccCount++
+		if !c.forkUnknown && marks[c.session].hasCost {
+			ccCount++
+		}
 		if c.cc != nil {
 			ccTotal += *c.cc
 		}
@@ -231,6 +271,9 @@ func costChats(ctx context.Context, store *callmeter.Store, f Filter, n *names) 
 		session := c.session
 		sessions = append(sessions, &session)
 		cc, diff := "-", "-"
+		if c.forkUnknown {
+			cc = "unknown (fork)"
+		}
 		if c.cc != nil {
 			cc = fmt.Sprintf("%.2f", *c.cc)
 			if c.micros.Valid {
@@ -267,7 +310,19 @@ func costChats(ctx context.Context, store *callmeter.Store, f Filter, n *names) 
 		t.Notes = append(t.Notes, fmt.Sprintf("%d chats show MODELS %s: their stored per-model costs do not decode", undecoded, undecodedModels))
 	}
 	t.Notes = append(t.Notes, ledgerNotes(f.Ledger)...)
+	if less+unknown > 0 {
+		t.Notes = append(t.Notes, fmt.Sprintf("forked chats: %d shows CLAUDE CODE USD less its parent's total at the fork, "+
+			"%d shows unknown (fork): the parent's total then is not known, so it is not in the total; MODELS is less the parent's too, or - where unknown", less, unknown))
+	}
 	if ccCount > 0 {
+		mean := func(i int) string {
+			if perChat[i].chats == 0 {
+				return "-"
+			}
+			return fmt.Sprintf("%.2f", perChat[i].usd/float64(perChat[i].chats))
+		}
+		t.Notes = append(t.Notes, fmt.Sprintf("USD per chat (Claude Code's total): %d attended %s, %d unattended %s, %d unknown (in neither average)",
+			perChat[0].chats, mean(0), perChat[1].chats, mean(1), perChat[2].chats))
 		t.Notes = append(t.Notes, fmt.Sprintf("%.2f USD in total over %d sessions (Claude Code's own accounting)", ccTotal, ccCount))
 	}
 	return t, nil
@@ -515,4 +570,94 @@ func modelCosts(raw *string) string {
 		pairs[i] = fmt.Sprintf("%s=%.2f", model, costs[model])
 	}
 	return strings.Join(pairs, " ")
+}
+
+// lessModelCosts is a fork's stored per-model costs with its parent's taken
+// out. A side that does not decode is kept as it is, so the cell says "?".
+func lessModelCosts(fork, parent *string) *string {
+	if fork == nil || parent == nil {
+		return nil
+	}
+	var own, before map[string]float64
+	if err := json.Unmarshal([]byte(*fork), &own); err != nil || own == nil {
+		return fork
+	}
+	if err := json.Unmarshal([]byte(*parent), &before); err != nil {
+		return parent
+	}
+	for model, spent := range before {
+		if own[model] -= spent; own[model] <= 0 {
+			delete(own, model)
+		}
+	}
+	left, err := json.Marshal(own)
+	if err != nil {
+		return fork
+	}
+	text := string(left)
+	return &text
+}
+
+// chatMark is what tells one chat's total apart: how it started, whether it is
+// attended and what its session_costs row holds.
+type chatMark struct {
+	startSource    string
+	attended       *int64
+	first, started int64
+	written        int64
+	cost           float64
+	hasCost        bool
+	models         *string
+}
+
+// chatMarks reads the mark of every chat with a total, outside the window too:
+// a fork's parent may have started before it.
+func chatMarks(ctx context.Context, store *callmeter.Store) (map[string]chatMark, error) {
+	attended := "NULL"
+	if store.SchemaComplete() {
+		attended = "s.attended"
+	}
+	marks := map[string]chatMark{}
+	err := query(ctx, store, "chat marks",
+		`SELECT c.session_id, COALESCE(s.start_source, ''), `+attended+`, COALESCE(s.first_ts, 0), COALESCE(c.started, 0),
+			COALESCE(c.ts, 0), c.cost_usd, c.model_costs
+		FROM session_costs c LEFT JOIN sessions s ON s.session_id = c.session_id`, nil,
+		func(r rowSource) error {
+			var id string
+			var m chatMark
+			var cost *float64
+			if err := r.Scan(&id, &m.startSource, &m.attended, &m.first, &m.started, &m.written, &cost, &m.models); err != nil {
+				return err
+			}
+			if cost != nil {
+				m.cost, m.hasCost = *cost, true
+			}
+			marks[id] = m
+			return nil
+		})
+	return marks, err
+}
+
+// forkParentCost is what the forked chat's parent had spent at the fork: the
+// parent is the one chat whose total counts from the same start and that was
+// seen first; its stored total is the one at the fork only when it made no
+// request since, and was written after its last one.
+func forkParentCost(ctx context.Context, store *callmeter.Store, marks map[string]chatMark, fork string) (chatMark, bool, error) {
+	child := marks[fork]
+	var parents []string
+	for id, m := range marks {
+		if id != fork && child.started > 0 && m.started == child.started && m.first > 0 && m.first < child.first {
+			parents = append(parents, id)
+		}
+	}
+	if len(parents) != 1 {
+		return chatMark{}, false, nil
+	}
+	parent := marks[parents[0]]
+	var last *int64
+	if err := store.DB().QueryRowContext(ctx, "SELECT MAX(ts) FROM requests WHERE session_id = ?", parents[0]).Scan(&last); err != nil {
+		return chatMark{}, false, fmt.Errorf("callmeter report: read the last request of a fork's parent: %w", err)
+	}
+	known := parent.hasCost && last != nil && *last <= child.first && parent.written >= *last && parent.cost <= child.cost
+	return parent, known, nil
 }

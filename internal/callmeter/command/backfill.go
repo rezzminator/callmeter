@@ -1,0 +1,132 @@
+package command
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"time"
+
+	"github.com/rezzminator/callmeter/internal/callmeter"
+	"github.com/rezzminator/callmeter/internal/callmeter/report"
+	"github.com/rezzminator/callmeter/internal/clock"
+	"github.com/rezzminator/callmeter/internal/paths"
+)
+
+// BackfillUsage is the backfill action's usage text.
+const BackfillUsage = `usage: callmeter backfill [--limit N] [--json]
+  fill, in the rows stored before them, the columns a hook now writes, in small
+  writes with a pause between them; --limit changes N rows of each kind at most
+  (compaction: N loops); running it again goes on where it stopped`
+
+// backfillPause lets the hooks waiting on the write lock in between two writes.
+const backfillPause = 20 * time.Millisecond
+
+type backfillResult struct {
+	Kinds          []callmeter.BackfillCount `json:"kinds"`
+	LongestWriteMS int64                     `json:"longest_write_ms"`
+	MS             int64                     `json:"ms"`
+}
+
+// Backfill is `callmeter backfill` over the store under CALLMETER_HOME; args
+// starts with "backfill". It returns 0 done (or no store), 1 a store error, 2
+// usage.
+func Backfill(args []string, stdout, stderr io.Writer, getenv paths.Getenv) int {
+	const where = "internal/callmeter/command/backfill.go#Backfill"
+	flags := flag.NewFlagSet("backfill", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	limit := flags.Int("limit", 0, "")
+	asJSON := flags.Bool("json", false, "")
+	if err := flags.Parse(args[1:]); err != nil || flags.NArg() > 0 || *limit < 0 {
+		Say(stderr, "%v", BackfillUsage)
+		pluginLog(stderr, getenv, "info", "usage-refused", where, "invalid backfill arguments")
+		return 2
+	}
+	fail := func(err error) int {
+		Say(stderr, "callmeter backfill: %v", err)
+		pluginLog(stderr, getenv, "error", "backfill-failed", where, err.Error())
+		return 1
+	}
+	home, err := paths.Home(getenv)
+	if err != nil {
+		return fail(err)
+	}
+	path := paths.Store(home)
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		if *asJSON {
+			if err := json.NewEncoder(stdout).Encode(backfillResult{}); err != nil {
+				return fail(err)
+			}
+			return 0
+		}
+		fmt.Fprintf(stdout, "callmeter backfill: no store at %s, nothing to fill\n", path)
+		return 0
+	} else if err != nil {
+		return fail(fmt.Errorf("store %s: %w", path, err))
+	}
+	result, err := backfill(context.Background(), path, getenv("HOME"), *limit)
+	if err != nil {
+		return fail(err)
+	}
+	if *asJSON {
+		if err := json.NewEncoder(stdout).Encode(result); err != nil {
+			return fail(err)
+		}
+		return 0
+	}
+	fmt.Fprintf(stdout, "callmeter backfill: %s\n", path)
+	for _, k := range result.Kinds {
+		fmt.Fprintf(stdout, "%-13s done %d, left %d, could not %d\n", k.Kind, k.Done, k.Left, k.CouldNot)
+	}
+	fmt.Fprintf(stdout, "%d ms, longest write %d ms\n", result.MS, result.LongestWriteMS)
+	return 0
+}
+
+func backfill(ctx context.Context, path, userHome string, limit int) (result backfillResult, err error) {
+	started := clock.Real.Now()
+	store, err := callmeter.OpenDB(ctx, path)
+	if err != nil {
+		return result, err
+	}
+	defer func() {
+		if closeErr := store.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close store %s: %w", path, closeErr))
+		}
+	}()
+	if !store.SchemaComplete() {
+		return result, fmt.Errorf("store %s has not gained its new columns yet: run it again", path)
+	}
+	b, pauseErr := pausingBackfiller(ctx, store, limit)
+	parts := func(ctx context.Context) (callmeter.BackfillCount, error) {
+		count := callmeter.BackfillCount{Kind: callmeter.BackfillCommandParts}
+		summary, left, err := report.ParseOld(ctx, store, userHome, limit, b.Write)
+		count.Done, count.Left = int64(summary.Parsed), int64(left)
+		count.CouldNot = int64(summary.SkippedNoInput + summary.SkippedRelative)
+		return count, err
+	}
+	// Interrupts and run stops first: they are the cheap ones.
+	steps := []func(context.Context) (callmeter.BackfillCount, error){b.Interrupts, b.RunStops, b.Accounts, parts, b.Compactions}
+	for _, step := range steps {
+		count, err := step(ctx)
+		if err != nil {
+			return result, errors.Join(err, *pauseErr)
+		}
+		result.Kinds = append(result.Kinds, count)
+	}
+	result.LongestWriteMS = b.LongestMS
+	result.MS = clock.Real.Now().Sub(started).Milliseconds()
+	return result, *pauseErr
+}
+
+// pausingBackfiller is a Backfiller that pauses between two writes, and where
+// a failed pause is kept.
+func pausingBackfiller(ctx context.Context, store *callmeter.Store, limit int) (*callmeter.Backfiller, *error) {
+	b := &callmeter.Backfiller{Store: store, Limit: limit}
+	pauseErr := new(error)
+	b.Pause = func() { *pauseErr = errors.Join(*pauseErr, clock.Real.Sleep(ctx, backfillPause)) }
+	return b, pauseErr
+}

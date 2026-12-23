@@ -13,6 +13,7 @@ import (
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/paths"
+	"github.com/rezzminator/callmeter/internal/sqlitedb"
 )
 
 // statusPayload is a status line payload as Claude Code sends it, cut to the
@@ -135,8 +136,54 @@ func TestMeterPassesAnOversizedPayloadWhole(t *testing.T) {
 	payload := strings.Repeat("x", 2*payloadLimit)
 	var stdout, stderr bytes.Buffer
 	code := CLI(strings.NewReader(payload), &stdout, &stderr, func(name string) string { return lab.env[name] })
-	if code != 0 || stdout.String() != payload || !strings.Contains(stderr.String(), "meters not read") {
-		t.Errorf("exit %d, %d bytes out, stderr %q; want 0, all %d bytes and a line saying the meters were not read", code, stdout.Len(), stderr.String(), len(payload))
+	if code != 0 || stdout.String() != payload || stderr.Len() != 0 {
+		t.Errorf("exit %d, %d bytes out, stderr %q; want 0, all %d bytes and nothing said", code, stdout.Len(), stderr.String(), len(payload))
+	}
+	if raw, err := os.ReadFile(filepath.Join(paths.LogDir(func(name string) string { return lab.env[name] }), "errors.jsonl")); err != nil ||
+		!strings.Contains(string(raw), `"event":"meter-failed","msg":"meter failed: status line payload over 1048576 bytes: meters not read"`) {
+		t.Errorf("errors.jsonl = %q (%v), want the meters said unread", raw, err)
+	}
+}
+
+// TestMeterKeepsAReadingABusyStoreRefuses: the status line does not wait for
+// the store; the reading is stored, and its run counted, by the next run.
+func TestMeterKeepsAReadingABusyStoreRefuses(t *testing.T) {
+	lab := newMeterLab(t)
+	lab.run(statusPayload)
+	holder, err := sqlitedb.OpenReadWrite(paths.Store(lab.state), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("hold the store: %v", err)
+	}
+	held := strings.Replace(statusPayload, `73.5`, `74`, 1)
+	if out := lab.run(held); out != held {
+		t.Errorf("stdout = %q, want the payload unchanged", out)
+	}
+	if _, err := holder.Exec("ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(`{"session_id":"s"}`)                            // no meter: it reaches the store, and counts itself alone
+	lab.run(strings.Replace(statusPayload, `73.5`, `75`, 1)) // stores the kept one too
+	if got := lab.readings(); len(got) != 4 || !strings.HasPrefix(got[2], "seven_day 74 ") {
+		t.Errorf("readings = %q, want the kept 74 among the four", got)
+	}
+	store, err := callmeter.OpenDB(context.Background(), paths.Store(lab.state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var counts string
+	if err := store.DB().QueryRow(`SELECT group_concat(outcome || '/' || cause || ' ' || n, ', ') FROM (
+		SELECT outcome, cause, sum(n) AS n FROM run_counts WHERE op = 'meter' GROUP BY outcome, cause ORDER BY cause)`).Scan(&counts); err != nil {
+		t.Fatal(err)
+	}
+	if want := "done/nothing-owed 1, done/stored 3"; counts != want {
+		t.Errorf("meter runs = %s, want %s", counts, want)
 	}
 }
 

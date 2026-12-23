@@ -1,4 +1,4 @@
-package main
+package reconcile
 
 import (
 	"context"
@@ -255,8 +255,8 @@ func loadStore(ctx context.Context, path string) (*storeData, error) {
 	return d, nil
 }
 
-func queryEach(ctx context.Context, db *sql.DB, query string, scan func(*sql.Rows) error) (err error) {
-	rows, err := db.QueryContext(ctx, query)
+func queryEach(ctx context.Context, db *sql.DB, query string, scan func(*sql.Rows) error, args ...any) (err error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

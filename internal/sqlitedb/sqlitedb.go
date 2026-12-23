@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ import (
 // driverName is the pure-Go SQLite driver the whole binary uses.
 const driverName = "sqlite"
 
-// OpenStore opens one of callmeter's own databases, creating it and its
+// OpenStore opens one of callmeter's own databases, creating it (0600) and its
 // directory (0700): one connection, a busy timeout of busy (how long a
 // statement waits on a concurrent writer before it fails; the driver does not
 // stop that wait on a ctx deadline, so busy is the caller's whole bound), WAL
@@ -29,8 +30,8 @@ const driverName = "sqlite"
 // write lock at its start, so its busy wait happens there, before any of its
 // statements, and never at a later write.
 func OpenStore(ctx context.Context, path string, busy time.Duration) (*sql.DB, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("create database directory for %s: %w", path, err)
+	if err := MakePrivate(path); err != nil {
+		return nil, err
 	}
 	database, err := sql.Open(driverName, fileURI(path, "_txlock=immediate"))
 	if err != nil {
@@ -42,6 +43,48 @@ func OpenStore(ctx context.Context, path string, busy time.Duration) (*sql.DB, e
 		return nil, errors.Join(fmt.Errorf("configure sqlite database %s: %w", path, err), database.Close())
 	}
 	return database, nil
+}
+
+// MakePrivate creates the database file at path, empty and 0600, and its
+// directory, 0700, where they are not there: SQLite would make the file, and
+// its -wal and -shm after its mode, as wide as the umask lets it.
+func MakePrivate(path string) error {
+	if _, err := os.Stat(path); err == nil {
+		return nil // no write open of a file another process may hold: closing it would drop that process's POSIX locks
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create database directory for %s: %w", path, err)
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create database %s: %w", path, err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("create database %s: %w", path, err)
+	}
+	return nil
+}
+
+// Tighten takes every right of the group and the others off the database at
+// path, its -wal and -shm and its directory, and returns each that kept one: a
+// store an older release made is as wide as the umask left it.
+func Tighten(path string) (failed []error) {
+	for _, name := range []string{filepath.Dir(path), path, path + "-wal", path + "-shm"} {
+		info, err := os.Stat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err == nil && info.Mode().Perm()&0o077 != 0 {
+			err = os.Chmod(name, info.Mode().Perm()&0o700)
+		}
+		if err != nil {
+			failed = append(failed, fmt.Errorf("make %s private: %w", name, err))
+		}
+	}
+	return failed
 }
 
 func storePragmas(ctx context.Context, database *sql.DB, busy time.Duration) error {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rezzminator/callmeter/internal/outcome"
 )
 
 // The result and message texts below must appear nowhere in the store: only
@@ -23,6 +26,10 @@ const (
 	secretPrompt  = "SECRET-PROMPT-TEXT"
 	failedResult  = "Exit code 1\n" + secretResult // SanitizeError stores its first line
 )
+
+// markers is every fault row but the ones that say a hook was lost: what
+// recovery could not settle.
+const markers = "faults WHERE stage <> 'recovered'"
 
 // stamp is a transcript entry's timestamp, as Claude Code writes it.
 func stamp(at time.Time) string { return at.UTC().Format("2006-01-02T15:04:05.000Z") }
@@ -428,7 +435,7 @@ func TestRecoverQuietNamesAnUnreadableTranscriptAndGoesOn(t *testing.T) {
 			if sub := row(t, q.store, "calls", "tool_use_id = 'toolu_sub'"); sub["bytes_delivered"] != c.subSize {
 				t.Errorf("sub-agent call bytes_delivered = %v, want %v", sub["bytes_delivered"], c.subSize)
 			}
-			if n := count(t, q.store, "faults"); n != 0 {
+			if n := count(t, q.store, markers); n != 0 {
 				t.Errorf("faults = %d, want 0: a session not read in full is never marked", n)
 			}
 		})
@@ -538,7 +545,7 @@ func TestRecoverQuietMarksAnOpenCallOnce(t *testing.T) {
 		if after := q.snapshot(t); !reflect.DeepEqual(before, after) {
 			t.Fatalf("second RecoverQuiet changed the store:\nbefore %v\nafter  %v", before, after)
 		}
-		if n := count(t, q.store, "faults"); n != 1 {
+		if n := count(t, q.store, markers); n != 1 {
 			t.Fatalf("faults = %d, want 1: the marker is recorded once", n)
 		}
 		if call := row(t, q.store, "calls", "tool_use_id = 'toolu_open'"); call["bytes_delivered"] != nil || call["failed"] != nil {
@@ -559,7 +566,7 @@ func TestRecoverQuietMarksAnOpenCallOnce(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		got, err := q.store.quietCandidates(context.Background(), q.now.Add(2*time.Hour).UnixMilli())
+		got, err := q.store.quietCandidates(context.Background(), q.now.Add(2*time.Hour).UnixMilli(), RecoverScope{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -581,7 +588,7 @@ func TestRecoverQuietMarksAnOpenCallOnce(t *testing.T) {
 		if summary := q.recover(t); summary.Sessions != 0 || summary.Unfillable != 0 {
 			t.Errorf("RecoverQuiet = %+v, want nothing for a live session", summary)
 		}
-		if n := count(t, q.store, "faults"); n != 0 {
+		if n := count(t, q.store, markers); n != 0 {
 			t.Errorf("faults = %d, want 0: a live session's call may still return", n)
 		}
 		if got := q.candidates(t); len(got) != 1 {
@@ -651,8 +658,12 @@ func TestRecoverQuietRebuildsAnUnrecordedCall(t *testing.T) {
 		if call := row(t, q.store, "calls", "tool_use_id = 'toolu_lost'"); call["bytes_delivered"] == nil || call["failed"] != int64(0) {
 			t.Errorf("rebuilt call = bytes_delivered %v failed %v, want its result's size and 0", call["bytes_delivered"], call["failed"])
 		}
-		if n := count(t, q.store, "faults"); n != 0 {
+		if n := count(t, q.store, markers); n != 0 {
 			t.Errorf("faults = %d, want 0", n)
+		}
+		counts, faults := lossesOf(t, q.store)
+		if want := "recovered hook.PostToolUse lost recovered sess-1 - toolu_lost " + recoveredFault; counts != "hook.PostToolUse lost recovered 1" || faults != want {
+			t.Errorf("the lost hook is counted %q, fault %q, want it once, fault %q", counts, faults, want)
 		}
 	})
 	t.Run("a sub-agent transcript read past a bad line: rebuilt, never marked", func(t *testing.T) {
@@ -680,7 +691,7 @@ func TestRecoverQuietRebuildsAnUnrecordedCall(t *testing.T) {
 		if call := row(t, q.store, "calls", "tool_use_id = 'toolu_lost'"); call == nil || call["request_id"] != "msg_lost" {
 			t.Errorf("rebuilt call = %v, want it on request msg_lost", call)
 		}
-		if n := count(t, q.store, "faults"); n != 0 {
+		if n := count(t, q.store, markers); n != 0 {
 			t.Errorf("faults = %d, want 0: a session not read in full is never marked", n)
 		}
 	})
@@ -711,11 +722,11 @@ func TestRecoverQuietRebuildsAnUnrecordedCall(t *testing.T) {
 	})
 	t.Run("no result: one call marker", func(t *testing.T) {
 		q := lost(t, false)
-		fault := row(t, q.store, "faults", "tool_use_id = 'toolu_lost'")
+		fault := row(t, q.store, "faults", "stage = 'transcript' AND tool_use_id = 'toolu_lost'")
 		if fault == nil || fault["error"] != "call toolu_lost: "+UnfilledCall {
 			t.Errorf("fault = %v, want the call marker of toolu_lost", fault)
 		}
-		if n := count(t, q.store, "faults"); n != 1 {
+		if n := count(t, q.store, markers); n != 1 {
 			t.Errorf("faults = %d, want 1", n)
 		}
 	})
@@ -755,7 +766,7 @@ func TestRecoverQuietSizesARebuiltCall(t *testing.T) {
 		if call == nil || call["bytes_real"] != w.real || call["bytes_delivered"] != w.delivered || call["failed"] != int64(0) || call["error"] != nil {
 			t.Fatalf("rebuilt call = %v, want bytes_real %d bytes_delivered %d failed 0 and no outcome label", call, w.real, w.delivered)
 		}
-		if n := count(t, q.store, "faults"); n != 0 {
+		if n := count(t, q.store, markers); n != 0 {
 			t.Errorf("faults = %d, want 0", n)
 		}
 		if again := q.recover(t); again.Sessions != 0 || again.Rebuilt != 0 || again.Unfillable != 0 {
@@ -841,7 +852,7 @@ func TestRecoverQuietSizesAnEarlierRebuiltCall(t *testing.T) {
 		if call["bytes_real"] != int64(4096) || call["bytes_delivered"] != int64(674) || call["failed"] != int64(0) || call["source"] != SourceTranscript || call["error"] != nil {
 			t.Fatalf("call = %v, want bytes_real 4096 with bytes_delivered 674, failed 0 and source transcript untouched", call)
 		}
-		if n := count(t, q.store, "faults"); n != 0 {
+		if n := count(t, q.store, markers); n != 0 {
 			t.Errorf("faults = %d, want 0", n)
 		}
 		if got := q.candidates(t); len(got) != 0 {
@@ -859,7 +870,7 @@ func TestRecoverQuietSizesAnEarlierRebuiltCall(t *testing.T) {
 		if first := q.recover(t); first.Unfillable != 1 {
 			t.Fatalf("RecoverQuiet = %+v, want 1 unfillable call", first)
 		}
-		fault := row(t, q.store, "faults", "tool_use_id = 'toolu_lost'")
+		fault := row(t, q.store, "faults", "stage = 'transcript' AND tool_use_id = 'toolu_lost'")
 		if fault == nil || fault["error"] != "call toolu_lost: "+UnfilledCall {
 			t.Fatalf("fault = %v, want the call marker of toolu_lost", fault)
 		}
@@ -873,7 +884,7 @@ func TestRecoverQuietSizesAnEarlierRebuiltCall(t *testing.T) {
 		if again := q.recover(t); again.Sessions != 0 || again.Unfillable != 0 {
 			t.Fatalf("second RecoverQuiet = %+v, want nothing", again)
 		}
-		if n := count(t, q.store, "faults"); n != 1 {
+		if n := count(t, q.store, markers); n != 1 {
 			t.Errorf("faults = %d, want 1", n)
 		}
 		if after := row(t, q.store, "calls", where); !reflect.DeepEqual(call, after) {
@@ -969,7 +980,7 @@ func TestRecoverQuietFillsAgentMetaWithoutWaiting(t *testing.T) {
 			if agent["parent_tool_use_id"] != test.wantParent || agent["agent_type"] != test.wantType {
 				t.Errorf("agent parent = %v, type = %v; want %v, %v", agent["parent_tool_use_id"], agent["agent_type"], test.wantParent, test.wantType)
 			}
-			if n := count(t, q.store, "faults"); n != 0 {
+			if n := count(t, q.store, markers); n != 0 {
 				t.Errorf("faults = %d, want 0", n)
 			}
 			if test.transcript == nil && !test.moved {
@@ -1180,7 +1191,7 @@ func TestRecoverQuietEndsAnAgentTurnAtItsNotice(t *testing.T) {
 				if unfilled {
 					wantFaults = 1
 				}
-				if summary.AgentStops != 0 || summary.Unfillable != wantFaults || count(t, q.store, "faults") != wantFaults {
+				if summary.AgentStops != 0 || summary.Unfillable != wantFaults || count(t, q.store, markers) != wantFaults {
 					t.Fatalf("RecoverQuiet = %+v, want no stops and %d unfillable faults", summary, wantFaults)
 				}
 				if turn := row(t, q.store, "agent_turns", "agent_id = 'a1' AND stopped IS NULL"); turn == nil {
@@ -1190,13 +1201,13 @@ func TestRecoverQuietEndsAnAgentTurnAtItsNotice(t *testing.T) {
 					if fault := row(t, q.store, "faults", "stage = 'transcript'"); fault["error"] != "agent a1 turn 1 open: "+UnfilledAgentStop {
 						t.Fatal("unfilled stop fault text changed")
 					}
-					if again := q.recover(t); again.Unfillable != 0 || count(t, q.store, "faults") != 1 {
+					if again := q.recover(t); again.Unfillable != 0 || count(t, q.store, markers) != 1 {
 						t.Fatal("unfillable turn was marked again")
 					}
 				}
 				return
 			}
-			if summary.AgentStops != 1 || summary.Unfillable != 0 || count(t, q.store, "faults") != 0 {
+			if summary.AgentStops != 1 || summary.Unfillable != 0 || count(t, q.store, markers) != 0 {
 				t.Fatalf("RecoverQuiet = %+v, want 1 stop and no faults", summary)
 			}
 			stop := row(t, q.store, "events", "event = 'SubagentStop' AND detail = ?", RecoveredDetail)
@@ -1314,7 +1325,7 @@ func TestRecoverQuietMarksAnOpenAgentTurnOnce(t *testing.T) {
 		if first := q.recover(t); first.AgentStops != 1 {
 			t.Errorf("RecoverQuiet = %+v, want 1 agent stop rebuilt", first)
 		}
-		if n := count(t, q.store, "faults"); n != 0 {
+		if n := count(t, q.store, markers); n != 0 {
 			t.Errorf("faults = %d, want 0: the transcript shows the turn's end", n)
 		}
 		end := start.Add(6500 * time.Millisecond).UnixMilli() // the end line's own ts, not the message's first line
@@ -1642,7 +1653,7 @@ func TestRecoverQuietMarksASessionWithNoSessionEnd(t *testing.T) {
 		late.TS = at(0)/1000*1000 + 999
 		store := seed(t, quiet, true, []Event{late, promptEvent("u1", "sess-1", at(time.Second))},
 			Fault{TS: at(0) / 1000 * 1000, SessionID: "sess-1",
-				Stage: StageTerminated, Error: EventSessionEnd + ": " + TerminatedByStoreBusy})
+				Stage: StageTerminated, Error: EventSessionEnd + ": " + outcome.TerminatedByStoreBusy})
 		if got := pass(t, store); got.LostEnds != 1 || got.NoEnds != 0 {
 			t.Errorf("RecoverQuiet = %+v, want its lost end", got)
 		}
@@ -1652,7 +1663,7 @@ func TestRecoverQuietMarksASessionWithNoSessionEnd(t *testing.T) {
 	})
 	t.Run("lost SessionEnd of the session", func(t *testing.T) {
 		store := seed(t, quiet, true, prompted, Fault{TS: at(11 * time.Second), SessionID: "sess-1",
-			Stage: StageTerminated, Error: EventSessionEnd + ": " + TerminatedReason + "SIGTERM"})
+			Stage: StageTerminated, Error: EventSessionEnd + ": " + outcome.TerminatedReason + "SIGTERM"})
 		if got := pass(t, store); got.Sessions != 1 || got.LostEnds != 1 || got.NoEnds != 0 {
 			t.Errorf("first RecoverQuiet = %+v, want 1 session and its lost end", got)
 		}
@@ -1667,7 +1678,7 @@ func TestRecoverQuietMarksASessionWithNoSessionEnd(t *testing.T) {
 		store := seed(t, quiet, true, append(slices.Clone(prompted),
 			event("e1", EventSessionEnd, 2*time.Second), event("s2", EventSessionStart, 4*time.Second)),
 			Fault{TS: at(11 * time.Second), SessionID: "sess-1",
-				Stage: StageTerminated, Error: EventSessionEnd + ": " + TerminatedReason + "SIGTERM"})
+				Stage: StageTerminated, Error: EventSessionEnd + ": " + outcome.TerminatedReason + "SIGTERM"})
 		pass(t, store)
 		if got := endReason(t, store); got != "other" {
 			t.Errorf("end_reason = %q, want the stored other: a lost end never overwrites a reason", got)
@@ -1773,7 +1784,7 @@ func newUnfilledStore(t *testing.T, mtimeAge time.Duration, firstTS time.Time, m
 
 func (q quietStore) candidates(t *testing.T) []quietSession {
 	t.Helper()
-	got, err := q.store.quietCandidates(context.Background(), q.now.Add(-QuietAfter).UnixMilli())
+	got, err := q.store.quietCandidates(context.Background(), q.now.Add(-QuietAfter).UnixMilli(), RecoverScope{})
 	if err != nil {
 		t.Fatalf("quietCandidates: %v", err)
 	}
@@ -1832,7 +1843,7 @@ func TestRecoverQuietBackfillsAStopsReplyNeverStored(t *testing.T) {
 	if again := q.recover(t); again.Sessions != 0 || again.Requests != 0 || again.Unfillable != 0 {
 		t.Errorf("second RecoverQuiet = %+v, want nothing", again)
 	}
-	if n := count(t, q.store, "faults"); n != 0 {
+	if n := count(t, q.store, markers); n != 0 {
 		t.Errorf("faults = %d, want 0: the reply was filled", n)
 	}
 }
@@ -1872,7 +1883,7 @@ func TestRecoverQuietMarksAnUnfillableAgentTurnOnce(t *testing.T) {
 	if again := q.recover(t); again.Sessions != 0 || again.Unfillable != 0 {
 		t.Errorf("second RecoverQuiet = %+v, want nothing", again)
 	}
-	if n := count(t, q.store, "faults"); n != 1 {
+	if n := count(t, q.store, markers); n != 1 {
 		t.Errorf("faults = %d, want 1: the marker is recorded once", n)
 	}
 }
@@ -1906,7 +1917,7 @@ func TestRecoverQuietMarksAnUnfillableStopOnce(t *testing.T) {
 	if again := q.recover(t); again.Sessions != 0 || again.Unfillable != 0 {
 		t.Errorf("second RecoverQuiet = %+v, want nothing", again)
 	}
-	if n := count(t, q.store, "faults"); n != 1 {
+	if n := count(t, q.store, markers); n != 1 {
 		t.Errorf("faults = %d, want 1: the marker is recorded once", n)
 	}
 }
@@ -1955,7 +1966,7 @@ func TestRecoverQuietMarksAnUnendedPromptOnce(t *testing.T) {
 		if after := q.snapshot(t); !reflect.DeepEqual(before, after) {
 			t.Fatalf("second RecoverQuiet changed the store:\nbefore %v\nafter  %v", before, after)
 		}
-		if n := count(t, q.store, "faults"); n != 1 {
+		if n := count(t, q.store, markers); n != 1 {
 			t.Fatalf("faults = %d, want 1: the marker is recorded once", n)
 		}
 		return q
@@ -1989,7 +2000,7 @@ func TestRecoverQuietMarksAnUnendedPromptOnce(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		got, err := q.store.quietCandidates(context.Background(), q.now.Add(2*time.Hour).UnixMilli())
+		got, err := q.store.quietCandidates(context.Background(), q.now.Add(2*time.Hour).UnixMilli(), RecoverScope{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2012,7 +2023,7 @@ func TestRecoverQuietMarksNothingForALiveOrUnreadSession(t *testing.T) {
 		if summary := q.recover(t); summary.Sessions != 0 || summary.Requests != 0 || summary.Unfillable != 0 {
 			t.Errorf("RecoverQuiet = %+v, want nothing for a live session", summary)
 		}
-		if n := count(t, q.store, "faults"); n != 0 {
+		if n := count(t, q.store, markers); n != 0 {
 			t.Errorf("faults = %d, want 0", n)
 		}
 		if got := q.candidates(t); len(got) != 1 {
@@ -2025,7 +2036,7 @@ func TestRecoverQuietMarksNothingForALiveOrUnreadSession(t *testing.T) {
 		if summary := q.recover(t); summary.Sessions != 0 || summary.Unfillable != 0 {
 			t.Errorf("RecoverQuiet = %+v, want nothing for a live session", summary)
 		}
-		if n := count(t, q.store, "faults"); n != 0 {
+		if n := count(t, q.store, markers); n != 0 {
 			t.Errorf("faults = %d, want 0: a live session's prompt may still end", n)
 		}
 	})
@@ -2038,7 +2049,7 @@ func TestRecoverQuietMarksNothingForALiveOrUnreadSession(t *testing.T) {
 		if len(summary.Skipped) != 1 || summary.Unfillable != 0 {
 			t.Errorf("RecoverQuiet = %+v, want the one skipped transcript and no marker", summary)
 		}
-		if n := count(t, q.store, "faults"); n != 0 {
+		if n := count(t, q.store, markers); n != 0 {
 			t.Errorf("faults = %d, want 0: a transcript was not read", n)
 		}
 	})
@@ -2325,16 +2336,28 @@ func TestResolveTranscriptKeepsTheStoredPathOrFindsTheFirstMatch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	finder := &TranscriptFinder{}
 	check := func(name, path, seatDir, session, want string) {
 		t.Helper()
-		if got := ResolveTranscript(path, seatDir, session); got != want {
+		if got, err := finder.Resolve(path, seatDir, session); got != want || err != nil {
+			t.Errorf("%s: finder path = %q, %v, want %q", name, got, err, want)
+		}
+		if got, err := ResolveTranscript(path, seatDir, session); got != want || err != nil {
 			t.Errorf("%s: resolved path = %q, want %q", name, got, want)
 		}
 	}
 	check("existing stored path wins", stored, seat, "s1", stored)
+	bad := filepath.Join(root, "[")
+	if got, err := ResolveTranscript("", bad, "s1"); got != "" || !errors.Is(err, filepath.ErrBadPattern) {
+		t.Errorf("a search that could not run = %q, %v; want its error", got, err)
+	}
+	if got, err := finder.Resolve("", bad, "s1"); got != "" || !errors.Is(err, filepath.ErrBadPattern) {
+		t.Errorf("a finder's search that could not run = %q, %v; want its error", got, err)
+	}
 	if err := os.Remove(stored); err != nil {
 		t.Fatal(err)
 	}
+	finder = &TranscriptFinder{}
 	check("stored root first sorted match", stored, seat, "s1", first)
 	dead := filepath.Join(root, "gone-projects", "old", "s1.jsonl")
 	check("seat root fallback", dead, seat, "s1", seatPath)
@@ -2595,7 +2618,7 @@ func TestRecoveryLookupsReadOneSessionByIndex(t *testing.T) {
 		args        []any
 		want        []string // indexes the plan must search, proving it reads what the test guards
 	}{
-		{"quietCandidates", quietCandidatesSQL, []any{int64(0)}, []string{"events_session_ts", "faults_session_stage", "LIST SUBQUERY"}},
+		{"quietCandidates", quietCandidatesSQL(nil), []any{int64(0)}, []string{"events_session_ts", "faults_session_stage", "LIST SUBQUERY"}},
 		{"turnEndUnmarked", "SELECT " + turnEndUnmarked("?1"), []any{"s"}, []string{"events_session_ts"}},
 		{"endMissing", "SELECT " + endMissing("?1"), []any{"s"}, []string{"events_session_ts", "faults_session_stage"}},
 		{"endLost", "SELECT " + endLost("?1"), []any{"s"}, []string{"events_session_ts"}},

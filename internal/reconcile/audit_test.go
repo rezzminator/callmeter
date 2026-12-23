@@ -1,4 +1,4 @@
-package main
+package reconcile
 
 import (
 	"bytes"
@@ -164,7 +164,7 @@ func newFixture(t *testing.T, extraMain, extraSQL []string) fixture {
 func (f fixture) run(t *testing.T, since string) (int, string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code := run([]string{
+	code := Audit([]string{
 		"--db", f.db, "--since", since, "--until", "2030-01-01T01:00:00Z",
 		"--projects", f.projects, "--allowlist", f.allow, "--scratch", filepath.Join(f.dir, "scratch"),
 	}, &out, &errOut)
@@ -284,7 +284,7 @@ func TestProjectsDefaultToEverySeatTheSnapshotRecords(t *testing.T) {
 			}
 		}
 		var out, errOut bytes.Buffer
-		code := run([]string{"--db", f.db, "--since", "2020-01-01T00:00:00Z", "--until", "2030-01-01T01:00:00Z",
+		code := Audit([]string{"--db", f.db, "--since", "2020-01-01T00:00:00Z", "--until", "2030-01-01T01:00:00Z",
 			"--allowlist", f.allow, "--scratch", filepath.Join(f.dir, "scratch")}, &out, &errOut)
 		if code == 2 || !strings.Contains(out.String(), tc.want) {
 			t.Errorf("%s: exit %d, want a run reporting %q:\n%s%s", tc.name, code, tc.want, out.String(), errOut.String())
@@ -375,7 +375,7 @@ func TestSeededMismatchIsCaught(t *testing.T) {
 			extraMain: []string{jsonLine(t, map[string]any{"type": "user", "timestamp": fxTS(22), "sessionId": fxSession, "entrypoint": "cli", "promptId": fxPrompt2, "message": map[string]any{"role": "user", "content": []any{1}}})},
 			lines: func(t *testing.T, f fixture) []string {
 				return []string{
-					"MISMATCH unreadable session=" + fxSession + " parse content blocks in " + resolved(t, f.main) + " line 7: json: cannot unmarshal number into .0 of type main.block",
+					"MISMATCH unreadable session=" + fxSession + " parse content blocks in " + resolved(t, f.main) + " line 7: json: cannot unmarshal number into .0 of type reconcile.block",
 					"MISMATCH event-prompt-missing session=" + fxSession + " ids=" + fxPrompt2 + " transcript_prompts=2",
 				}
 			}},
@@ -383,7 +383,7 @@ func TestSeededMismatchIsCaught(t *testing.T) {
 			extraMain: []string{assistantLine(t, 22, "msg_S1", 5, "tool_use", map[string]any{"type": "tool_use", "id": "toolu_S1", "name": "TaskStop", "input": "oops"})},
 			lines: func(t *testing.T, f fixture) []string {
 				return []string{
-					"MISMATCH unreadable session=" + fxSession + " transcript " + resolved(t, f.main) + " line 7: TaskStop toolu_S1 input: json: cannot unmarshal string into Go value of type main.taskStopInput",
+					"MISMATCH unreadable session=" + fxSession + " transcript " + resolved(t, f.main) + " line 7: TaskStop toolu_S1 input: json: cannot unmarshal string into Go value of type reconcile.taskStopInput",
 					"MISMATCH call-missing session=" + fxSession + " ids=toolu_S1 tool=TaskStop agent=- ts=2030-01-01T00:00:22Z at=2030-01-01T00:00:22Z",
 				}
 			}},
@@ -707,7 +707,7 @@ func TestLiveStoreRefused(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 	var out, errOut bytes.Buffer
-	code := run([]string{"--db", filepath.Join(live, "callmeter.db"), "--since", "2030-01-01T00:00:00Z"}, &out, &errOut)
+	code := Audit([]string{"--db", filepath.Join(live, "callmeter.db"), "--since", "2030-01-01T00:00:00Z"}, &out, &errOut)
 	if code != 2 || !strings.Contains(errOut.String(), "live store") {
 		t.Fatalf("exit %d, want 2 and a live-store refusal: %s", code, errOut.String())
 	}
@@ -722,7 +722,7 @@ func TestWildcardIsRefused(t *testing.T) {
 			t.Fatalf("write allowlist: %v", err)
 		}
 		var out, errOut bytes.Buffer
-		code := run([]string{
+		code := Audit([]string{
 			"--db", f.db, "--since", "2030-01-01T00:00:00Z", "--until", "2030-01-01T01:00:00Z",
 			"--projects", f.projects, "--allowlist", f.allow,
 		}, &out, &errOut)

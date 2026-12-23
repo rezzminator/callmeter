@@ -34,9 +34,20 @@ func TestWaitingCountsEachEndOnceEndsPermissionsAtTheNextRequestAndLeavesOpenOne
 		if e.kind != "" {
 			detail = `{"notification_type":"` + e.kind + `"}`
 		}
-		exec(t, store, `INSERT INTO events (event_id, event, ts, session_id, detail) VALUES (?, ?, ?, ?, ?)`,
-			e.id, e.event, ms(e.age), e.session, detail)
+		origin := any(nil)
+		if e.event == "UserPromptSubmit" {
+			origin = "person"
+		}
+		exec(t, store, `INSERT INTO events (event_id, event, ts, session_id, detail, origin) VALUES (?, ?, ?, ?, ?, ?)`,
+			e.id, e.event, ms(e.age), e.session, detail, origin)
 	}
+	// s3: a wait a finished task ended and one a prompt of no origin ended are
+	// not the user's; one a slash command ended is.
+	exec(t, store, `INSERT INTO events (event_id, event, ts, session_id, detail, origin) VALUES
+		('t1', 'Notification', ?, 's3', '{"notification_type":"idle_prompt"}', NULL), ('t2', 'UserPromptSubmit', ?, 's3', NULL, 'task'),
+		('t3', 'Notification', ?, 's3', '{"notification_type":"idle_prompt"}', NULL), ('t4', 'UserPromptSubmit', ?, 's3', NULL, NULL),
+		('t5', 'Notification', ?, 's3', '{"notification_type":"idle_prompt"}', NULL), ('t6', 'UserPromptSubmit', ?, 's3', NULL, 'command')`,
+		ms(50*time.Minute), ms(49*time.Minute), ms(48*time.Minute), ms(47*time.Minute), ms(46*time.Minute), ms(45*time.Minute))
 	exec(t, store, `INSERT INTO requests (request_id, session_id, ts) VALUES ('q0', 's1', ?), ('q1', 's1', ?), ('q2', 's2', ?)`,
 		ms(4*time.Hour), ms(3*time.Hour+20*time.Minute), ms(10*time.Minute))
 	table, err := Waiting(context.Background(), store, Filter{}, chatOf)
@@ -47,13 +58,15 @@ func TestWaitingCountsEachEndOnceEndsPermissionsAtTheNextRequestAndLeavesOpenOne
 	wantRows(t, table,
 		"chat-s1|idle_prompt|2|1h30m|45m00s|1h00m",
 		"chat-s1|permission_prompt|1|10m00s|10m00s|10m00s",
+		"chat-s3|idle_prompt|1|1m00s|1m00s|1m00s",
 		"chat-s2|idle_prompt|1|-|-|-",
 		"chat-s2|permission_prompt|1|-|-|-",
 	)
 	want := []string{
-		"idle_prompt: 3 waits, total 1h30m, median 45m00s",
+		"idle_prompt: 4 waits, total 1h31m, median 30m00s",
 		"permission_prompt: 2 waits, total 10m00s, median 10m00s",
 		"2 waits still open",
+		"1 of 5 prompts has no origin recorded: a wait it ended is not counted",
 	}
 	if len(table.Notes) != len(want) {
 		t.Fatalf("notes = %q, want %q", table.Notes, want)

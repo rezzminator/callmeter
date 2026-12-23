@@ -411,7 +411,7 @@ func TestGlobOverTimeBoundStaysAsWritten(t *testing.T) {
 	defer close(release)
 	orig := globReadDir
 	t.Cleanup(func() { globReadDir = orig })
-	globReadDir = func(dir string) ([]string, bool) {
+	globReadDir = func(dir string) ([]string, bool, error) {
 		if dir == held {
 			spend()
 			<-release
@@ -585,7 +585,7 @@ func TestIOPanicReachesTheParseGoroutine(t *testing.T) {
 			command := "cat file.txt"
 			if kind == "glob" {
 				command = "cat *.txt"
-				globReadDir = func(string) ([]string, bool) { panic("boom") }
+				globReadDir = func(string) ([]string, bool, error) { panic("boom") }
 			} else {
 				lookupStat = func(string) (fs.FileInfo, error) { panic("boom") }
 			}
@@ -635,7 +635,7 @@ func TestIOPanicAfterTheDeadlineIsWrittenAndDropped(t *testing.T) {
 			command, want := "cat file.txt", "stat file.txt over "+maxGlobTime.String()+", left unattributed"
 			if kind == "glob" {
 				command, want = "cat *.txt", "glob *.txt over "+maxGlobTime.String()+", left unexpanded; stat *.txt over "+maxGlobTime.String()+", left unattributed"
-				globReadDir = func(string) ([]string, bool) { spend(); <-release; panic("boom") }
+				globReadDir = func(string) ([]string, bool, error) { spend(); <-release; panic("boom") }
 			} else {
 				lookupStat = func(string) (fs.FileInfo, error) { spend(); <-release; panic("boom") }
 			}
@@ -658,6 +658,20 @@ func TestIOPanicAfterTheDeadlineIsWrittenAndDropped(t *testing.T) {
 // A glob reading more than maxGlobEntries directory entries stays as
 // written, its part naming the bound. Not parallel: it shrinks
 // maxGlobEntries.
+// A directory a glob cannot read matches nothing and is named in Error. Not
+// parallel: it replaces globReadDir.
+func TestGlobOverUnreadableDirectorySaysSo(t *testing.T) {
+	cwd := fixture(t, "top.txt")
+	orig := globReadDir
+	t.Cleanup(func() { globReadDir = orig })
+	globReadDir = func(string) ([]string, bool, error) { return nil, true, fs.ErrPermission }
+	parts := parseWithin(t, cwd, "cat *.txt")
+	want := "read " + cwd + ": permission denied"
+	if len(parts) != 1 || !reflect.DeepEqual(parts[0].Args, []string{"*.txt"}) || parts[0].Error != want {
+		t.Errorf("parts = %+v, want *.txt as written and Error %q", parts, want)
+	}
+}
+
 func TestGlobOverEntryBoundStaysAsWritten(t *testing.T) {
 	cwd := fixture(t, "a1", "a2", "a3", "b1", "b2")
 	orig := maxGlobEntries

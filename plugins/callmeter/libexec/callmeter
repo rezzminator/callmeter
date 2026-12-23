@@ -25,20 +25,24 @@
 # headless exit kills a running hook within tens of milliseconds, so every
 # process started before the hand-off is a chance to lose the event.
 #
-# Under `hook` this script never fails a call and never writes to stdout: any
-# failure exits 0 and appends one `{unix seconds}<TAB>{hook_event_name or unknown}<TAB>{reason}`
-# line, followed by `<TAB>{session_id}` when the payload carries one, to
-# missed.log in the plugin log directory ($PLUGIN_LOG_DIR/callmeter, else
-# $HOME/.local/state/callmeter/logs), which the binary counts on its next run. A line
-# that cannot be appended goes to stderr as `callmeter: missed: {event} {reason}`
-# plus ` {session}` when there is one; the exit stays 0.
+# Under `hook` this script never fails a call, and writes to stdout only the
+# one systemMessage of say_unrunnable: any failure exits 0, raises missed.count and then appends one line
+# `+{unix seconds}<TAB>{hook_event_name or unknown}<TAB>{reason}<TAB>{session_id}<TAB>{agent_id}<TAB>{tool_use_id}`,
+# an id the payload lacks left empty, to missed.log in the plugin log directory
+# ($PLUGIN_LOG_DIR/callmeter, else $HOME/.local/state/callmeter/logs). The binary
+# counts both on its next run: a line a full disk refused or cut short is still
+# known by the count, which needs no new disk space. The `+` says the count was
+# raised for the line. A line that cannot be appended goes to stderr as
+# `callmeter: missed: {event} {reason}` plus ` {session}` when there is one; the
+# exit stays 0.
 # Under `doctor` this script never downloads and never writes a stamp: no
 # binary for this version is one `FAIL binary: {reason}` line on stdout, exit 0,
 # the plugin doctor contract's form for a check that could not run.
 # Under `meter`, the status line's pass-through, this script never downloads:
 # a status line redraws often and must not wait on a fetch. Any failure copies
 # stdin to stdout unchanged, so the status line command piped after it still
-# draws, writes `callmeter: binary unavailable: {reason}` to stderr and exits 0.
+# draws, writes `callmeter: binary unavailable: {reason}` to stderr, leaves the
+# same missed.log line with the event `meter` and no id, and exits 0.
 # Under any other subcommand a failure is `callmeter: binary unavailable: {reason}`
 # on stderr and exit 1. There is no `set -e`: every failure goes through fail().
 
@@ -129,20 +133,27 @@ json_field() {
 }
 
 # payload_fields sets event to the hook_event_name of the payload on stdin, or
-# `unknown`, and session to its session_id, or nothing, when stdin is a
-# terminal, was already read, or carries none. All of stdin is consumed (the
-# writer never gets a broken pipe): it runs only once no binary will read it.
-# One grep reads the payload: a builtin `read` takes a byte per system call
-# from a pipe, seconds for a payload of a few MB.
+# `unknown`, and session, agent and call to its session_id, agent_id and first
+# tool_use_id, or nothing, when stdin is a terminal, was already read, or
+# carries none. All of stdin is consumed (the writer never gets a broken pipe):
+# it runs only once no binary will read it. One grep reads the payload: a builtin
+# `read` takes a byte per system call from a pipe, seconds for a payload of a few
+# MB.
 payload_fields() {
   event=
   session=
+  agent=
+  call=
   if [ -z "$stdin_spent" ] && [ ! -t 0 ]; then
-    keys=$(LC_ALL=C grep -oE '"(hook_event_name|session_id)"[[:space:]]*:[[:space:]]*"[^"]*"' 2>/dev/null)
+    keys=$(LC_ALL=C grep -oE '"(hook_event_name|session_id|agent_id|tool_use_id)"[[:space:]]*:[[:space:]]*"[^"]*"' 2>/dev/null)
     json_field "$keys" hook_event_name
     event=$field
     json_field "$keys" session_id
     session=$field
+    json_field "$keys" agent_id
+    agent=$field
+    json_field "$keys" tool_use_id
+    call=$field
   fi
   case $event in
     '' | *[!A-Za-z0-9_]*) event=unknown ;;
@@ -150,36 +161,85 @@ payload_fields() {
   case $session in
     *[!A-Za-z0-9._-]*) session= ;;
   esac
+  case $agent in
+    *[!A-Za-z0-9._-]*) agent= ;;
+  esac
+  case $call in
+    *[!A-Za-z0-9._-]*) call= ;;
+  esac
+}
+
+# raise_missed adds one to this process's slot of missed.count, in place, and
+# fails when it could not. The file is 1024 lines of 7 digits, one slot per pid
+# modulo 1024, made whole or not at all; its form is the binary's
+# (internal/outcome/count.go).
+raise_missed() {
+  count=$logs/missed.count
+  if [ ! -f "$count" ]; then
+    scratch=$logs/.missed.count.tmp-$$
+    (umask 077 && awk 'BEGIN { for (i = 0; i < 1024; i++) print "0000000" }' >"$scratch") 2>/dev/null
+    if [ "$(wc -c <"$scratch" 2>/dev/null)" -eq 8192 ] 2>/dev/null; then
+      ln "$scratch" "$count" 2>/dev/null
+    fi
+    rm -f "$scratch"
+    [ -f "$count" ] || return 1
+  fi
+  slot=$(($$ % 1024))
+  n=$(dd if="$count" bs=8 skip="$slot" count=1 2>/dev/null)
+  case $n in
+    *[!0-9]*) return 1 ;;
+    ???????) ;;
+    *) return 1 ;;
+  esac
+  n=1$n # its leading zeros would read as octal
+  n=$((n + 1))
+  printf '%s' "${n#1}" | dd of="$count" bs=8 seek="$slot" conv=notrunc 2>/dev/null
 }
 
 # log_missed REASON appends the missed line with reason `{reason} (pid $$)`
-# for this hook. A line that cannot
+# for this run, missed.count raised first. A line that cannot
 # be appended (no log directory, one that cannot be made, a missed.log that
 # cannot be opened or written) goes to stderr instead as
 # `callmeter: missed: {event} {reason}`, followed by ` {session}` when the
 # payload carries one, so the reason is never silently lost. Returns 0.
 log_missed() {
-  payload_fields
+  if [ "$mode" = meter ]; then
+    event=meter # its stdin is the status line's, passed on
+    session=
+    agent=
+    call=
+  else
+    payload_fields
+  fi
   # The log directory is 0700 and missed.log 0600, as every plugin log file.
   if [ -n "$logs" ]; then
     if [ -d "$logs" ] || (umask 077 && mkdir -p "$logs") 2>/dev/null; then
+      mark=
+      raise_missed && mark=+
       # After an append cut short (a full disk) the line starts with a newline, in the same write.
       lead=
       [ -n "$(tail -c 1 "$logs/missed.log" 2>/dev/null)" ] && lead='\n'
-      if [ -n "$session" ]; then
-        (umask 077 && printf '%b%s\t%s\t%s\t%s\n' "$lead" "$(date +%s)" "$event" "$1 (pid $$)" "$session" >>"$logs/missed.log") 2>/dev/null && return 0
-      else
-        (umask 077 && printf '%b%s\t%s\t%s\n' "$lead" "$(date +%s)" "$event" "$1 (pid $$)" >>"$logs/missed.log") 2>/dev/null && return 0
-      fi
+      (umask 077 && printf '%b%s%s\t%s\t%s\t%s\t%s\t%s\n' "$lead" "$mark" "$(date +%s)" "$event" "$1 (pid $$)" "$session" "$agent" "$call" >>"$logs/missed.log") 2>/dev/null && return 0
     fi
   fi
   printf 'callmeter: missed: %s %s%s\n' "$event" "$1" "${session:+ $session}" >&2
   return 0
 }
 
+# say_unrunnable shows the person, on a SessionStart alone and once until a
+# run records again, that nothing is recorded: the binary that would say so
+# cannot run. The text is fixed; the marker is the binary's to remove.
+say_unrunnable() {
+  if [ "$event" = SessionStart ] && [ "${CALLMETER_ALARMS-}" != off ] && [ -n "$logs" ] && [ ! -e "$logs/alarm.binary-missing" ]; then
+    printf '%s\n' '{"systemMessage":"callmeter records nothing on this machine: its program could not run — run `callmeter doctor`"}'
+    { : >"$logs/alarm.binary-missing"; } 2>/dev/null || true
+  fi
+}
+
 fail() {
   if [ "$mode" = hook ]; then
     log_missed "$1"
+    say_unrunnable
     exit 0
   fi
   if [ "$mode" = doctor ]; then
@@ -190,6 +250,7 @@ fail() {
   printf 'callmeter: binary unavailable: %s\n' "$1" >&2
   if [ "$mode" = meter ]; then
     cat
+    log_missed "$1"
     exit 0
   fi
   exit 1

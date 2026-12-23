@@ -1,4 +1,4 @@
-package main
+package reconcile
 
 import (
 	"context"
@@ -16,6 +16,7 @@ import (
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/callmeter/cmdparse"
+	"github.com/rezzminator/callmeter/internal/outcome"
 )
 
 // scriptBodyParser is the cmdparse.Version that split cmdparse.StatusScriptBody
@@ -593,9 +594,9 @@ func terminatedEvent(f sFault) (event string, ok bool) {
 		return "", false
 	}
 	event, reason, found := strings.Cut(f.err, ": ")
-	return event, found && (strings.HasPrefix(reason, callmeter.TerminatedReason) ||
-		strings.HasPrefix(reason, callmeter.StoreUnavailableReason) || reason == callmeter.PanicReason ||
-		strings.HasPrefix(reason, callmeter.PanicReason+" ("))
+	return event, found && (strings.HasPrefix(reason, outcome.TerminatedReason) ||
+		strings.HasPrefix(reason, outcome.StoreUnavailableReason) || reason == outcome.PanicReason ||
+		strings.HasPrefix(reason, outcome.PanicReason+" ("))
 }
 
 // lostEnd reports whether f is a SessionEnd fault (the binary's `terminated`

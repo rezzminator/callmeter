@@ -6,22 +6,54 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ### Added
 
+- A `SessionStart` tells you, not the model, when nothing is recorded (the binary cannot run, or the store is full, unreadable, corrupt or newer) and when under 5 GB is free where the store lies: each once, and the end once. `CALLMETER_ALARMS=off` silences them.
+- A weekly self check, started detached by a `Stop` hook, one per machine at a time, at the lowest priority: `backfill`, `reconcile --sample 20`, `redact --check`. `callmeter selfcheck` runs it by hand, `CALLMETER_SELF_CHECK=off` keeps the hooks from starting it.
+- `callmeter reconcile --session ID | --sample N`: chats compared with their transcripts, each `equal`, `differs` or `unknowable`; a sample's counts are stored and open every report.
+- `callmeter redact --check`: reads the store's text columns and both logs for what must not be there and prints counts, never a value. Commands and paths are stored as typed, so an email address in one is not counted; in the store a secret starts a token and has 16 or more characters after its prefix.
+- A key or token typed in a shell command is stored as `'[cut]'`; `callmeter redact` rewrites the older rows, and `doctor`'s `redact-check` warning names it.
+- `callmeter redact` runs beside busy chats: it writes only the changed rows, in short transactions, instead of holding the write lock for the whole pass, prints the longest one, is finished by a second run when stopped, zeroes the bytes it removes and empties the write-ahead log.
+- `callmeter doctor` also checks the default log folder, free disk, file modes, the last event, lost events, the longest write, chats never recorded and the two self-check results; a check that could not look is `WARN`, never `ok`.
 - `/callmeter:weekly-limit [HOST ...]`, over the new report topic `weekly-limit`: per account, the usual weekly limit in API list dollars (median, range, weeks used and weeks left out with why), the running week with every reset, stall and rate change cut apart, its implied limit with the range whole percentages allow, the multiple of the usual limit, and the dollars left. Other machines named on the command, in `hosts` of `config.json` or in `CALLMETER_HOSTS` are asked over ssh, or read from a file `--export` wrote (`--from FILE`); a request two machines hold counts once. Everything that makes a figure read low is named, and the figure then says `at least`.
 - The topic counts the transcripts of config homes no hook covers (sandboxes, tests, headless runs), found by a bounded search and kept in the new tables `unhooked_requests` and `unhooked_files`; no other topic counts them. `unhooked_roots` or `CALLMETER_UNHOOKED_ROOTS` adds directories to the search.
 - `callmeter import-readings [FILE]` stores past usage-meter readings from JSON lines; a repeat adds nothing.
+- Every hook run, `meter` run and command ends in one counted outcome, a word and a cause, in the new table `run_counts`; a lost one also has a `faults` row with its operation, cause, sub-agent and call. A loss a full disk kept out of `missed.log` is still counted (`missed.count`).
+- The view `recording_loss`: per day the hook runs, the lost ones with their most frequent cause, the chats without cost and the last event.
+- Every report topic opens with what it looked at: the window, the hook runs, the last event, what was lost and why, the chats without cost; with `--json` the same facts are the fields `looked_at` and `looked`. A missing store, or a window it cannot answer for, is `could not look: {why}` and exit 1.
+- `callmeter trace {id} [--json]`: a chat, agent, call or request, by id or a prefix only it has: its stored rows, faults and log rows in time order, ids, sizes and outcomes, never a command's text.
+- `callmeter report recording [--since D] [--op O]`: what was lost and why: the runs by operation, outcome and cause, and the latest that did not end done, with the ids `trace` takes.
+- `CALLMETER_LOG_LEVEL` sets the lowest log level written (default `info`).
 - Prices for `claude-opus-5-6` and `claude-sonnet-5-6`: requests of these models that had no price get one in every topic.
+- What a sub-agent's last message opens with, as one word of a fixed list, in `agents.verdict` (never its text); the `agents` topic counts them per agent type.
+- Where a prompt came from in `events.origin` and `turns.origin` (`person`, `task`, `command`, `script`), and whether a chat is attended in `sessions.attended`; the `sessions` and `cost` topics average attended chats apart.
+- Two error classes, `refused: agent limit` and `MCP tool error`, in place of `error text not stored`.
+- A compaction no transcript recorded, inferred from a context that fell by half between two requests (`compactions.source = 'inferred'`), counted apart.
+- `callmeter backfill [--limit N] [--json]`: fills the columns of rows stored before them, in small writes; safe to run again.
 
 ### Changed
 
 - `callmeter meter` keeps the climb of a meter cleared before its reset time: a percentage below what the window had reached is stored once more per chat.
 - The `meter` topic gives a window whose meter was cleared one row per climb, pools the seats of one account into one row, takes resets within 10 minutes of each other as one window, and drops a reading an idle chat repeated late.
 - An option variable holding a bad value costs its own option alone; the other options keep theirs.
+- The store files are readable by their owner alone (600) and `CALLMETER_HOME` is 700; an existing store is tightened at its next open.
+- `callmeter.log` is gone: its rows are in `errors.jsonl` and `warnings.jsonl`. A lost event is an error row wherever one can be written (`missed.count` holds it on a disk that takes none), no row holds a home path, an address, a key or a quoted text, and a hook's error row no longer goes to stderr.
+- A chat whose transcript does not exist is one state on its session, not a fault and a log row per hook; once it has ended, its requests are marked `unknowable` instead of waiting forever.
 - Built with Go 1.27.5, modernc.org/sqlite 1.64.0 and mvdan.cc/sh 3.15.0.
+- The `waiting` topic counts a wait a prompt ended only when a person or a slash command sent it, and says how many prompts carry no origin; prompts stored before this release carry none.
+- A shell command is parsed into `command_parts` by the async hook that writes it; a report parses only what is left.
+- A report settles only the quiet chats in its own window or `--session`, starts none after 2 s and cuts the one in hand at 8 s. Chats left over are counted in the first line, with a note to run the topic again.
+- A report parses only the unparsed commands of its own window and chat, and a topic that reads no command parses none. The first report that reads commands after an upgrade parses the older calls in its window and can take minutes.
+- The note on text stored under older privacy rules comes from the last `callmeter redact --check` (its age and count) instead of a pass over every stored call at every report.
+- Topics answer faster on a large store: the pending-request note, the lookup of command parts and the transcript lookup of the `faults` topic.
 
 ### Fixed
 
+- A call the user rejected or interrupted has `is_interrupt = 1` whatever the hook payload said.
+- A sub-agent run still without a stop when its chat ends gets the time of its last request or call, marked `stop_source = 'chat_end'`.
+- A forked chat's `CLAUDE CODE USD` no longer holds what its parent had spent at the fork; where that is not known the row says `unknown (fork)` and stays out of the total; its `MODELS` cell follows the same rule.
 - `callmeter meter` passes a status line payload over 1 MiB on whole. When the next command of the pipe has already exited, it still stores the reading and exits 0.
-- A plugin log, `callmeter.log` or `missed.log` row written after an append cut short (a full disk) starts on its own line, so only the torn row is lost, not the next one too.
+- A usage-meter reading that finds the store busy is kept and stored by a later run.
+- A failed upkeep step before a report no longer turns the report's own exit into a failure.
+- A plugin log or `missed.log` row written after an append cut short (a full disk) starts on its own line, so only the torn row is lost, not the next one too.
 
 ## [0.8.2] — 2026-12-22
 

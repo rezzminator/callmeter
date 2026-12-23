@@ -113,6 +113,7 @@ func (r *replay) calls() map[string]*gymCall {
 func TestReplayVerify(t *testing.T) {
 	r := newReplay(t, "verify")
 	r.feedInOrder()
+	r.countedOnce(len(r.payloads))
 	// payload key -> events column, per event (0-schema.md § events).
 	named := map[string]map[string]string{
 		callmeter.EventSessionStart: {"source": "source"},
@@ -179,6 +180,7 @@ func TestReplayGym(t *testing.T) {
 			t.Parallel()
 			r := newReplay(t, "gym/"+session)
 			r.feedInOrder()
+			r.countedOnce(len(r.payloads))
 			calls := r.calls()
 			if n := r.lab.count("SELECT COUNT(*) FROM calls"); n != len(calls) {
 				t.Errorf("calls holds %d rows, want the %d tool calls of the payloads", n, len(calls))

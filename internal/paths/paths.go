@@ -67,16 +67,13 @@ func Config(home string) string { return filepath.Join(home, "config.json") }
 // {dir}/callmeter.
 const EnvPluginLogDir = "PLUGIN_LOG_DIR"
 
-// LogDir is the plugin log directory callmeter.log, missed.log and the level
+// LogDir is the plugin log directory missed.log and the level
 // files live in: $PLUGIN_LOG_DIR/callmeter, else
 // $HOME/.local/state/callmeter/logs; "" (logging off) when neither is set.
 // CALLMETER_HOME places the store, never the logs.
 func LogDir(getenv Getenv) string {
 	return pluginlog.Dir(getenv(EnvPluginLogDir), getenv("HOME"), "callmeter")
 }
-
-// Log is the JSON-lines log file in the plugin log directory dir; "" when dir is.
-func Log(dir string) string { return inDir(dir, "callmeter.log") }
 
 // Missed is the log the wrapper appends to when it could not run the binary,
 // in the plugin log directory dir; "" when dir is.

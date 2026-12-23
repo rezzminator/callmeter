@@ -57,9 +57,9 @@ func FuzzHookPayload(f *testing.F) {
 	unsettled := unsettledSubagentStop(f, probeLines, unsettledTranscript)
 	f.Add(unsettled)
 	files := callmeterFiles{
-		store:  filepath.Join(root, "callmeter.db"),
-		log:    filepath.Join(root, "callmeter.log"),
-		missed: filepath.Join(root, "missed.log"),
+		store: filepath.Join(root, "callmeter.db"),
+		logs:  root,
+		home:  root,
 	}
 	timing := clock.NewFake(time.Date(2026, 9, 23, 1, 30, 0, 0, time.UTC))
 	f.Fuzz(func(t *testing.T, payload []byte) {
@@ -69,8 +69,7 @@ func FuzzHookPayload(f *testing.F) {
 		}
 		saved := os.Stdout
 		os.Stdout = stdout
-		var stderr bytes.Buffer
-		code := runCallmeter(context.Background(), bytes.NewReader(payload), &stderr, files, timing,
+		code := runCallmeter(context.Background(), bytes.NewReader(payload), files, timing,
 			callmeterSeat{}, mapEnv(map[string]string{}))
 		os.Stdout = saved
 		info, statErr := stdout.Stat()
@@ -81,7 +80,7 @@ func FuzzHookPayload(f *testing.F) {
 			t.Fatalf("stat the stdout capture: %v", statErr)
 		}
 		if code != 0 {
-			t.Errorf("exit code %d, want 0 for any payload; stderr %q", code, stderr.String())
+			t.Errorf("exit code %d, want 0 for any payload", code)
 		}
 		if info.Size() != 0 {
 			t.Errorf("the hook wrote %d bytes to stdout, want none", info.Size())

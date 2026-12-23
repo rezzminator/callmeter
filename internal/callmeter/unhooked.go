@@ -49,6 +49,7 @@ type UnhookedSummary struct {
 	Homes      int      // unhooked homes found
 	Files      int      // transcripts read this time: new or grown since the last
 	Unreadable int      // transcripts, project directories or account files that could not be read
+	Closed     int      // directories the search for homes could not list
 	Partial    int      // transcripts read but for a line or more that did not decode
 	Stopped    bool     // the budget ran out before every directory was seen
 	Missing    []string // named roots that could not be opened
@@ -91,7 +92,7 @@ func homeAt(dir string, names map[string]bool) (configHome, bool) {
 
 // findHomes searches the roots level by level, never through a symlink, for
 // config homes; stopped tells whether the budget ended it early.
-func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, stopped bool, missing []string) {
+func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, stopped bool, missing []string, closed int) {
 	seen := map[string]bool{}
 	var level []string
 	add := func(root string) error {
@@ -114,14 +115,18 @@ func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, 
 		}
 	}
 	for _, root := range search.Roots {
-		_ = add(root) // a default root this host lacks
+		// A default root this host lacks is no loss; one not listed is.
+		if err := add(root); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			closed++
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, search.Budget)
 	defer cancel()
 	for depth := 0; depth <= unhookedDepth && len(level) > 0; depth++ {
 		type found struct {
-			home *configHome
-			next []string
+			home   *configHome
+			next   []string
+			closed bool
 		}
 		results := eachParallel(level, func(dir string) (out found) {
 			if ctx.Err() != nil {
@@ -129,7 +134,8 @@ func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, 
 			}
 			entries, err := os.ReadDir(dir)
 			if err != nil {
-				return out // another user's or a protected directory
+				out.closed = !errors.Is(err, fs.ErrNotExist) // another user's or a protected directory
+				return out
 			}
 			names := make(map[string]bool, len(entries))
 			for _, entry := range entries {
@@ -151,6 +157,9 @@ func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, 
 		}
 		level = nil
 		for _, result := range results {
+			if result.closed {
+				closed++
+			}
 			if result.home != nil {
 				homes = append(homes, *result.home)
 			}
@@ -165,7 +174,7 @@ func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, 
 			break
 		}
 	}
-	return homes, stopped, missing
+	return homes, stopped, missing, closed
 }
 
 // eachParallel runs fn over items on a few goroutines, results in item order.
@@ -207,8 +216,8 @@ func (s *Store) IngestUnhooked(ctx context.Context, search UnhookedSearch) (summ
 	if !s.complete {
 		return summary, fmt.Errorf("callmeter store %s: unhooked homes not read: the schema is incomplete", s.path)
 	}
-	homes, stopped, missing := findHomes(ctx, search)
-	summary.Stopped, summary.Missing = stopped, missing
+	homes, stopped, missing, closed := findHomes(ctx, search)
+	summary.Stopped, summary.Missing, summary.Closed = stopped, missing, closed
 	recorded := map[string]bool{} // projects directories of the seats the hooks recorded
 	seats, err := s.stringsOf(ctx, "SELECT DISTINCT seat_dir FROM requests WHERE seat_dir IS NOT NULL")
 	if err != nil {

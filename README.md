@@ -49,7 +49,7 @@ A long-running agent rarely runs out of ideas. It runs out of context: one `go t
 - **Find the waste worth fixing.** Files read again by the same agent, outputs just under Claude Code's 30,000-character Bash output limit, and call sequences that recur across agents, ranked by what they cost.
 - **Every sub-agent and every turn.** Token split, cache writes by TTL and cache hit rate per model and agent type; an agent woken again by `SendMessage` shows each of its turns.
 - **Private by construction.** One SQLite file on your machine, and callmeter sends nothing anywhere. Prompts, messages and file contents are never stored, only their byte counts.
-- **Gaps are counted, never hidden.** A hook that could not record becomes a fault the reports name, never a smaller number. callmeter never changes what the model sees: no hook output, no added context, no blocked call.
+- **Gaps are counted, never hidden.** A hook that could not record becomes a fault with its cause, and every run ends in one counted outcome, so a loss is never just a smaller number. callmeter never changes what the model sees: no hook output, no added context, no blocked call.
 
 ## 🚀 Quick start
 
@@ -78,7 +78,7 @@ Optional: to send no anonymous install count, set `CALLMETER_INSTALL_PING_OFFLIN
 <details>
 <summary>Run reports from a shell</summary>
 
-The plugin's binary is cached at `{CALLMETER_HOME}/bin/{version}/callmeter` (default `~/.local/state/callmeter/bin/{version}/callmeter`). Put it on your `PATH` and the same reports run as `callmeter report {topic}`; `--json` prints one object per report for scripts.
+The plugin's binary is cached at `{CALLMETER_HOME}/bin/{version}/callmeter` (default `~/.local/state/callmeter/bin/{version}/callmeter`). Put it on your `PATH` and the same reports run as `callmeter report {topic}`; `--json` prints one object per report for scripts. `callmeter trace {id}` prints one chat, agent, call or request: its rows, faults and log rows in time order, never a command's text.
 
 </details>
 
@@ -98,7 +98,7 @@ Point the plugin's wrapper at your build with `CALLMETER_BIN=/path/to/callmeter`
 ## 📊 Reports: token usage, context growth, files and commands
 
 ```text
-/callmeter:report {topic} [--since D] [--project P] [--agent-type T] [--session S] [--limit N] [--view V] [--json]
+/callmeter:report {topic} [--since D] [--project P] [--agent-type T] [--session S] [--limit N] [--view V] [--op O] [--json]
 ```
 
 | Topic | Answers |
@@ -125,6 +125,7 @@ Point the plugin's wrapper at your build with `CALLMETER_BIN=/path/to/callmeter`
 | `waiting` | time spent waiting on you: idle prompts and permission prompts, total, median and longest |
 | `cache` | prompt-cache hits, partial hits and misses per main chat and sub-agent and per cache TTL, with the cause the store proves (expired, compacted, model changed) |
 | `meter` | what a subscription's usage meters are worth in API list dollars: per account and reset window, the spend per 1 % and for the whole 100 %; needs `callmeter meter` in the status line command ([design](docs/design.md#the-usage-meters)) |
+| `recording` | what callmeter itself lost and why, per operation, with the ids `callmeter trace {id}` takes; `--op` narrows to one operation |
 | `weekly-limit` | the hidden weekly limit in API list dollars: per account the usual limit, the running week against it and what is left, over every machine you name; also as [`/callmeter:weekly-limit`](#-your-weekly-limit-in-dollars) |
 
 | Flag | Meaning |
@@ -135,7 +136,8 @@ Point the plugin's wrapper at your build with `CALLMETER_BIN=/path/to/callmeter`
 | `--session S` | one session |
 | `--limit N` | rows per table, default 25 |
 | `--view V` | `cost` only: `chat` (default), `agent` or `call` |
-| `--json` | one JSON object (`topic`, `store`, `title`, `columns`, `rows`, `notes`) instead of the text table |
+| `--op O` | `recording` only: one operation, such as `hook.Stop` |
+| `--json` | one JSON object (`topic`, `store`, `looked_at`, `looked`, `title`, `columns`, `rows`, `notes`) instead of the text table |
 
 The `tokens` report over the same scratch store:
 
@@ -189,13 +191,13 @@ A question no report answers (which sub-agent peaked highest, what a whole agent
 - `agents`: one row per sub-agent: type, parent call, first start, last stop, total tokens, tool uses, model.
 - `agent_turns`: one row per sub-agent turn, so an agent woken again by `SendMessage` shows every turn.
 - `turns`: one row per `Stop` and `SubagentStop`: effort, permission mode, background tasks, the size of the last message. A `Stop` rebuilt from the transcript after its hook was lost has these unknown.
-- `compactions`: one row per context compaction: trigger, context tokens before and after, tokens dropped so far, duration.
+- `compactions`: one row per context compaction (one no transcript recorded is inferred from a halved context and marked): trigger, context tokens before and after, tokens dropped so far, duration.
 - `session_costs`: one row per session: Claude Code's own latest cost snapshot (USD, API, retry, tool and wall time, cost per model).
 - `stop_hooks`, `stop_hook_runs`: one row per Stop-hook summary and per hook run in it: a derived name (the program's basename, else a short hash; never the command), the command's size, the duration (none for an async hook).
 - `turn_durations`: one row per turn: wall time, message count, background agents.
 - `events`: one row per lifecycle event: session start and end, prompts (their size only), slash-command expansions, instructions loaded, compactions, stop failures, permission requests, notifications, tasks.
 - `sessions`: one row per session: first and last activity, model, how it started and ended, cwd, seat, host, time zone.
-- `command_parts`: every simple command inside a Bash call, with the files it read or wrote, parsed at report time.
+- `command_parts`: every simple command inside a Bash call, with the files it read or wrote, parsed as the call is written.
 - `faults`: every event that could not be recorded and every command part that could not be parsed, by stage; a parse fault keeps the byte count of the parser's message, never its text.
 - `request_iterations`: one row per entry of a request's usage `iterations` other than the message itself, such as a fallback model's answer, with its own token counts.
 - `meter_readings`: one row per distinct usage-meter value the status line reported or an import brought.
@@ -206,7 +208,7 @@ A question no report answers (which sub-agent peaked highest, what a whole agent
 
 The store stays on your machine; callmeter sends nothing anywhere but two things: the one-time binary download and the anonymous [install count](#-install-count). `weekly-limit` brings usage in from the machines you name, over your own ssh: request ids, times, account ids, prices and meter readings, never a prompt, path or session id.
 
-No prompt, message or file content is ever stored: each becomes a `{name}_bytes` count. A tool input keeps its command with every heredoc body cut out, an unquoted body keeping only the `$(…)` and backquote substitutions the shell runs, then each `git commit` message (also under `sudo`, `env` and the like), every operand an `echo` or `printf` writes to a file, into `tee` or into a pipe that ends in a file, and every `<<<` here-string replaced by the one word `'[cut]'`, the bytes cut stored as `operand_bytes` (a command that cannot be cut safely keeps only its byte count), file paths, search patterns and read range; `content`, `old_string`, `new_string`, an edit's `edits`, an agent's `prompt` and a `description`, `query` or `target` are replaced by their byte length. Event details keep only their shape, numbers, booleans, a short list of enum-like keys (`type`, `status`, `source`, `model`, `file_path`, …; none of them inside an `mcp__` tool's `tool_input`) and the known labels of a stop failure's `error` and a session end's `reason`; every other string becomes its byte count. A failed call keeps only its exit code or an outcome label, and a parse fault only the size of the parser's message. Commit messages given as `git commit` operands, the text an `echo` or `printf` writes to a file, here-strings, patch lines, command output, heredoc bodies and error text are never stored. The rest of a command is stored as written, so text it carries in another form stays: a message assigned to a variable before the commit, a commit inside a `bash -c` or `ssh` script string, a word an `echo` prints to the terminal. `callmeter redact` rewrites rows already stored under these rules.
+No prompt, message or file content is ever stored: each becomes a `{name}_bytes` count. A tool input keeps its command with every heredoc body cut out, an unquoted body keeping only the `$(…)` and backquote substitutions the shell runs, then each `git commit` message (also under `sudo`, `env` and the like), every operand an `echo` or `printf` writes to a file, into `tee` or into a pipe that ends in a file, and every `<<<` here-string replaced by the one word `'[cut]'`, the bytes cut stored as `operand_bytes` (a command that cannot be cut safely keeps only its byte count), a key or token in it replaced by the same word, file paths, search patterns and read range. Commands and paths are otherwise stored as typed, email addresses included; `content`, `old_string`, `new_string`, an edit's `edits`, an agent's `prompt` and a `description`, `query` or `target` are replaced by their byte length. Event details keep only their shape, numbers, booleans, a short list of enum-like keys (`type`, `status`, `source`, `model`, `file_path`, …; none of them inside an `mcp__` tool's `tool_input`) and the known labels of a stop failure's `error` and a session end's `reason`; every other string becomes its byte count. A failed call keeps only its exit code or an outcome label, and a parse fault only the size of the parser's message. Commit messages given as `git commit` operands, the text an `echo` or `printf` writes to a file, here-strings, patch lines, command output, heredoc bodies and error text are never stored. The rest of a command is stored as written, so text it carries in another form stays: a message assigned to a variable before the commit, a commit inside a `bash -c` or `ssh` script string, a word an `echo` prints to the terminal. `callmeter redact` rewrites rows already stored under these rules, in short writes while chats go on, zeroing the bytes it removes (SQLite can keep an older copy in unused space of the file until a `VACUUM`).
 
 ## 🧠 How it works
 
@@ -224,10 +226,16 @@ flowchart LR
 
 - Every registered event runs the plugin's wrapper with `hook`. The wrapper finds the `callmeter` binary for this plugin version and `exec`s it with the hook's payload on stdin.
 - On the first `SessionStart` after install, the wrapper downloads the binary for your platform from the GitHub release of this version, checks it against the `SHA256SUMS` committed in the plugin, and caches it under `CALLMETER_HOME`. Every later run uses the cache.
-- The binary writes one short SQLite transaction per event and exits 0 on every path. A hook it could not serve is logged to `missed.log` with the writer's pid at the end of its reason (` (pid N)`) and counted as a fault on the next run, so a gap shows in the reports instead of a smaller number.
+- The binary writes one short SQLite transaction per event and exits 0 on every path. Every run ends in one counted outcome. A hook it could not serve is counted in `missed.count`, logged to `missed.log` with its cause and ids, and counted as a fault on the next run, so a gap shows in the reports instead of a smaller number.
 - Reports read the same store. By default nothing is ever pruned: the store keeps every row. When `config.json` sets `retention_days`, each report run first prunes rows older than that, archiving them to `archive.db`. Each run then fills missing sub-agent parent and type from metadata for live or quiet sessions before settling every session with no hook and no transcript write for an hour from its transcripts: calls left in flight, requests no hook wrote, a turn end whose `Stop` or `StopFailure` hook was lost.
 
 Every hook but `SessionStart`, `SessionEnd` and `StopFailure` is async: nothing waits for callmeter before a tool runs.
+
+### When something is wrong
+
+You are told at a chat's start, once, when callmeter records nothing on this machine or its disk has under 5 GB free, and once when that ends. `callmeter doctor` says what is healthy, what is not and what it could not look at.
+
+Once a week a finished turn starts a self check in the background: it fills old rows (`backfill`), compares 20 chats with their transcripts (`reconcile --sample 20`) and searches the store and logs for a secret or an email address, commands and paths excepted for the address (`redact --check`). Reports and `doctor` show the result.
 
 ## ⚙️ Configuration
 
@@ -238,6 +246,9 @@ Every hook but `SessionStart`, `SessionEnd` and `StopFailure` is async: nothing 
 | `CALLMETER_BIN` | an executable the wrapper runs instead of resolving one (development) |
 | `CALLMETER_RELEASE_BASE` | where the wrapper downloads binaries from; default `https://github.com/rezzminator/callmeter/releases/download` |
 | `CALLMETER_COST_LEDGER_DIR` | an absolute directory of cost-ledger files (`{session_id}.jsonl`, one line per model call with Claude Code's own price) that another tool writes; callmeter reads it as optional data, so calls no transcript records are counted and requests carry Claude Code's price. Unset (the default): no ledger is read |
+| `CALLMETER_LOG_LEVEL` | the lowest log level written: `debug`, `info` (the default), `warning` or `error` |
+| `CALLMETER_ALARMS` | `off` silences the two alarms a `SessionStart` shows you: nothing is recorded, or under 5 GB is free |
+| `CALLMETER_SELF_CHECK` | `off` keeps the hooks from starting the weekly self check |
 | `CALLMETER_RETENTION_DAYS` | the environment form of the `retention_days` setting below; takes precedence over `config.json` |
 | `CALLMETER_HOSTS`, `CALLMETER_UNHOOKED_ROOTS` | the environment forms of the `hosts` and `unhooked_roots` settings below, each a JSON array of strings |
 | `CALLMETER_E2E` | `1` enables the end-to-end tests (development) |
@@ -258,9 +269,9 @@ The variable beats `config.json`, which beats the default; unset or blank counts
 
 A `config.json` that cannot be read, is empty, is not one JSON object, names a key this version does not know or holds a value out of range stops the report with a line naming the file, before the store is touched: a misspelled key never silently keeps or drops rows. Only `callmeter report` reads it; the hooks never do, and never prune.
 
-Under `CALLMETER_HOME`: `callmeter.db` (the store), `config.json` (the optional settings), `archive.db` (rows a configured retention moved, or an earlier version's 30-day prune) and `bin/{version}/callmeter` (the cached binary).
+Under `CALLMETER_HOME`: `callmeter.db` (the store), `config.json` (the optional settings), `archive.db` (rows a configured retention moved, or an earlier version's 30-day prune) `heartbeat` (when a hook last recorded something), `checks/` (the self check's results) and `bin/{version}/callmeter` (the cached binary). The directory is readable by you alone (700), the store files too (600).
 
-Logs live in the plugin log directory, `$PLUGIN_LOG_DIR/callmeter` when that variable is set, else `~/.local/state/callmeter/logs`; with neither `PLUGIN_LOG_DIR` nor `HOME` there is none, and logging is off. In it: `callmeter.log` (one JSON line per failed hook step), `missed.log` (the hooks that could not be recorded, counted by the next run) and the level files `errors.jsonl`, `warnings.jsonl` and `info.jsonl`, written through the shared plugin log library. A level file past 20 MB moves aside to `.1` (five generations kept), with a `log-capped` warning; rows are bounded to 4096 bytes. Only an error reaches the screen: a failed hook step's error row is one stderr line, a warning or info row never is, and a failing log write is one stderr notice per failing streak; none of it changes the hook result.
+Logs live in the plugin log directory, `$PLUGIN_LOG_DIR/callmeter` when that variable is set, else `~/.local/state/callmeter/logs`; with neither `PLUGIN_LOG_DIR` nor `HOME` there is none, and logging is off. In it: `missed.log` and `missed.count` (the hooks that could not be recorded, counted by the next run), `readings.kept` (usage-meter readings a busy store did not take, stored by the next run) and the level files `errors.jsonl`, `warnings.jsonl`, `info.jsonl` and `debug.jsonl`. No row holds your home path, an email address, a key or any prompt, message or file content. A level file past 20 MB moves aside to `.1` (five generations kept), with a `log-capped` warning; rows are bounded to 4096 bytes. Nothing reaches the screen but an error row that could not be written and one notice per streak of failing log writes; neither changes the hook result.
 
 ## ❓ FAQ
 
@@ -281,7 +292,7 @@ No. The wrapper is POSIX sh, and binaries are released for macOS and Linux on am
 <details>
 <summary>What happens when a hook cannot run?</summary>
 
-The hook still exits 0 and the call goes on untouched. If the wrapper could not find or download the binary, it appends one line to `missed.log` in the plugin log directory; the next run turns it into a `binary` fault, and `/callmeter:report faults` shows it. If the hook binary is stopped by SIGTERM, SIGINT or SIGHUP before it recorded the event, it appends its own line there, which becomes a `terminated` fault beside the `binary` ones. Each missed reason is `{reason} (pid N)`, naming the wrapper's or binary's own pid; the tab-separated layout stays the same. Distinct writers' same-second lines remain distinct faults, while replaying identical bytes adds none. A failure inside the binary is a fault of its own stage. Gaps are counted, never hidden.
+The hook still exits 0 and the call goes on untouched. If the wrapper could not find or download the binary, it raises `missed.count` and appends one line to `missed.log` in the plugin log directory; the next run turns it into a `binary` fault, and `/callmeter:report faults` shows it. If the hook binary is stopped by SIGTERM, SIGINT or SIGHUP before it recorded the event, it appends its own line there, which becomes a `terminated` fault beside the `binary` ones. Each missed reason is `{reason} (pid N)`, naming the wrapper's or binary's own pid, and the line names the session, sub-agent and call. A line a full disk refused is still counted, as a loss without a name. Distinct writers' same-second lines remain distinct faults, while replaying identical bytes adds none. A failure inside the binary is a fault of its own stage. Gaps are counted, never hidden.
 
 </details>
 
@@ -302,10 +313,10 @@ internal/callmeter/       the store, with cmdparse/, callclass/, report/, comman
 internal/hookentry/       the hook entry and its captured payload fixtures
 internal/wrappertest/     tests of the sh wrapper
 internal/releasecheck/    tests of scripts/release-check.sh
-internal/…                clock, sqlitedb, runner, testjail, paths, config, faultlog, pluginlog
+internal/…                doctor, reconcile, selfcheck, clock, sqlitedb, runner, testjail, paths, config, outcome, pluginlog
 e2e/                      real Claude Code runs (CALLMETER_E2E=1)
 plugins/callmeter/        only what installs: manifest, hooks, wrapper, skills
-scripts/                  build-release.sh, release-check.sh, leak-check.sh, sanitize-capture.py, reconcile/
+scripts/                  build-release.sh, release-check.sh, leak-check.sh, alarm-drill.sh, sanitize-capture.py, reconcile/
 docs/                     design.md, testing.md
 ```
 

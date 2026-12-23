@@ -91,6 +91,13 @@ func Sessions(ctx context.Context, store *callmeter.Store, f Filter, nameOf Name
 	if t.Notes, err = topicNotes(ctx, store, f, n, false); err != nil {
 		return nil, err
 	}
+	perChat, err := attendanceNote(ctx, store, where, args)
+	if err != nil {
+		return nil, err
+	}
+	if perChat != "" {
+		t.Notes = append(t.Notes, perChat)
+	}
 	if beforeStart > 0 {
 		t.Notes = append(t.Notes, fmt.Sprintf("%d sessions ended before they started (START never): Claude Code sent a "+
 			"SessionEnd and no SessionStart, and nothing ran in them; exiting while a /clear still runs its "+
@@ -180,4 +187,38 @@ func zoneCell(name *string, offsetMinutes *int64) string {
 		sign, minutes = "-", -minutes
 	}
 	return fmt.Sprintf("UTC%s%02d:%02d", sign, minutes/60, minutes%60)
+}
+
+// attendanceNote averages calls and sub-agents per chat, the attended chats
+// apart from the rest.
+func attendanceNote(ctx context.Context, store *callmeter.Store, where string, args []any) (string, error) {
+	if !store.SchemaComplete() {
+		return "", nil
+	}
+	var chats, calls, agents [3]int64 // attended, unattended, unknown
+	err := query(ctx, store, "chats by attendance",
+		`SELECT COALESCE(1 - s.attended, 2), COUNT(*), COALESCE(SUM(c.n), 0), COALESCE(SUM(a.n), 0) FROM sessions s
+		LEFT JOIN (SELECT session_id, COUNT(*) AS n FROM calls GROUP BY session_id) c ON c.session_id = s.session_id
+		LEFT JOIN (SELECT session_id, COUNT(*) AS n FROM agents GROUP BY session_id) a ON a.session_id = s.session_id
+		WHERE `+where+` GROUP BY 1`, args,
+		func(r rowSource) error {
+			var kind int
+			var count, called, spawned int64
+			if err := r.Scan(&kind, &count, &called, &spawned); err != nil {
+				return err
+			}
+			chats[kind], calls[kind], agents[kind] = count, called, spawned
+			return nil
+		})
+	if err != nil || chats[0]+chats[1]+chats[2] == 0 {
+		return "", err
+	}
+	mean := func(total, count int64) string {
+		if count == 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%.1f", float64(total)/float64(count))
+	}
+	return fmt.Sprintf("per chat: %d attended (%s calls, %s sub-agents), %d unattended (%s calls, %s sub-agents), %d unknown (in neither average)",
+		chats[0], mean(calls[0], chats[0]), mean(agents[0], chats[0]), chats[1], mean(calls[1], chats[1]), mean(agents[1], chats[1]), chats[2]), nil
 }

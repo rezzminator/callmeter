@@ -216,6 +216,10 @@ func TestOpenFreshStoreIsEmptyAtCurrentVersion(t *testing.T) {
 	}
 }
 
+// missedCounters is the one table a prune leaves alone: it holds how far
+// missed.count was read, no row with an age.
+const missedCounters = "missed_counters"
+
 // storeColumns is the on-disk schema a new store gets: every table with its
 // columns, in order (docs/design.md § The store).
 var storeColumns = map[string]string{
@@ -225,22 +229,22 @@ var storeColumns = map[string]string{
 		"commit_branch,test_runner,source,config_dir,seat_dir,result_tokens,result_basis,result_write_micros",
 	"requests": "request_id,session_id,agent_id,prompt_id,ts,model,stop_reason,input_tokens,cache_read_tokens," +
 		"cache_creation_tokens,cache_creation_5m_tokens,cache_creation_1h_tokens,context_tokens,output_tokens," +
-		"calls,pending,source,config_dir,seat_dir,thinking_tokens,api_request_id,cost_usd_micros,cost_source,query_source,account_uuid",
+		"calls,pending,source,config_dir,seat_dir,thinking_tokens,api_request_id,cost_usd_micros,cost_source,query_source,account_uuid,unknowable",
 	"agents": "agent_id,session_id,agent_type,prompt_id,parent_tool_use_id,started,stopped,transcript_path," +
-		"total_tokens,tool_uses,model,source,config_dir,seat_dir",
+		"total_tokens,tool_uses,model,source,config_dir,seat_dir,verdict,stop_source",
 	"agent_turns": "agent_id,seq,session_id,agent_type,prompt_id,started,stopped,start_event_id,stop_event_id",
 	"turns": "event_id,event,session_id,agent_id,agent_type,prompt_id,ts,effort,permission_mode,background_tasks," +
-		"session_crons,last_assistant_message_bytes,stop_hook_active,seat_dir",
+		"session_crons,last_assistant_message_bytes,stop_hook_active,seat_dir,origin",
 	"events": "event_id,event,ts,session_id,agent_id,agent_type,prompt_id,effort,permission_mode,source,model," +
 		"reason,trigger,error_type,load_reason,memory_type,file_path,tool_name,command_name,task_id,prompt_bytes," +
-		"detail,seat_dir",
+		"detail,seat_dir,origin",
 	"sessions": "session_id,first_ts,last_ts,engine,model,start_source,end_reason,cwd,transcript_path,seat_dir," +
 		"config_dir,host,tz_name,tz_offset_minutes,cwd_ts,transcript_path_ts,seat_dir_ts,config_dir_ts,host_ts,tz_name_ts," +
-		"tz_offset_minutes_ts,ledger_offset",
+		"tz_offset_minutes_ts,ledger_offset,transcript_state,transcript_state_count,transcript_state_first_ts,transcript_state_last_ts,attended",
 	"command_parts": "tool_use_id,seq,lang,program,args,files,parse_status,conditional,parser",
-	"faults":        "fault_id,ts,session_id,tool_use_id,stage,error",
+	"faults":        "fault_id,ts,session_id,tool_use_id,stage,error,op,outcome,cause,agent_id",
 	"compactions": "entry_id,session_id,agent_id,ts,trigger,pre_tokens,post_tokens,cumulative_dropped_tokens,duration_ms," +
-		"seat_dir",
+		"seat_dir,source",
 	"session_costs":  "session_id,ts,started,cost_usd,api_ms,api_no_retry_ms,tool_ms,wall_ms,model_costs,seat_dir",
 	"stop_hooks":     "entry_id,session_id,agent_id,prompt_id,ts,hook_count,hook_errors,seat_dir",
 	"stop_hook_runs": "entry_id,seq,ts,name,command_bytes,duration_ms",
@@ -252,6 +256,8 @@ var storeColumns = map[string]string{
 	"unhooked_requests": "request_id,session_id,ts,model,input_tokens,cache_read_tokens,cache_creation_tokens," +
 		"cache_creation_5m_tokens,cache_creation_1h_tokens,output_tokens,account_uuid,home_dir,api_request_id",
 	"unhooked_files": "path,ts,size",
+	"run_counts":     "hour,op,outcome,cause,n,ms_sum,ms_max,hold_ms_max,first_ts,last_ts",
+	missedCounters:   "path,raised,read,unnamed",
 }
 
 // TestOpenFreshStoreCreatesTheVersionOneTables pins the on-disk schema a new
@@ -265,20 +271,20 @@ func TestOpenFreshStoreCreatesTheVersionOneTables(t *testing.T) {
 		}
 	}
 	gotTables := keys(t, store.DB(), "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-	if want := "agent_turns,agents,calls,command_parts,compactions,events,faults,meter_readings,request_iterations,requests,session_costs," +
+	if want := "agent_turns,agents,calls,command_parts,compactions,events,faults,meter_readings,missed_counters,request_iterations,requests,run_counts,session_costs," +
 		"sessions,stop_hook_runs,stop_hooks,turn_durations,turns,unhooked_files,unhooked_requests"; gotTables != want {
 		t.Errorf("tables = %s, want %s", gotTables, want)
 	}
 	gotIndexes := keys(t, store.DB(),
 		"SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-	wantIndexes := "calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
+	wantIndexes := "agents_session,calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
 		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,meter_readings_account_window,requests_account_ts,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
 		"turn_durations_session_ts,turns_session_ts,unhooked_requests_api_request_id"
 	if gotIndexes != wantIndexes {
 		t.Errorf("indexes = %s, want %s", gotIndexes, wantIndexes)
 	}
-	if got := keys(t, store.DB(), "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name"); got != "request_cache" {
-		t.Errorf("views = %s, want request_cache", got)
+	if got := keys(t, store.DB(), "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name"); got != "recording_loss,request_cache" {
+		t.Errorf("views = %s, want recording_loss,request_cache", got)
 	}
 	if got := keys(t, store.DB(), "SELECT CAST(user_version AS TEXT) FROM pragma_user_version"); got != "1" {
 		t.Errorf("user_version = %s, want 1", got)
@@ -643,6 +649,7 @@ func seedEveryTable(t *testing.T, store *Store, tag string, ts int64) {
 			"INSERT OR REPLACE INTO stop_hook_runs (entry_id, seq, ts, name) VALUES ('stop_%[1]s', 0, %[2]d, 'hook')",
 			"INSERT OR REPLACE INTO turn_durations (entry_id, session_id, ts) VALUES ('dur_%[1]s', 'sess_%[1]s', %[2]d)",
 			"INSERT OR REPLACE INTO unhooked_requests (request_id, ts) VALUES ('unh_%[1]s', %[2]d)",
+			"INSERT OR REPLACE INTO run_counts VALUES (%[2]d, 'hook.Stop %[1]s', 'done', 'stored', 1, 5, 5, 1, %[2]d, %[2]d)",
 			"INSERT OR REPLACE INTO unhooked_files (path, ts, size) VALUES ('/unh/%[1]s.jsonl', %[2]d, 1)",
 		} {
 			if _, err := tx.tx.ExecContext(ctx, fmt.Sprintf(statement, tag, ts)); err != nil {
@@ -714,6 +721,9 @@ func TestPruneArchivesEveryTableBeforeDeleting(t *testing.T) {
 	// The archive's tables are the store's, less the four text columns.
 	omitted := map[string]bool{"calls.input": true, "calls.error": true, "faults.error": true, "events.detail": true}
 	for table, columns := range storeColumns {
+		if table == missedCounters {
+			continue
+		}
 		var kept []string
 		for _, column := range strings.Split(columns, ",") {
 			if !omitted[table+"."+column] {
@@ -775,6 +785,7 @@ var seededRowsPerTable = map[string]int{
 	"calls": 1, "requests": 1, "turns": 1, "events": 3, "faults": 1, "agents": 1, "agent_turns": 1, "sessions": 1,
 	"command_parts": 1, "compactions": 1, "session_costs": 1, "stop_hooks": 1, "stop_hook_runs": 1, "turn_durations": 1,
 	"request_iterations": 1, "meter_readings": 1, "unhooked_requests": 1, "unhooked_files": 1,
+	"run_counts": 1,
 }
 
 // stopPruneBetweenPhases seeds an expired row into every table and runs a
@@ -882,7 +893,7 @@ func TestPruneLeavesAnExpiredRowTheArchiveLacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
 	}
-	if want := 18; int(removed) != want { // the 20 seeded rows less the call and its part
+	if want := 19; int(removed) != want { // the 21 seeded rows less the call and its part
 		t.Errorf("Prune removed %d rows, want %d", removed, want)
 	}
 	archive := openArchive(t, store)
@@ -1046,7 +1057,7 @@ func makeVersionOneStore(t *testing.T, path string) {
 	if err != nil {
 		t.Fatalf("OpenDB: %v", err)
 	}
-	for _, column := range []string{"thinking_tokens", "api_request_id", "cost_usd_micros", "cost_source", "query_source", "account_uuid"} {
+	for _, column := range []string{"thinking_tokens", "api_request_id", "cost_usd_micros", "cost_source", "query_source", "account_uuid", "unknowable"} {
 		if got := keys(t, old.DB(), "SELECT name FROM pragma_table_info('requests') WHERE name = '"+column+"'"); got != "" {
 			if index := map[string]string{"api_request_id": "requests_api_request_id", "account_uuid": "requests_account_ts"}[column]; index != "" {
 				if _, err := old.DB().Exec("DROP INDEX IF EXISTS " + index); err != nil {
@@ -1064,6 +1075,8 @@ func makeVersionOneStore(t *testing.T, path string) {
 		"DROP TABLE IF EXISTS meter_readings", "DROP TABLE IF EXISTS unhooked_requests", "DROP TABLE IF EXISTS unhooked_files",
 		"DROP VIEW IF EXISTS request_cache", "DROP TABLE IF EXISTS request_iterations", "DROP INDEX IF EXISTS requests_session_agent_ts",
 		"DROP INDEX IF EXISTS events_agent_ts", "DROP INDEX IF EXISTS faults_tool_use",
+		"DROP VIEW IF EXISTS recording_loss", "DROP TABLE IF EXISTS run_counts", "DROP TABLE IF EXISTS missed_counters",
+		"ALTER TABLE faults DROP COLUMN op", "ALTER TABLE faults DROP COLUMN outcome", "ALTER TABLE faults DROP COLUMN cause", "ALTER TABLE faults DROP COLUMN agent_id",
 		"INSERT INTO requests (request_id, session_id, ts, model, output_tokens) VALUES ('msg_old', 'sess_old', 5, 'm', 9)",
 	} {
 		if _, err := old.DB().Exec(statement); err != nil {
@@ -1090,7 +1103,7 @@ func TestOpenCompletesAVersionOneStore(t *testing.T) {
 	}
 	gotIndexes := keys(t, store.DB(),
 		"SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-	wantIndexes := "calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
+	wantIndexes := "agents_session,calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
 		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,meter_readings_account_window,requests_account_ts,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
 		"turn_durations_session_ts,turns_session_ts,unhooked_requests_api_request_id"
 	if gotIndexes != wantIndexes {
@@ -1205,6 +1218,7 @@ func TestPruneAddsMissingColumnsToAnOlderArchive(t *testing.T) {
 		"ALTER TABLE requests DROP COLUMN cost_source",
 		"ALTER TABLE requests DROP COLUMN query_source",
 		"ALTER TABLE requests DROP COLUMN account_uuid",
+		"ALTER TABLE requests DROP COLUMN unknowable",
 		"PRAGMA user_version=1",
 	} {
 		if _, err := older.Exec(statement); err != nil {
@@ -1308,7 +1322,7 @@ func TestPruneArchiveFailureDeletesNothing(t *testing.T) {
 			if !strings.Contains(err.Error(), "archive") {
 				t.Errorf("error %q does not name the archive", err)
 			}
-			for table := range storeColumns {
+			for table := range seededRowsPerTable {
 				if n := count(t, store, table); n == 0 {
 					t.Errorf("%s lost its rows although the archive failed", table)
 				}
@@ -1752,6 +1766,9 @@ func TestViewVersion(t *testing.T) {
 	}
 	// a changed view raises its `-- version N` and records its sum here
 	recorded := map[string]map[int]string{
+		"recording_loss": {
+			1: "e8edc5dc6fcfee88825eac0f3fd09dee4879b692a01cdea43fd9d165d3dc10c7",
+		},
 		"request_cache": {
 			1: "273afb523986dce2225859a17966c0f0c251f55f36fc23351d6120dfcc39fc6d",
 			2: "309aea2b360c4477613517c4e155802a9333703112d22803de4c4470eca3bd89",
@@ -1897,7 +1914,7 @@ func TestAddFaultOnceKeepsOneRowPerSessionStageAndError(t *testing.T) {
 	}
 	// Redact stores a parse fault's text as its size only; the same lasting
 	// error is still the row already there.
-	if _, err := store.Redact(ctx); err != nil {
+	if _, err := (&Backfiller{Store: store}).Redact(ctx); err != nil {
 		t.Fatal(err)
 	}
 	add(once)
@@ -1920,5 +1937,125 @@ func TestAddFaultOnceKeepsOneRowPerSessionStageAndError(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(plan, "\n"), "USING INDEX faults_session_stage") && !strings.Contains(strings.Join(plan, "\n"), "USING COVERING INDEX faults_session_stage") {
 		t.Errorf("the repeat check plan = %v, want a search of faults_session_stage, not a scan of the table", plan)
+	}
+}
+
+// TestRecordingLossCountsEachDay: the view gives, per UTC day, the runs and the
+// losses run_counts holds, the losses of the days before it from their fault
+// rows, the commonest cause, and the chats whose requests all lack tokens.
+func TestRecordingLossCountsEachDay(t *testing.T) {
+	store := openTestStore(t)
+	for _, statement := range []string{
+		// 2026-09-01: before counting began.
+		"INSERT INTO faults (ts, stage, error) VALUES (1788220800000, 'binary', 'Stop: x'), (1788220801000, 'terminated', 'Stop: y'), (1788220802000, 'binary', 'Stop: z'), (1788220803000, 'parse', 'no loss')",
+		// 2026-09-02: counted; its fault rows name their op and are not counted twice.
+		"INSERT INTO run_counts VALUES (1788307200000, 'hook.Stop', 'done', 'stored', 7, 0, 0, 0, 1788307200000, 1788307209000)",
+		"INSERT INTO run_counts VALUES (1788307200000, 'hook.Stop', 'failed', 'store-busy', 2, 0, 0, 0, 1788307200000, 1788307201000)",
+		"INSERT INTO run_counts VALUES (1788310800000, 'hook.Stop', 'cut', 'signal', 1, 0, 0, 0, 1788310800000, 1788310800000)",
+		"INSERT INTO run_counts VALUES (1788310800000, 'hook.Stop', 'lost', 'recovered', 1, 0, 0, 0, 1788310800000, 1788310800000)",
+		"INSERT INTO faults (ts, stage, error, op, outcome, cause) VALUES (1788307200000, 'terminated', 'Stop: terminated by store busy', 'hook.Stop', 'failed', 'store-busy')",
+		"INSERT INTO sessions (session_id, first_ts) VALUES ('none', 1788307200000), ('some', 1788307200000), ('no-request', 1788307200000)",
+		"INSERT INTO requests (request_id, session_id, pending) VALUES ('a', 'none', 1), ('b', 'some', 1), ('c', 'some', 0)",
+	} {
+		if _, err := store.DB().Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	got := keys(t, store.DB(), `SELECT day || ' runs ' || COALESCE(runs, '-') || ' failed ' || failed || ' cut ' || cut || ' lost ' || lost
+		|| ' ' || COALESCE(cause, '-') || ' chats ' || chats_without_cost || ' last ' || COALESCE(last_ts, '-') FROM recording_loss ORDER BY day`)
+	want := "2026-09-01 runs - failed 3 cut 0 lost 0 binary-missing chats 0 last 1788220802000," +
+		"2026-09-02 runs 11 failed 2 cut 1 lost 1 store-busy chats 1 last 1788310800000"
+	if got != want {
+		t.Errorf("recording_loss = %s\nwant %s", got, want)
+	}
+}
+
+// TestTranscriptStateIsOneStatePerChat: what the runs of a chat found of its
+// transcript is one state with a count and times; the requests of an ended chat
+// without one are unknowable, a live chat's stay pending, and a transcript that
+// turns up reopens them.
+func TestAnInferredCompactionGivesWayOnceItNoLongerStands(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	infer := func(marks TranscriptMarks, want string) {
+		t.Helper()
+		if err := store.Batch(ctx, func(tx *Tx) error {
+			if err := tx.PutMarks(ctx, "s", "", "", 0, marks); err != nil {
+				return err
+			}
+			_, err := tx.InferCompactions(ctx, "s", "", "", -1)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := keys(t, store.DB(), "SELECT entry_id FROM compactions ORDER BY entry_id"); got != want {
+			t.Errorf("compactions = %q, want %q", got, want)
+		}
+	}
+	request := func(query string) {
+		t.Helper()
+		if _, err := store.DB().Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request(`INSERT INTO requests (request_id, session_id, ts, context_tokens, pending) VALUES
+		('a', 's', 1, 1000, 0), ('b', 's', 2, 400, 1), ('c', 's', 3, 400, 0), ('d', 's', 4, 100, 0)`)
+	infer(TranscriptMarks{}, "inferred:c,inferred:d")
+	// A request settled since is the one that halved the context.
+	request("UPDATE requests SET pending = 0 WHERE request_id = 'b'")
+	infer(TranscriptMarks{}, "inferred:b,inferred:d")
+	// The compaction's own record lands, at the SessionEnd that infers nothing.
+	if err := store.Batch(ctx, func(tx *Tx) error {
+		return tx.PutMarks(ctx, "s", "", "", 0, TranscriptMarks{Compactions: []Compaction{{EntryID: "real", TS: 4}}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := keys(t, store.DB(), "SELECT entry_id FROM compactions ORDER BY entry_id"), "inferred:b,real"; got != want {
+		t.Errorf("compactions = %q, want %q", got, want)
+	}
+}
+
+func TestTranscriptStateIsOneStatePerChat(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	observe := func(state string, ts int64, end string) {
+		t.Helper()
+		if err := store.Batch(ctx, func(tx *Tx) error {
+			if err := tx.ObserveTranscript(ctx, "s", state, ts); err != nil {
+				return err
+			}
+			if end != "" {
+				if _, err := tx.ExecContext(ctx, "UPDATE sessions SET end_reason = ?", end); err != nil {
+					return err
+				}
+			}
+			_, err := tx.MarkUnknowable(ctx, "s", false)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.DB().Exec("INSERT INTO sessions (session_id) VALUES ('s'); INSERT INTO requests (request_id, session_id, pending) VALUES ('p', 's', 1), ('q', 's', 0)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		state string
+		ts    int64
+		end   string
+		want  string
+	}{
+		{TranscriptStateAbsent, 20, "", "absent 1 20-20 p- q-"},
+		{TranscriptStateAbsent, 10, "", "absent 2 10-20 p- q-"},
+		{TranscriptStateAbsent, 30, "other", "absent 3 10-30 p1 q-"},
+		{TranscriptStateRead, 40, "", "read 1 40-40 p- q-"},
+		// seen before the read, committed after it
+		{TranscriptStateAbsent, 35, "", "read 1 40-40 p- q-"},
+	} {
+		observe(step.state, step.ts, step.end)
+		got := keys(t, store.DB(), `SELECT transcript_state || ' ' || transcript_state_count || ' ' || transcript_state_first_ts || '-' || transcript_state_last_ts ||
+			(SELECT group_concat(' ' || request_id || COALESCE(unknowable, '-'), '') FROM requests) FROM sessions`)
+		if got != step.want {
+			t.Errorf("after %s at %d: %s, want %s", step.state, step.ts, got, step.want)
+		}
 	}
 }

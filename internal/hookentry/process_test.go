@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql/driver"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,8 +23,9 @@ import (
 	"modernc.org/sqlite"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
-	"github.com/rezzminator/callmeter/internal/faultlog"
+	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 	"github.com/rezzminator/callmeter/internal/runner"
 	"github.com/rezzminator/callmeter/internal/sqlitedb"
 )
@@ -142,10 +142,10 @@ func TestProcessConcurrentHooks(t *testing.T) {
 	gaveUp, gaveUpTurns := 0, 0
 	for _, event := range shortWait {
 		n := lab.count("SELECT COUNT(*) FROM faults WHERE stage = 'terminated' AND error LIKE ?",
-			fmt.Sprint(event)+": "+callmeter.TerminatedByStoreBusy+"%")
+			fmt.Sprint(event)+": "+outcome.TerminatedByStoreBusy+"%")
 		for _, line := range strings.Split(string(missed), "\n") {
 			if fields := strings.Split(line, "\t"); len(fields) >= 3 && fields[1] == event &&
-				strings.HasPrefix(fields[2], callmeter.TerminatedByStoreBusy) {
+				strings.HasPrefix(fields[2], outcome.TerminatedByStoreBusy) {
 				n++
 			}
 		}
@@ -266,8 +266,8 @@ func TestProcessConcurrentCountsLeaveOutATurnEndRebuiltBeforeItsPrompt(t *testin
 }
 
 // missedLine is one line the binary appends to missed.log under a signal, its
-// session field present when the payload decoded with a session id.
-var missedLine = regexp.MustCompile(`^(\d+)\t(\S+)\tterminated by (SIG[A-Z]+) \(pid ([1-9][0-9]*)\)(?:\t([A-Za-z0-9._-]+))?\n$`)
+// session, agent and call empty when the payload named none.
+var missedLine = regexp.MustCompile(`^\+(\d+)\t(\S+)\tterminated by (SIG[A-Z]+) \(pid ([1-9][0-9]*)\)\t([A-Za-z0-9._-]*)\t([A-Za-z0-9._-]*)\t([A-Za-z0-9._-]*)\n$`)
 
 // signalScene is one hermetic run of the built binary: its own CALLMETER_HOME,
 // seat and the gym/S2 session's transcripts.
@@ -275,7 +275,7 @@ type signalScene struct {
 	lab    *callmeterLab
 	binary string
 	home   string // CALLMETER_HOME
-	logs   string // the plugin log directory: callmeter.log, missed.log
+	logs   string // the plugin log directory
 	env    []string
 }
 
@@ -291,8 +291,7 @@ func newSignalScene(t *testing.T, binary string) *signalScene {
 	home := filepath.Join(lab.root, "callmeter-home")
 	logs := lab.logs()
 	lab.storePath = paths.Store(home)
-	lab.missed = paths.Missed(logs)
-	lab.logPath = paths.Log(logs)
+	lab.logDir = logs
 	return &signalScene{
 		lab: lab, binary: binary, home: home, logs: logs,
 		env: append(os.Environ(),
@@ -569,14 +568,8 @@ func TestProcessSignalledHook(t *testing.T) {
 		proc := scene.startReading(t, exec.Command(scene.binary, "hook"))
 		proc.signal(t, syscall.SIGTERM)
 		wantQuietExit(t, proc)
-		logged, err := os.ReadFile(paths.Log(scene.logs))
-		if err != nil {
-			t.Fatalf("read callmeter.log: %v", err)
-		}
-		for name, text := range map[string]string{"stderr": proc.stderr.String(), "callmeter.log": string(logged)} {
-			if !strings.Contains(text, "missed.log") || !strings.Contains(text, callmeter.StageTerminated) {
-				t.Errorf("%s = %q, want the failed append to missed.log said", name, text)
-			}
+		if rows := rowsOf(t, scene.logs, "errors.jsonl", "append-missed"); len(rows) != 1 || !strings.Contains(fmt.Sprint(rows[0]["msg"]), "missed.log") {
+			t.Errorf("append-missed rows = %v, want the failed append said once", rows)
 		}
 	})
 
@@ -591,8 +584,8 @@ func TestProcessSignalledHook(t *testing.T) {
 		proc := scene.startReading(t, exec.Command(scene.binary, "hook"))
 		proc.signal(t, syscall.SIGTERM)
 		wantQuietExit(t, proc)
-		if !strings.Contains(proc.stderr.String(), "missed.log") {
-			t.Errorf("stderr = %q, want the failed append to missed.log said", proc.stderr)
+		if !strings.Contains(proc.stderr.String(), "\ncallmeter: append-missed: ") {
+			t.Errorf("stderr = %q, want the outcome not written down said", proc.stderr)
 		}
 	})
 }
@@ -608,7 +601,14 @@ func (lab *callmeterLab) terminate(state *terminationState, sig os.Signal, stder
 func (lab *callmeterLab) terminateWithExit(state *terminationState, sig os.Signal, stderr io.Writer, exit func(int)) {
 	signals := make(chan os.Signal, 1)
 	signals <- sig
-	go terminateOnSignal(signals, nil, state, lab.missed, faultlog.Sink{Log: lab.logPath, Levels: filepath.Dir(lab.logPath)}, stderr, exit)
+	go terminateOnSignal(lab.logged(stderr), signals, nil, state, exit)
+}
+
+// state is a run opened as Callmeter opens it, its log's screen stderr.
+func (lab *callmeterLab) state(stderr io.Writer) *terminationState {
+	files := lab.files()
+	return &terminationState{run: outcome.Start(lab.logged(stderr), outcome.UnknownHook, outcome.IDs{},
+		outcome.Files{Home: files.home, Logs: files.logs})}
 }
 
 // await returns the handler's exit code, failing when it does not exit.
@@ -622,7 +622,7 @@ func await(t *testing.T, codes <-chan int) int {
 func (lab *callmeterLab) feedWithState(state *terminationState, payload string) int {
 	shared := filepath.Join(lab.home, ".claude")
 	var stderr bytes.Buffer
-	return runCallmeter(withTerminationState(context.Background(), state), strings.NewReader(payload), &stderr,
+	return runCallmeter(withTerminationState(lab.logged(&stderr), state), strings.NewReader(payload),
 		lab.files(), lab.clock, callmeterSeat{dir: lab.seatDir, configDir: &shared}, mapEnv(lab.env))
 }
 
@@ -647,7 +647,7 @@ func TestTerminationAfterRecordingWritesNoLine(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			state := &terminationState{}
+			state := lab.state(io.Discard)
 			if code := lab.feedWithState(state, run.payload); code != 0 {
 				t.Fatalf("run exit code = %d, want 0", code)
 			}
@@ -674,18 +674,20 @@ func TestTerminationAfterRecordingWritesNoLine(t *testing.T) {
 func TestTerminationBeforeRecordingWritesTheLine(t *testing.T) {
 	pid := fmt.Sprintf(" (pid %d)", os.Getpid())
 	for name, run := range map[string]struct{ event, session, want string }{
-		"decoded":                       {"Stop", "", "\tStop\tterminated by SIGINT" + pid + "\n"},
-		"a SessionEnd with its session": {"SessionEnd", "sess_1.b-2", "\tSessionEnd\tterminated by SIGINT" + pid + "\tsess_1.b-2\n"},
-		"a session with a tab":          {"SessionEnd", "sess\t1", "\tSessionEnd\tterminated by SIGINT" + pid + "\n"},
-		"not decoded":                   {"", "", "\tunknown\tterminated by SIGINT" + pid + "\n"},
-		"a name with a tab":             {"Pre\tToolUse", "sess-1", "\tunknown\tterminated by SIGINT" + pid + "\tsess-1\n"},
-		"a name with a line feed":       {"Pre\nToolUse", "", "\tunknown\tterminated by SIGINT" + pid + "\n"},
+		"decoded":                       {"Stop", "", "\tStop\tterminated by SIGINT" + pid + "\t\t\t\n"},
+		"a SessionEnd with its session": {"SessionEnd", "sess_1.b-2", "\tSessionEnd\tterminated by SIGINT" + pid + "\tsess_1.b-2\t\t\n"},
+		"a session with a tab":          {"SessionEnd", "sess\t1", "\tSessionEnd\tterminated by SIGINT" + pid + "\t\t\t\n"},
+		"not decoded":                   {"", "", "\tunknown\tterminated by SIGINT" + pid + "\t\t\t\n"},
+		"a name with a tab":             {"Pre\tToolUse", "sess-1", "\tunknown\tterminated by SIGINT" + pid + "\tsess-1\t\t\n"},
+		"a name with a line feed":       {"Pre\nToolUse", "", "\tunknown\tterminated by SIGINT" + pid + "\t\t\t\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			scene := newSignalScene(t, "")
-			state := &terminationState{}
-			state.setPayload(run.event, run.session)
 			var stderr bytes.Buffer
+			state := scene.lab.state(&stderr)
+			if run.event != "" {
+				state.run.Name(outcome.OpOf(run.event), outcome.IDs{Session: run.session}, pluginlog.From(scene.lab.logged(&stderr)))
+			}
 			if code := await(t, scene.lab.terminate(state, syscall.SIGINT, &stderr)); code != 0 {
 				t.Errorf("handler exit code = %d, want 0", code)
 			}
@@ -710,7 +712,7 @@ func TestTerminationBeforeRecordingWritesTheLine(t *testing.T) {
 			t.Fatalf("write %s: %v", parent, err)
 		}
 		lab.storePath = filepath.Join(parent, "callmeter.db")
-		state := &terminationState{}
+		state := lab.state(io.Discard)
 		if code := lab.feedWithState(state, scene.payload(t, "PreToolUse")); code != 0 {
 			t.Fatalf("run exit code = %d, want 0", code)
 		}
@@ -718,9 +720,10 @@ func TestTerminationBeforeRecordingWritesTheLine(t *testing.T) {
 		if code := await(t, lab.terminate(state, syscall.SIGHUP, &stderr)); code != 0 {
 			t.Errorf("handler exit code = %d, want 0", code)
 		}
-		session, _ := payloadField(t, scene.payload(t, "PreToolUse"), "session_id").(string)
-		want := regexp.MustCompile(`^\d+\tPreToolUse\t` + regexp.QuoteMeta(fmt.Sprintf("%s%s (pid %d)", callmeter.StoreUnavailableReason, callmeter.StoreClassOpen, os.Getpid())) +
-			`\t` + regexp.QuoteMeta(session) + `\n$`)
+		payload := scene.payload(t, "PreToolUse")
+		session, _ := payloadField(t, payload, "session_id").(string)
+		call, _ := payloadField(t, payload, "tool_use_id").(string)
+		want := missedPattern("PreToolUse", outcome.StoreUnavailableReason+callmeter.StoreClassOpen, session, "", call)
 		if got := scene.missedLines(t); session == "" || !want.MatchString(got) {
 			t.Errorf("missed.log = %q, want the run's own line matching %s and none from the signal: that line accounts for the event", got, want)
 		}
@@ -732,37 +735,41 @@ type panicSignal struct{}
 func (panicSignal) Signal()        {}
 func (panicSignal) String() string { panic("boom") }
 
-func TestSignalHandlerPanicKeepsTheAccountedRule(t *testing.T) {
+func TestSignalHandlerPanicKeepsTheCountedRule(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		sig         os.Signal
-		accounted   bool
+		counted     bool
 		panicAtExit bool
 		unwritable  bool
 		undecoded   bool
 		wantReason  string
 	}{
-		{name: "before its line", sig: panicSignal{}, wantReason: callmeter.PanicReason},
-		{name: "before payload decoded", sig: panicSignal{}, undecoded: true, wantReason: callmeter.PanicReason},
+		{name: "before its line", sig: panicSignal{}, wantReason: outcome.PanicReason},
+		{name: "before payload decoded", sig: panicSignal{}, undecoded: true, wantReason: outcome.PanicReason},
 		{name: "unwritable missed log", sig: panicSignal{}, unwritable: true},
-		{name: "after its line", sig: syscall.SIGTERM, panicAtExit: true, wantReason: callmeter.TerminatedReason + "SIGTERM"},
-		{name: "accounted", sig: syscall.SIGTERM, accounted: true, panicAtExit: true},
+		{name: "after its line", sig: syscall.SIGTERM, panicAtExit: true, wantReason: outcome.TerminatedReason + "SIGTERM"},
+		{name: "counted", sig: syscall.SIGTERM, counted: true, panicAtExit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lab := newCallmeterLab(t)
-			state := &terminationState{accounted: tc.accounted}
+			var stderr bytes.Buffer
+			state := lab.state(&stderr)
 			event, session := "SessionEnd", cmSessionB
 			if tc.undecoded {
 				event, session = "unknown", ""
 			} else {
-				state.setPayload(event, session)
+				log := pluginlog.From(lab.logged(&stderr)).Bind(session)
+				state.run.Name(outcome.OpOf(event), outcome.IDs{Session: session}, log)
+			}
+			if tc.counted {
+				state.run.Kept()
 			}
 			if tc.unwritable {
-				if err := os.MkdirAll(lab.missed, 0o755); err != nil {
+				if err := os.MkdirAll(lab.missed(), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
-			var stderr bytes.Buffer
 			codes := make(chan int, 1)
 			calls := 0
 			lab.terminateWithExit(state, tc.sig, &stderr, func(code int) {
@@ -779,13 +786,9 @@ func TestSignalHandlerPanicKeepsTheAccountedRule(t *testing.T) {
 			if code := await(t, codes); code != 0 {
 				t.Errorf("handler exit code = %d, want 0", code)
 			}
-			missed, err := os.ReadFile(lab.missed)
+			missed, err := os.ReadFile(lab.missed())
 			if tc.wantReason != "" {
-				line := fmt.Sprintf("\t%s\t%s (pid %d)", event, tc.wantReason, os.Getpid())
-				if session != "" {
-					line += "\t" + session
-				}
-				want := regexp.MustCompile(`^\d+` + regexp.QuoteMeta(line+"\n") + `$`)
+				want := missedPattern(event, tc.wantReason, session, "", "")
 				if err != nil || !want.Match(missed) {
 					t.Errorf("missed.log has %d bytes (%v), want exactly one line for %s", len(missed), err, tc.wantReason)
 				}
@@ -796,41 +799,17 @@ func TestSignalHandlerPanicKeepsTheAccountedRule(t *testing.T) {
 			} else if !errors.Is(err, os.ErrNotExist) && (err != nil || len(missed) != 0) {
 				t.Errorf("accounted panic left %d bytes in missed.log (%v)", len(missed), err)
 			}
-			prefix := fmt.Sprintf("callmeter: terminated: session %q call %q: ", session, "")
-			wantFailures := 1
-			if tc.unwritable {
-				wantFailures++
-				if !strings.Contains(stderr.String(), prefix+"open "+lab.missed+":") {
-					t.Error("stderr does not name the missed append failure")
-				}
+			if stderr.Len() != 0 {
+				t.Errorf("stderr = %q, want nothing beside the rows", stderr.String())
 			}
-			if strings.Count(stderr.String(), prefix) != wantFailures ||
-				!strings.Contains(stderr.String(), prefix+"signal handler panicked: boom\ngoroutine ") {
-				t.Error("stderr does not hold the expected terminated failures and panic stack")
+			rows := rowsOf(t, lab.logDir, "errors.jsonl", "hook-panic")
+			if len(rows) != 1 || rows[0]["msg"] != "hook panic: boom" ||
+				!strings.HasPrefix(fmt.Sprint(rows[0]["detail"].(map[string]any)["stack"]), "goroutine ") {
+				t.Errorf("hook-panic rows = %v, want one with the value and its stack", rows)
 			}
-			logged, err := os.ReadFile(lab.logPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
-			if len(lines) != wantFailures {
-				t.Fatalf("log has %d lines, want %d", len(lines), wantFailures)
-			}
-			for i, line := range lines {
-				var record map[string]string
-				if err := json.Unmarshal([]byte(line), &record); err != nil {
-					t.Fatal(err)
-				}
-				if record["step"] != callmeter.StageTerminated || record["session"] != session || record["target"] != "" {
-					t.Error("log failure does not name the terminated stage and session")
-				}
-				if i == len(lines)-1 {
-					if !strings.HasPrefix(record["err"], "signal handler panicked: boom\ngoroutine ") {
-						t.Error("log panic lacks the value and stack")
-					}
-				} else if !strings.HasPrefix(record["err"], "open "+lab.missed+":") {
-					t.Error("log does not name the missed append failure")
-				}
+			rows = rowsOf(t, lab.logDir, "errors.jsonl", "append-missed")
+			if tc.unwritable != (len(rows) == 1 && rows[0]["session"] == session) || (!tc.unwritable && len(rows) != 0) {
+				t.Errorf("append-missed rows = %v, unwritable %t: want one naming the chat only then", rows, tc.unwritable)
 			}
 		})
 	}
@@ -863,7 +842,7 @@ func TestTerminationWaitsOutAnInFlightCommit(t *testing.T) {
 			stall := &batchStall{entered: make(chan struct{}), release: make(chan struct{})}
 			currentStall.Store(stall)
 			defer currentStall.Store(nil)
-			state := &terminationState{}
+			state := lab.state(io.Discard)
 			ran := make(chan int, 1)
 			go func() { ran <- lab.feedWithState(state, payload) }()
 			<-stall.entered
@@ -960,7 +939,7 @@ func TestProcessStoreBusySessionEndLeavesAMissedLine(t *testing.T) {
 			// (storeWait, held inside the hook's timeout by its own test).
 			proc := scene.start(t, end)
 			wantQuietExit(t, proc)
-			want := regexp.MustCompile(`^\d+\tSessionEnd\t` + regexp.QuoteMeta(fmt.Sprintf("terminated by store busy (pid %d)", proc.cmd.Process.Pid)) + `\t` + regexp.QuoteMeta(session) + `\n$`)
+			want := regexp.MustCompile(`^\+\d+\tSessionEnd\t` + regexp.QuoteMeta(fmt.Sprintf("terminated by store busy (pid %d)", proc.cmd.Process.Pid)) + `\t` + regexp.QuoteMeta(session) + `\t\t\n$`)
 			if got := scene.missedLines(t); !want.MatchString(got) {
 				t.Errorf("missed.log = %q, want one line matching %s", got, want)
 			}
@@ -984,34 +963,10 @@ func TestProcessStoreBusySessionEndLeavesAMissedLine(t *testing.T) {
 	}
 }
 
-// levelRows reads the rows of one plugin level file under dir, nil when the
-// file does not exist.
-func levelRows(t *testing.T, dir, file string) []map[string]any {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(dir, "callmeter", file))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		t.Fatalf("read %s: %v", file, err)
-	}
-	var rows []map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		var row map[string]any
-		if err := json.Unmarshal([]byte(line), &row); err != nil {
-			t.Fatalf("%s row %q: %v", file, line, err)
-		}
-		rows = append(rows, row)
-	}
-	return rows
-}
-
-// TestProcessStoreBusyGiveUpLogLevelFollowsTheMissedLine: a hook that gives up
-// on a locked store logs `store-busy-gave-up` as a warning saying its
-// unrecorded event is counted as a terminated fault when its missed.log line
-// landed, since that line makes the gap show in the reports; when the line
-// could not be appended the loss is not counted and the row stays an error.
-func TestProcessStoreBusyGiveUpLogLevelFollowsTheMissedLine(t *testing.T) {
+// TestProcessStoreBusyGiveUpIsAnError: a hook that gives up on a locked store
+// lost its event: one store-busy-gave-up error row, and, when its missed.log
+// line cannot be appended, one more saying the loss went uncounted.
+func TestProcessStoreBusyGiveUpIsAnError(t *testing.T) {
 	ctx := t.Context()
 	binary := filepath.Join(t.TempDir(), "callmeter")
 	buildCallmeter(ctx, t, binary)
@@ -1019,13 +974,11 @@ func TestProcessStoreBusyGiveUpLogLevelFollowsTheMissedLine(t *testing.T) {
 	for _, queued := range []bool{true, false} {
 		t.Run(fmt.Sprintf("queued=%t", queued), func(t *testing.T) {
 			scene := newSignalScene(t, binary)
-			levels := filepath.Join(scene.lab.root, "levels")
-			scene.env = append(scene.env, "PLUGIN_LOG_DIR="+levels)
-			scene.logs = filepath.Join(levels, "callmeter")
-			scene.lab.missed, scene.lab.logPath = paths.Missed(scene.logs), paths.Log(scene.logs)
 			start, end := scene.payload(t, "SessionStart"), scene.payload(t, "SessionEnd")
 			wantQuietExit(t, scene.start(t, start))
+			unwritten := 0
 			if !queued {
+				unwritten = 1
 				if err := os.MkdirAll(paths.Missed(scene.logs), 0o700); err != nil {
 					t.Fatal(err)
 				}
@@ -1033,32 +986,10 @@ func TestProcessStoreBusyGiveUpLogLevelFollowsTheMissedLine(t *testing.T) {
 			release := scene.holdStoreExclusive(t)
 			defer release()
 			wantQuietExit(t, scene.start(t, end))
-
-			gaveUp := func(file string) (rows []map[string]any) {
-				for _, row := range levelRows(t, levels, file) {
-					if row["event"] == "store-busy-gave-up" {
-						rows = append(rows, row)
-					}
+			for event, want := range map[string]int{"store-busy-gave-up": 1, "append-missed": unwritten} {
+				if rows := rowsOf(t, scene.logs, "errors.jsonl", event); len(rows) != want {
+					t.Errorf("%s rows = %v, want %d", event, rows, want)
 				}
-				return rows
-			}
-			wantFile, otherFile, wantLevel := "warnings.jsonl", "errors.jsonl", "warning"
-			if !queued {
-				wantFile, otherFile, wantLevel = otherFile, wantFile, "error"
-			}
-			rows := gaveUp(wantFile)
-			if len(rows) != 1 || rows[0]["level"] != wantLevel {
-				t.Fatalf("store-busy-gave-up rows in %s = %v, want exactly one at level %s", wantFile, rows, wantLevel)
-			}
-			if other := gaveUp(otherFile); len(other) != 0 {
-				t.Errorf("store-busy-gave-up rows in %s = %v, want none", otherFile, other)
-			}
-			msg, _ := rows[0]["msg"].(string)
-			if queued != strings.Contains(msg, "counted as a terminated fault") {
-				t.Errorf("msg %q: says counted as a terminated fault = %t, want %t", msg, !queued, queued)
-			}
-			if strings.Contains(msg, "replay") {
-				t.Errorf("msg %q claims a replay: nothing replays a missed.log line, it only becomes a fault", msg)
 			}
 		})
 	}
@@ -1068,19 +999,19 @@ func TestProcessStoreBusyGiveUpLogLevelFollowsTheMissedLine(t *testing.T) {
 // commits and moves its claim under the signal state's lock, so a signal
 // handler holding it (about to exit) never sees faults committed whose claim
 // is still in place for the next run to ingest again. The payload does not
-// decode, so the run takes the lock first at its ingest, not at setPayload.
+// decode, so the run takes the lock first at its ingest, not to name itself.
 func TestIngestCommitWaitsForTheTerminationHold(t *testing.T) {
 	scene := newSignalScene(t, "")
 	lab := scene.lab
 	payload := "not a hook payload"
 	lab.count("SELECT COUNT(*) FROM faults") // the store exists before the run
-	if err := os.MkdirAll(filepath.Dir(lab.missed), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(lab.missed()), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(lab.missed, []byte("1790000001\tStop\tbinary exited 1\n"), 0o600); err != nil {
+	if err := os.WriteFile(lab.missed(), []byte("1790000001\tStop\tbinary exited 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	state := &terminationState{}
+	state := lab.state(io.Discard)
 	state.mu.Lock() // the signal handler, deciding
 	ran := make(chan int, 1)
 	go func() { ran <- lab.feedWithState(state, payload) }()
@@ -1219,7 +1150,7 @@ func TestTerminationHoldIsNotTakenAcrossABusyWait(t *testing.T) {
 				payload = scene.payload(t, tc.event)
 			}
 			release := scene.holdStore(t)
-			state := &terminationState{}
+			state := lab.state(io.Discard)
 			ran := make(chan int, 1)
 			go func() { ran <- lab.feedWithState(state, payload) }()
 			// Inside the wait of both: an undecodable payload's is 0.8 s.
@@ -1280,11 +1211,13 @@ func TestTerminationHoldIsNotKeptFromAFailedBatchIntoItsFaultsWait(t *testing.T)
 		}
 		return len(data), nil
 	})
-	state := &terminationState{}
+	state := lab.state(io.Discard)
 	ran := make(chan int, 1)
 	go func() {
 		shared := filepath.Join(lab.home, ".claude")
-		ran <- runCallmeter(withTerminationState(context.Background(), state), strings.NewReader(payload), stderr,
+		// No log directory: every error row goes to the screen, where stderr meets it.
+		ctx := pluginlog.With(lab.ctx, pluginlog.New("callmeter", "", "", stderr, nil).Bind(""))
+		ran <- runCallmeter(withTerminationState(ctx, state), strings.NewReader(payload),
 			lab.files(), lab.clock, callmeterSeat{dir: lab.seatDir, configDir: &shared}, mapEnv(lab.env))
 	}()
 	if err := <-grabbed; err != nil {
@@ -1415,48 +1348,5 @@ func TestProcessPruneLetsASessionEndLand(t *testing.T) {
 	}
 	if got := scene.lab.count("SELECT COUNT(*) FROM events WHERE event = ?", callmeter.EventSessionEnd); got != 1 {
 		t.Errorf("SessionEnd events after prune = %d, want 1", got)
-	}
-}
-
-func TestTerminationAppendFailureKeepsKnownLevelSession(t *testing.T) {
-	root := t.TempDir()
-	missed := filepath.Join(root, "missed.log")
-	if err := os.Mkdir(missed, 0700); err != nil {
-		t.Fatal(err)
-	}
-	sink := faultlog.Sink{Log: filepath.Join(root, "callmeter.log"), Levels: filepath.Join(root, "levels")}
-	state := &terminationState{event: "PreToolUse", session: "known-session"}
-	signals := make(chan os.Signal, 1)
-	signals <- syscall.SIGTERM
-	var stderr bytes.Buffer
-	code := -1
-	terminateOnSignal(signals, nil, state, missed, sink, &stderr, func(c int) { code = c })
-	if code != 0 {
-		t.Fatalf("exit = %d, want 0", code)
-	}
-	if !strings.HasPrefix(stderr.String(), "callmeter: terminated: session \"\" call \"\": ") || strings.Count(stderr.String(), "\n") != 1 {
-		t.Fatalf("legacy stderr = %q", stderr.String())
-	}
-	raw, err := os.ReadFile(sink.Log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var legacy map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(raw), &legacy); err != nil {
-		t.Fatal(err)
-	}
-	if session, ok := legacy["session"]; ok && session != "" {
-		t.Fatalf("legacy session changed: %v", legacy)
-	}
-	raw, err = os.ReadFile(filepath.Join(sink.Levels, "errors.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var row map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(raw), &row); err != nil {
-		t.Fatal(err)
-	}
-	if row["session"] != "known-session" || row["event"] != "append-missed" {
-		t.Fatalf("missed append row = %v, want known session", row)
 	}
 }
