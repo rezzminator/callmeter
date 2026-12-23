@@ -129,6 +129,42 @@ func TestEnsureParsedInterleavedReportsKeepOneFault(t *testing.T) {
 	}
 }
 
+// A grouped parse, a backfill's, ends its write once ShortWrite is up and still
+// writes every call once.
+func TestParseOldEndsAGroupedWriteByItsTime(t *testing.T) {
+	saved := callmeter.ShortWrite
+	t.Cleanup(func() { callmeter.ShortWrite = saved })
+	for _, tc := range []struct {
+		name   string
+		limit  time.Duration
+		writes int
+	}{
+		{"in time", time.Hour, 1},
+		{"no time", 0, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			callmeter.ShortWrite = tc.limit
+			store := openStore(t)
+			for i, id := range []string{"b1", "b2", "b3"} {
+				seed(t, store, bash(id, "s", "", ms(time.Hour)+int64(i), workDir(t), "echo a", 10))
+			}
+			writes := 0
+			got, left, err := ParseOld(t.Context(), store, "", 0,
+				func(ctx context.Context, fn func(*callmeter.Tx) error) error {
+					writes++
+					return store.Batch(ctx, fn)
+				})
+			if err != nil || left != 0 || got != (ParseSummary{Parsed: 3}) || writes != tc.writes {
+				t.Errorf("ParseOld = %+v, %d left, %v in %d writes, want 3 parsed in %d", got, left, err, writes, tc.writes)
+			}
+			var calls int
+			if err := store.DB().QueryRow("SELECT COUNT(DISTINCT tool_use_id) FROM command_parts").Scan(&calls); err != nil || calls != 3 {
+				t.Errorf("calls with parts = %d, %v, want 3", calls, err)
+			}
+		})
+	}
+}
+
 func TestEnsureParsedSkipsANonStringCommand(t *testing.T) {
 	for _, value := range []string{"7", "{}", "[]", "null"} {
 		t.Run(value, func(t *testing.T) {

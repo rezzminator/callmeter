@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -216,9 +217,9 @@ func TestOpenFreshStoreIsEmptyAtCurrentVersion(t *testing.T) {
 	}
 }
 
-// missedCounters is the one table a prune leaves alone: it holds how far
-// missed.count was read, no row with an age.
-const missedCounters = "missed_counters"
+// unpruned are the tables a prune leaves alone: they hold how far missed.count,
+// the cost ledger and its transcripts were read, no row with an age.
+var unpruned = []string{"missed_counters", "ledger_files", "ledger_calls", "ledger_holds"}
 
 // storeColumns is the on-disk schema a new store gets: every table with its
 // columns, in order (docs/design.md § The store).
@@ -255,9 +256,12 @@ var storeColumns = map[string]string{
 		"host,session_id",
 	"unhooked_requests": "request_id,session_id,ts,model,input_tokens,cache_read_tokens,cache_creation_tokens," +
 		"cache_creation_5m_tokens,cache_creation_1h_tokens,output_tokens,account_uuid,home_dir,api_request_id",
-	"unhooked_files": "path,ts,size",
-	"run_counts":     "hour,op,outcome,cause,n,ms_sum,ms_max,hold_ms_max,first_ts,last_ts",
-	missedCounters:   "path,raised,read,unnamed",
+	"unhooked_files":  "path,ts,size",
+	"run_counts":      "hour,op,outcome,cause,n,ms_sum,ms_max,hold_ms_max,first_ts,last_ts",
+	"missed_counters": "path,raised,read,unnamed",
+	"ledger_files":    "file_id,path,kind,size,mtime,read_to,tail,calls,faults,partial,skipped_ts,hours",
+	"ledger_calls":    "request_id,file_id,line_start,state",
+	"ledger_holds":    "request_id,file_id,message_id",
 }
 
 // TestOpenFreshStoreCreatesTheVersionOneTables pins the on-disk schema a new
@@ -271,7 +275,7 @@ func TestOpenFreshStoreCreatesTheVersionOneTables(t *testing.T) {
 		}
 	}
 	gotTables := keys(t, store.DB(), "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-	if want := "agent_turns,agents,calls,command_parts,compactions,events,faults,meter_readings,missed_counters,request_iterations,requests,run_counts,session_costs," +
+	if want := "agent_turns,agents,calls,command_parts,compactions,events,faults,ledger_calls,ledger_files,ledger_holds,meter_readings,missed_counters,request_iterations,requests,run_counts,session_costs," +
 		"sessions,stop_hook_runs,stop_hooks,turn_durations,turns,unhooked_files,unhooked_requests"; gotTables != want {
 		t.Errorf("tables = %s, want %s", gotTables, want)
 	}
@@ -721,7 +725,7 @@ func TestPruneArchivesEveryTableBeforeDeleting(t *testing.T) {
 	// The archive's tables are the store's, less the four text columns.
 	omitted := map[string]bool{"calls.input": true, "calls.error": true, "faults.error": true, "events.detail": true}
 	for table, columns := range storeColumns {
-		if table == missedCounters {
+		if slices.Contains(unpruned, table) {
 			continue
 		}
 		var kept []string
@@ -1076,6 +1080,7 @@ func makeVersionOneStore(t *testing.T, path string) {
 		"DROP VIEW IF EXISTS request_cache", "DROP TABLE IF EXISTS request_iterations", "DROP INDEX IF EXISTS requests_session_agent_ts",
 		"DROP INDEX IF EXISTS events_agent_ts", "DROP INDEX IF EXISTS faults_tool_use",
 		"DROP VIEW IF EXISTS recording_loss", "DROP TABLE IF EXISTS run_counts", "DROP TABLE IF EXISTS missed_counters",
+		"DROP TABLE IF EXISTS ledger_files", "DROP TABLE IF EXISTS ledger_calls", "DROP TABLE IF EXISTS ledger_holds",
 		"ALTER TABLE faults DROP COLUMN op", "ALTER TABLE faults DROP COLUMN outcome", "ALTER TABLE faults DROP COLUMN cause", "ALTER TABLE faults DROP COLUMN agent_id",
 		"INSERT INTO requests (request_id, session_id, ts, model, output_tokens) VALUES ('msg_old', 'sess_old', 5, 'm', 9)",
 	} {
@@ -1768,6 +1773,7 @@ func TestViewVersion(t *testing.T) {
 	recorded := map[string]map[int]string{
 		"recording_loss": {
 			1: "e8edc5dc6fcfee88825eac0f3fd09dee4879b692a01cdea43fd9d165d3dc10c7",
+			2: "dea11119ccfe20ff9f32ca1f151d5fb43c24cb93906abd0b5cda731fe5c7fd06",
 		},
 		"request_cache": {
 			1: "273afb523986dce2225859a17966c0f0c251f55f36fc23351d6120dfcc39fc6d",

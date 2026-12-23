@@ -115,7 +115,7 @@ One row per failure to record or parse. Key `fault_id`. `ts` (milliseconds; whol
 
 `recording_loss`: a view over it, one row per UTC `day`: `runs` (hook runs; NULL on a day before runs were counted, unknown and not 0), `failed`, `cut`, `lost`, `cause` (the most frequent one), `chats_without_cost` (chats begun that day whose every request is pending), `last_ts`.
 
-`missed_counters` is bookkeeping: ignore it.
+`missed_counters`, `ledger_files`, `ledger_calls` and `ledger_holds` are bookkeeping: ignore them.
 
 ## compactions
 

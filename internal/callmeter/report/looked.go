@@ -63,11 +63,10 @@ func Look(ctx context.Context, store *callmeter.Store, f Filter, now time.Time) 
 			line: "looked at: " + span + "; " + notGained("loss counts") + ": hook runs, losses and chats without cost not read"}, nil
 	}
 	// Counted by the hour: the hour the window opens in counts whole.
-	var runs, first, last sql.NullInt64
+	var runs, last sql.NullInt64
 	if err := store.DB().QueryRowContext(ctx, `SELECT
 			(SELECT SUM(n) FROM run_counts WHERE op LIKE 'hook.%' AND last_ts >= ?1),
-			(SELECT MIN(first_ts) FROM run_counts WHERE op LIKE 'hook.%'),
-			COALESCE((SELECT MAX(last_ts) FROM sessions), (SELECT MAX(last_ts) FROM run_counts WHERE op LIKE 'hook.%'))`, since).Scan(&runs, &first, &last); err != nil {
+			COALESCE((SELECT MAX(last_ts) FROM sessions), (SELECT MAX(last_ts) FROM run_counts WHERE op LIKE 'hook.%'))`, since).Scan(&runs, &last); err != nil {
 		return nil, fmt.Errorf(step, err)
 	}
 	switch {
@@ -76,37 +75,13 @@ func Look(ctx context.Context, store *callmeter.Store, f Filter, now time.Time) 
 	case !runs.Valid && last.Int64 < since:
 		return nil, &NotLooked{Why: fmt.Sprintf("no hook run %s, the last event is %s old", span, age(now, last.Int64))}
 	}
-	counted := ""
-	if !first.Valid {
-		counted = " counted yet"
-	} else if first.Int64 > since {
-		counted = " (counted since " + time.UnixMilli(first.Int64).UTC().Format("2006-01-02 15:04") + " UTC)"
-	}
-	// A loss from before runs were counted is its fault row, which names no op.
-	var lost int64
-	var causes []string
-	if err := query(ctx, store, "losses in the window", `SELECT cause, SUM(n) FROM (
-			SELECT cause, n FROM run_counts WHERE op LIKE 'hook.%' AND outcome IN ('failed', 'cut', 'lost') AND last_ts >= ?1
-			UNION ALL SELECT CASE stage WHEN 'binary' THEN 'binary-missing' ELSE 'signal' END, 1
-			FROM faults WHERE op IS NULL AND stage IN ('binary', 'terminated') AND ts >= ?1)
-		GROUP BY cause ORDER BY SUM(n) DESC, cause`, []any{since}, func(r rowSource) error {
-		var cause string
-		var n int64
-		if err := r.Scan(&cause, &n); err != nil {
-			return err
-		}
-		lost += n
-		causes = append(causes, cause)
-		return nil
-	}); err != nil {
+	losses, err := CountLosses(ctx, store, since)
+	if err != nil {
 		return nil, err
 	}
 	loss := "lost 0"
-	if lost > 0 {
-		loss = fmt.Sprintf("lost %d (%s)", lost, causes[0])
-		if len(causes) > 1 {
-			loss = fmt.Sprintf("lost %d (most: %s)", lost, causes[0])
-		}
+	if losses.Lost > 0 {
+		loss = fmt.Sprintf("lost %d (%s)", losses.Lost, losses.CauseLabel())
 	}
 	reqWhere, reqArgs := requestFilter(f)
 	var chats int64
@@ -114,16 +89,14 @@ func Look(ctx context.Context, store *callmeter.Store, f Filter, now time.Time) 
 		WHERE r.session_id IS NOT NULL AND `+reqWhere+` GROUP BY r.session_id HAVING MIN(COALESCE(r.pending, 0)) = 1)`, reqArgs...).Scan(&chats); err != nil {
 		return nil, fmt.Errorf(step, err)
 	}
-	l := &Looked{Since: since, HookRuns: runs.Int64, LastEvent: last.Int64, Lost: lost, Chats: chats,
+	l := &Looked{Since: since, HookRuns: runs.Int64, LastEvent: last.Int64, Lost: losses.Lost, Chats: chats,
 		Compared: compared(store.Home(), now)}
-	if first.Valid && first.Int64 > since {
-		l.CountedSince = first.Int64
-	}
-	if len(causes) > 0 {
-		l.LostCause = causes[0]
+	l.CountedSince = losses.CountedSince
+	if len(losses.causes) > 0 {
+		l.LostCause = losses.causes[0]
 	}
 	l.line = strings.Join([]string{
-		fmt.Sprintf("looked at: %s, %d hook runs%s, last event %s ago", span, runs.Int64, counted, age(now, last.Int64)),
+		fmt.Sprintf("looked at: %s, %d hook runs%s, last event %s ago", span, runs.Int64, losses.CountedNote(), age(now, last.Int64)),
 		loss, fmt.Sprintf("%d chats without cost", chats), l.Compared}, "; ")
 	return l, nil
 }
@@ -157,4 +130,72 @@ func age(now time.Time, ts int64) string {
 		return fmt.Sprintf("%d h", int(d.Hours()))
 	}
 	return fmt.Sprintf("%d days", int(d.Hours()/24))
+}
+
+// Losses are the hook runs lost in a window and how far back runs are counted:
+// what a report's first line and doctor's lost-events line both say.
+type Losses struct {
+	Lost         int64
+	First        int64    // Unix ms of the earliest loss, 0 with none
+	CountedSince int64    // runs are counted from here, when inside the window
+	causes       []string // the most frequent first
+	uncounted    bool     // no hook run was counted yet
+}
+
+// CauseLabel names the losses' cause, the most frequent when there are several;
+// "" with no loss.
+func (l Losses) CauseLabel() string {
+	switch len(l.causes) {
+	case 0:
+		return ""
+	case 1:
+		return l.causes[0]
+	}
+	return "most: " + l.causes[0]
+}
+
+// CountedNote says since when runs were counted, when that is inside the window.
+func (l Losses) CountedNote() string {
+	switch {
+	case l.uncounted:
+		return " counted yet"
+	case l.CountedSince > 0:
+		return " (counted since " + time.UnixMilli(l.CountedSince).UTC().Format("2006-01-02 15:04") + " UTC)"
+	}
+	return ""
+}
+
+// CountLosses counts the hook runs lost since since (Unix ms, 0 for all time).
+// Counted by the hour: the hour the window opens in counts whole. A loss from
+// before runs were counted is its fault row, which names no op.
+func CountLosses(ctx context.Context, store *callmeter.Store, since int64) (Losses, error) {
+	var l Losses
+	var first sql.NullInt64
+	if err := store.DB().QueryRowContext(ctx, `SELECT MIN(first_ts) FROM run_counts WHERE op LIKE 'hook.%'`).Scan(&first); err != nil {
+		return Losses{}, fmt.Errorf("callmeter report: read since when runs are counted: %w", err)
+	}
+	l.uncounted = !first.Valid
+	if first.Valid && first.Int64 > since {
+		l.CountedSince = first.Int64
+	}
+	err := query(ctx, store, "losses in the window", `SELECT cause, SUM(n), MIN(at) FROM (
+			SELECT cause, n, first_ts AS at FROM run_counts WHERE op LIKE 'hook.%' AND outcome IN ('failed', 'cut', 'lost') AND last_ts >= ?1
+			UNION ALL SELECT `+callmeter.LossCause+`, 1, ts `+lossesWithoutOp+` AND ts >= ?1)
+		GROUP BY cause ORDER BY SUM(n) DESC, cause`, []any{since}, func(r rowSource) error {
+		var cause string
+		var n, at int64
+		if err := r.Scan(&cause, &n, &at); err != nil {
+			return err
+		}
+		if l.Lost == 0 || at < l.First {
+			l.First = at
+		}
+		l.Lost += n
+		l.causes = append(l.causes, cause)
+		return nil
+	})
+	if err != nil {
+		return Losses{}, err
+	}
+	return l, nil
 }

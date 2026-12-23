@@ -151,6 +151,14 @@ var (
 	recoverLimit  = 8 * time.Second
 )
 
+// ledgerBudget and ledgerLimit bound a report's ingest of the cost ledger the
+// same way: the first one over a big ledger takes minutes, which the next
+// reports or `callmeter backfill` finish.
+var (
+	ledgerBudget = 2 * time.Second
+	ledgerLimit  = 8 * time.Second
+)
+
 // quietAfter is the quiet recovery waits for this run, from QuietAfterEnv;
 // false, after a line on stderr, when the value is not a duration of zero or
 // more.
@@ -316,12 +324,18 @@ func reportAction(
 		upkeep = append(upkeep, noteParseFailed)
 	}
 	// Calls no transcript records come in from the optional cost ledger, and every
-	// settled request gets its price, before the topic reads the store.
-	if _, _, err := db.PriceUnpriced(ctx); err != nil {
-		sayFailed(stderr, getenv, "error", "price-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: price requests")
-		upkeep = append(upkeep, notePriceFailed)
+	// settled request gets its price, before a topic that prints requests reads the store.
+	var ledgerLeft string
+	if !slices.Contains(requestlessTopics, positional[0]) {
+		if _, _, err := db.PriceUnpriced(ctx); err != nil {
+			sayFailed(stderr, getenv, "error", "price-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: price requests")
+			upkeep = append(upkeep, notePriceFailed)
+		}
+		filter.Ledger = ingestLedger(ctx, db, getenv, now, stderr)
+		if ledgerLeft = notReadYet(filter.Ledger); ledgerLeft != "" {
+			upkeep = append(upkeep, noteLedgerStopped)
+		}
 	}
-	filter.Ledger = ingestLedger(ctx, db, getenv, now, stderr)
 	// An own seat that cannot be resolved stays empty: coverage names it in a note.
 	filter.OwnSeat, _ = paths.SeatDir(getenv)
 	if weekly {
@@ -370,6 +384,7 @@ func reportAction(
 		if recovered.Left > 0 {
 			lookedAt += fmt.Sprintf("; %d quiet chats not recovered yet", recovered.Left)
 		}
+		lookedAt += ledgerLeft
 		table.Looked, table.Facts = lookedAt, facts
 		table.Notes = append(table.Notes, report.InapplicableNotes(positional[0], filter)...)
 		table.Notes = append(table.Notes, recovery...)
@@ -405,6 +420,14 @@ var commandlessTopics = []string{
 	"outcomes", "prompts", "recording", "resumes", "sessions", "tokens", "turns", "waiting", weeklyTopic,
 }
 
+// requestlessTopics print no request and no price: their reports leave the
+// cost ledger and the unpriced requests alone. A topic not named here has the
+// ledger read and every settled request priced first.
+var requestlessTopics = []string{
+	"agents", "commands", "compactions", "coverage", "effort", "events", "faults", "files", "hooks",
+	"outcomes", "recording", "resumes", "sequences", "turns", "writes",
+}
+
 // The notes of a report whose upkeep step failed (reportAction): each says what
 // the topic's numbers may lack, the error itself on stderr and in the log.
 const (
@@ -412,6 +435,7 @@ const (
 	noteMissedNotIngested = "missed.log not ingested: unrecorded event counts may be low"
 	notePruneFailed       = "prune failed: rows past retention kept"
 	noteRecoverStopped    = "quiet chats not all recovered in the time given: run the topic again to settle more of them"
+	noteLedgerStopped     = "cost ledger not all read in the time given: calls it holds are missing from the costs; run the topic again to read more of it, or `callmeter backfill` for all of it"
 	noteRecoverFailed     = "quiet sessions not recovered: calls and requests they left open stay as their hooks wrote them"
 	noteParseFailed       = "commands not parsed: command, file and write counts may be low"
 	notePriceFailed       = "prices not refreshed: requests priced since the last report show no cost"
@@ -425,7 +449,7 @@ func ingestLedger(ctx context.Context, db *callmeter.Store, getenv paths.Getenv,
 	if dir == "" {
 		return &callmeter.LedgerSummary{} // no ledger is set
 	}
-	summary, err := db.IngestLedger(ctx, dir, now)
+	summary, err := db.IngestLedgerScoped(ctx, dir, now, callmeter.LedgerScope{Budget: ledgerBudget, Limit: ledgerLimit})
 	if err != nil {
 		sayFailed(stderr, getenv, "warning", "ledger-unreadable", "internal/callmeter/command/command.go#ingestLedger", err, "callmeter: cost ledger")
 		summary.Err = err.Error()
@@ -436,9 +460,27 @@ func ingestLedger(ctx context.Context, db *callmeter.Store, getenv paths.Getenv,
 	return &summary
 }
 
+// notReadYet names what the ingest's bound left, as the end of a report's
+// first line; "" for nothing.
+func notReadYet(l *callmeter.LedgerSummary) string {
+	var left []string
+	for _, part := range []struct {
+		n    int
+		what string
+	}{{l.FilesLeft, "files"}, {l.TranscriptsLeft, "transcripts"}, {l.CallsLeft, "calls"}} {
+		if part.n > 0 {
+			left = append(left, fmt.Sprintf("%d %s", part.n, part.what))
+		}
+	}
+	if len(left) == 0 {
+		return ""
+	}
+	return "; cost ledger: " + strings.Join(left, ", ") + " not read yet"
+}
+
 // lowNotes are the upkeep notes of a step whose failure can leave requests or
 // their dollars out of the store.
-var lowNotes = []string{noteMissedUnreadable, noteMissedNotIngested, noteRecoverStopped, noteRecoverFailed, notePriceFailed}
+var lowNotes = []string{noteMissedUnreadable, noteMissedNotIngested, noteRecoverStopped, noteRecoverFailed, noteLedgerStopped, notePriceFailed}
 
 // recoveryNotes summarizes skipped transcripts without exposing paths or OS
 // errors, counting a transcript skipped by more than one read once.

@@ -460,10 +460,10 @@ func TestBackfillFillsOldRowsOnceAndCountsThem(t *testing.T) {
 	for run, want := range []string{
 		`{"kinds":[{"kind":"is_interrupt","done":1,"left":0,"could_not":0},{"kind":"run_stop","done":0,"left":0,"could_not":0},` +
 			`{"kind":"account","done":0,"left":0,"could_not":0},{"kind":"command_parts","done":1,"left":0,"could_not":0},` +
-			`{"kind":"compaction","done":0,"left":0,"could_not":0}]`,
+			`{"kind":"compaction","done":0,"left":0,"could_not":0},{"kind":"ledger","done":0,"left":0,"could_not":0}]`,
 		`{"kinds":[{"kind":"is_interrupt","done":0,"left":0,"could_not":0},{"kind":"run_stop","done":0,"left":0,"could_not":0},` +
 			`{"kind":"account","done":0,"left":0,"could_not":0},{"kind":"command_parts","done":0,"left":0,"could_not":0},` +
-			`{"kind":"compaction","done":0,"left":0,"could_not":0}]`,
+			`{"kind":"compaction","done":0,"left":0,"could_not":0},{"kind":"ledger","done":0,"left":0,"could_not":0}]`,
 	} {
 		code, stdout, stderr := c.run("", "backfill", "--json")
 		if code != 0 || !strings.HasPrefix(stdout, want) {

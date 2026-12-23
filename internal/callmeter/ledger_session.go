@@ -10,7 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -352,42 +352,66 @@ func readLedgerSlice(path string, offset, size int64) ([]byte, error) {
 	return data[:n], nil
 }
 
-// knownLedgerRequest is a stored request holding a requestId a ledger line names.
+// knownLedgerRequest is what the store holds of a requestId a ledger line
+// names: a transcript's request before a ledger row's.
 type knownLedgerRequest struct {
 	source     string
 	costSource string
+	twin       bool          // a ledger row holds it beside a transcript request
+	prices     []ledgerPrice // of each request that is no ledger row
 }
 
-// knownLedgerRequests maps each requestId of rows the store holds to its
-// request, a transcript's before a ledger row's (knownAPIRequests, but only
-// for these ids, through the requestId index).
-func (t *Tx) knownLedgerRequests(ctx context.Context, rows []ledgerRow) (map[string]knownLedgerRequest, error) {
-	known := map[string]knownLedgerRequest{}
-	for start := 0; start < len(rows); start += 500 {
-		end := min(start+500, len(rows))
-		marks := strings.TrimSuffix(strings.Repeat("?,", end-start), ",")
-		args := make([]any, 0, end-start)
-		for _, r := range rows[start:end] {
-			args = append(args, r.id)
-		}
-		found, err := t.tx.QueryContext(ctx,
-			"SELECT api_request_id, COALESCE(source, ''), COALESCE(cost_source, '') FROM requests WHERE api_request_id IN ("+marks+")", args...)
-		if err != nil {
-			return nil, fmt.Errorf("callmeter store %s: find the requests of ledger calls: %w", t.path, err)
-		}
-		for found.Next() {
-			var id string
-			var stored knownLedgerRequest
-			if err := found.Scan(&id, &stored.source, &stored.costSource); err != nil {
-				return nil, errors.Join(fmt.Errorf("callmeter store %s: read a stored requestId: %w", t.path, err), found.Close())
-			}
-			if prior, ok := known[id]; !ok || prior.source == SourceLedger {
-				known[id] = stored
-			}
-		}
-		if err := errors.Join(found.Err(), found.Close()); err != nil {
-			return nil, fmt.Errorf("callmeter store %s: find the requests of ledger calls: %w", t.path, err)
-		}
+// ledgerPrice is a request's price and where it came from.
+type ledgerPrice struct {
+	micros              sql.NullInt64
+	source, querySource string
+}
+
+// pricedBy reports whether every transcript request of the call has r's price
+// and query source, or r has none to give.
+func (k knownLedgerRequest) pricedBy(r ledgerRow) bool {
+	if r.Cost == nil {
+		return true
 	}
-	return known, nil
+	want := ledgerPrice{micros: sql.NullInt64{Int64: *r.Cost, Valid: true}, source: SourceLedger}
+	if r.QuerySource != nil {
+		want.querySource = *r.QuerySource
+	}
+	return !slices.ContainsFunc(k.prices, func(p ledgerPrice) bool { return p != want })
+}
+
+// knownLedgerRequests is the package's knownLedgerRequests for the ids of rows,
+// inside the transaction.
+func (t *Tx) knownLedgerRequests(ctx context.Context, rows []ledgerRow) (map[string]knownLedgerRequest, error) {
+	ids := make([]string, len(rows))
+	for i, r := range rows {
+		ids[i] = r.id
+	}
+	return knownLedgerRequests(ctx, t.tx, t.path, ids)
+}
+
+// knownLedgerRequests maps each requestId of ids the store holds to what it
+// holds of it, through the requestId index.
+func knownLedgerRequests(ctx context.Context, q queryer, path string, ids []string) (map[string]knownLedgerRequest, error) {
+	known := map[string]knownLedgerRequest{}
+	err := eachOf(ctx, q, path, "find the requests of ledger calls", `SELECT api_request_id, COALESCE(source, ''), cost_usd_micros,
+		COALESCE(cost_source, ''), COALESCE(query_source, '') FROM requests WHERE api_request_id IN (%s)`, nil, ids, func(scan func(...any) error) error {
+		var id, source string
+		var price ledgerPrice
+		if err := scan(&id, &source, &price.micros, &price.source, &price.querySource); err != nil {
+			return err
+		}
+		prior, seen := known[id]
+		merged := prior
+		if !seen || prior.source == SourceLedger {
+			merged.source, merged.costSource = source, price.source
+		}
+		merged.twin = seen && (prior.twin || (prior.source == SourceLedger) != (source == SourceLedger))
+		if source != SourceLedger {
+			merged.prices = append(merged.prices, price)
+		}
+		known[id] = merged
+		return nil
+	})
+	return known, err
 }

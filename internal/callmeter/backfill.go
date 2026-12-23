@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
+	"time"
 
 	"github.com/rezzminator/callmeter/internal/clock"
 )
@@ -17,11 +17,15 @@ const (
 	BackfillAccount      = "account"
 	BackfillCommandParts = "command_parts" // counted by the command, which owns the parser
 	BackfillCompaction   = "compaction"
+	BackfillLedger       = "ledger"
 )
 
-// backfillBatch is how many rows one write of a backfill changes, so a hook
-// waits for one short transaction at most.
+// backfillBatch is how many rows one write of a backfill changes at most, and
+// ShortWrite how long it takes rows for, so a hook waits for one short
+// transaction at most, on a busy disk too.
 const backfillBatch = 500
+
+var ShortWrite = 100 * time.Millisecond
 
 // BackfillCount is one kind's rows: changed by this run, still to change, and
 // never to be changed (nothing stored says what they held).
@@ -41,15 +45,14 @@ type Backfiller struct {
 	LongestMS int64
 }
 
-// Write runs fn in one short transaction, times it and pauses.
+// Write runs fn in one short transaction, times how long it held the write
+// lock, its commit included, and pauses.
 func (b *Backfiller) Write(ctx context.Context, fn func(*Tx) error) error {
-	var held int64
-	err := b.Store.Batch(ctx, func(tx *Tx) error {
-		started := clock.Real.Now()
-		defer func() { held = clock.Real.Now().Sub(started).Milliseconds() }()
-		return fn(tx)
-	})
-	b.LongestMS = max(b.LongestMS, held)
+	var locked time.Time
+	err := b.Store.BatchHeld(ctx, func() { locked = clock.Real.Now() }, fn)
+	if !locked.IsZero() {
+		b.LongestMS = max(b.LongestMS, clock.Real.Now().Sub(locked).Milliseconds())
+	}
 	if err == nil && b.Pause != nil {
 		b.Pause()
 	}
@@ -84,8 +87,8 @@ func (b *Backfiller) keys(ctx context.Context, what, query string, args ...any) 
 	return found, nil
 }
 
-// each runs one over the rows, Limit of them at most, backfillBatch to a
-// write, adding what it changed to count.
+// each runs one over the rows, Limit of them at most, in short writes, adding
+// what it changed to count.
 func (b *Backfiller) each(ctx context.Context, count *BackfillCount, rows [][]string,
 	one func(*Tx, []string) (int64, error),
 ) error {
@@ -94,7 +97,7 @@ func (b *Backfiller) each(ctx context.Context, count *BackfillCount, rows [][]st
 		todo = todo[:b.Limit]
 	}
 	count.Left = int64(len(rows) - len(todo))
-	done, _, err := writeBatches(ctx, b, todo, func(tx *Tx, row []string) (int64, int64, error) {
+	done, _, err := WriteBatches(ctx, b.Write, todo, func(tx *Tx, row []string) (int64, int64, error) {
 		n, err := one(tx, row)
 		return n, 0, err
 	})
@@ -105,28 +108,36 @@ func (b *Backfiller) each(ctx context.Context, count *BackfillCount, rows [][]st
 	return nil
 }
 
-// writeBatches runs one over rows, backfillBatch to a write, and returns the
-// two sums one reported over the writes that committed; it stops at the first
-// write that fails.
-func writeBatches[T any](ctx context.Context, b *Backfiller, rows []T,
+// WriteBatches runs one over rows in short writes made by write, each
+// backfillBatch rows at most and no row begun past ShortWrite (the first
+// always is taken), and returns the two sums one reported over the writes that
+// committed; it stops at the first write that fails.
+func WriteBatches[T any](ctx context.Context,
+	write func(context.Context, func(*Tx) error) error, rows []T,
 	one func(*Tx, T) (changed, also int64, err error),
 ) (changed, also int64, err error) {
-	for batch := range slices.Chunk(rows, backfillBatch) {
+	for len(rows) > 0 {
 		var n, m int64
-		if err := b.Write(ctx, func(tx *Tx) error {
-			n, m = 0, 0
-			for _, row := range batch {
+		taken := 0
+		if err := write(ctx, func(tx *Tx) error {
+			started := clock.Real.Now()
+			for _, row := range rows[:min(len(rows), backfillBatch)] {
+				if taken > 0 && clock.Real.Now().Sub(started) >= ShortWrite {
+					return nil
+				}
 				rowN, rowM, err := one(tx, row)
 				if err != nil {
 					return err
 				}
 				n, m = n+rowN, m+rowM
+				taken++
 			}
 			return nil
 		}); err != nil {
 			return changed, also, err
 		}
 		changed, also = changed+n, also+m
+		rows = rows[taken:]
 	}
 	return changed, also, nil
 }
@@ -212,4 +223,17 @@ func (b *Backfiller) Compactions(ctx context.Context) (BackfillCount, error) {
 	return count, b.each(ctx, &count, rows, func(tx *Tx, row []string) (int64, error) {
 		return tx.InferCompactions(ctx, row[0], row[1], "", -1)
 	})
+}
+
+// Ledger reads all of the cost ledger in dir that no report has read yet, and
+// the transcripts it waits on (IngestLedgerScoped); "" is no ledger. The limit
+// and the counts are ledger files.
+func (b *Backfiller) Ledger(ctx context.Context, dir string) (BackfillCount, error) {
+	count := BackfillCount{Kind: BackfillLedger}
+	sum, err := b.Store.IngestLedgerScoped(ctx, dir, clock.Real.Now(), LedgerScope{Files: b.Limit, Write: b.Write})
+	count.Done, count.Left, count.CouldNot = int64(sum.FilesRead), int64(sum.FilesLeft), int64(sum.FilesSkipped)
+	if err != nil {
+		return count, fmt.Errorf("backfill %s: %w", count.Kind, err)
+	}
+	return count, nil
 }

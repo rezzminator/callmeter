@@ -76,7 +76,7 @@ type parseScope struct {
 	limit   int    // 0 no limit
 	write   func(context.Context, func(*callmeter.Tx) error) error
 	left    *int // set to the calls the limit left
-	// grouped writes a parse batch in one transaction.
+	// grouped writes a parse batch together, in as few short writes as it takes.
 	grouped bool
 }
 
@@ -172,30 +172,26 @@ func parseCalls(
 			together = len(batch)
 		}
 		for group := range slices.Chunk(batch, together) {
-			written := 0
-			if err := narrow.write(ctx, func(tx *callmeter.Tx) error {
-				written = 0
-				for _, p := range group {
+			// A group ends its write early once ShortWrite is up: a hook waits
+			// for the lock behind it.
+			written, _, err := callmeter.WriteBatches(ctx, narrow.write, group,
+				func(tx *callmeter.Tx, p pending) (int64, int64, error) {
 					// The parse ran outside this transaction: a call redacted,
 					// started again or pruned since is left to the next parse,
 					// never given parts of text the store no longer holds.
 					same, err := tx.CallStillReads(ctx, p.call.ID, p.input, p.call.Cwd)
 					if err != nil {
-						return fmt.Errorf("callmeter report: cache parts: %w", err)
+						return 0, 0, fmt.Errorf("callmeter report: cache parts: %w", err)
 					}
 					if !same {
-						continue
+						return 0, 0, nil
 					}
-					if err := cacheParts(ctx, tx, p.call.ID, p.sessionID, p.ts, parsed[p.call.ID]); err != nil {
-						return err
-					}
-					written++
-				}
-				return nil
-			}); err != nil {
+					return 1, 0, cacheParts(ctx, tx, p.call.ID, p.sessionID, p.ts, parsed[p.call.ID])
+				})
+			summary.Parsed += int(written)
+			if err != nil {
 				return summary, err
 			}
-			summary.Parsed += written
 		}
 	}
 	return summary, nil

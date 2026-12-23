@@ -366,19 +366,17 @@ func newestTranscript(ctx context.Context, getenv paths.Getenv, store *callmeter
 }
 
 func lostLine(ctx context.Context, env Env, store *callmeter.Store) Line {
-	var lost, first int64
-	var causes string
-	err := store.DB().QueryRowContext(ctx, `SELECT COALESCE(SUM(n),0), COALESCE(MIN(first_ts),0), COALESCE(GROUP_CONCAT(DISTINCT cause),'')
-		FROM run_counts WHERE op LIKE 'hook.%' AND outcome IN ('failed','cut','lost') AND last_ts >= ?`, env.Since.UnixMilli()).Scan(&lost, &first, &causes)
+	losses, err := report.CountLosses(ctx, store, env.Since.UnixMilli())
 	cut := env.Since.UTC().Format(time.RFC3339)
 	switch {
 	case err != nil:
 		return couldNotLook("lost-events", err.Error())
-	case lost > 0:
-		return Line{Warn, "lost-events", fmt.Sprintf("%d lost since %s, the first at %s (%s)", lost, cut, time.UnixMilli(first).UTC().Format(time.RFC3339), causes),
+	case losses.Lost > 0:
+		return Line{Warn, "lost-events", fmt.Sprintf("%d lost since %s, the first at %s (%s)", losses.Lost, cut,
+			time.UnixMilli(losses.First).UTC().Format(time.RFC3339), losses.CauseLabel()),
 			"`callmeter report recording` names each run"}
 	}
-	return Line{Status: OK, Check: "lost-events", Text: "none lost since " + cut}
+	return Line{Status: OK, Check: "lost-events", Text: "none lost since " + cut + losses.CountedNote()}
 }
 
 func holdLine(ctx context.Context, env Env, store *callmeter.Store) Line {
@@ -398,10 +396,11 @@ func holdLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 
 // coverageLine counts the chats seen on disk since Since that the store never
 // recorded, but for those it could not have: from before the store, or with no
-// turn run.
+// turn run. A chat run under the system temp folder (a test's, with its own
+// store or without the plugin) is numbered apart and never warns.
 func coverageLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 	own, _ := paths.SeatDir(env.Getenv) // none: the report's note says so
-	table, err := report.Coverage(ctx, store, report.Filter{Since: env.Since, Limit: 1 << 30, OwnSeat: own},
+	table, folders, err := report.CoverageFolders(ctx, store, report.Filter{Since: env.Since, Limit: 1 << 30, OwnSeat: own},
 		func(string) (string, error) { return "", nil })
 	if err != nil {
 		return couldNotLook("coverage", err.Error())
@@ -416,9 +415,13 @@ func coverageLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 			return couldNotLook("coverage", note)
 		}
 	}
-	missing, first := 0, ""
-	for _, row := range table.Rows {
+	missing, temporary, first := 0, 0, ""
+	for i, row := range table.Rows {
 		if why := row[len(row)-1]; why != "before-store" && why != "no-turn" {
+			if underTemp(folders[i]) {
+				temporary++
+				continue
+			}
 			if missing == 0 {
 				first = fmt.Sprintf("%s in %s (%s)", row[2], row[0], why)
 			}
@@ -427,14 +430,38 @@ func coverageLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 	}
 	cut := env.Since.UTC().Format(time.RFC3339)
 	if missing > 0 {
-		return Line{Warn, "coverage", fmt.Sprintf("%d %s changed since %s never recorded, the latest %s", missing, plural(missing, "chat", "chats"), cut, first),
+		text := fmt.Sprintf("%d %s changed since %s never recorded, the latest %s", missing, plural(missing, "chat", "chats"), cut, first)
+		if temporary > 0 {
+			text += fmt.Sprintf("; %d more under the system temp folder, not warned of", temporary)
+		}
+		return Line{Warn, "coverage", text,
 			"check that the plugin is on for that seat, then reload the chat"}
 	}
 	summary := "every chat on disk is recorded"
 	if len(notes) > 0 {
 		summary = notes[0]
 	}
+	if temporary > 0 {
+		summary += fmt.Sprintf("; %d of them under the system temp folder, no warning", temporary)
+	}
 	return Line{Status: OK, Check: "coverage", Text: "since " + cut + ": " + summary}
+}
+
+// underTemp reports whether dir lies in the system temp folder or /tmp, each
+// also by the path its links lead to; an unknown folder ("") does not.
+func underTemp(dir string) bool {
+	for _, root := range []string{os.TempDir(), "/tmp"} {
+		roots := []string{filepath.Clean(root)}
+		if real, err := filepath.EvalSymlinks(root); err == nil {
+			roots = append(roots, real)
+		}
+		for _, r := range roots {
+			if dir == r || strings.HasPrefix(dir, r+string(filepath.Separator)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // selfCheckLines are the age and result of the weekly self check's two results.

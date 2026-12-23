@@ -19,5 +19,6 @@ func TestMain(m *testing.M) {
 	cmdparse.GlobClock = clock.NewFake(time.Now())
 	// No test waits out the pause between two write batches.
 	pauseClock = steppedPause{Clock: clock.Real, onSleep: func(time.Duration) {}}
+	ShortWrite = time.Hour // a write ends by its rows, however slow the machine; a test of its time sets it
 	os.Exit(testjail.Run(m))
 }

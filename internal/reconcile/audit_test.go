@@ -712,12 +712,28 @@ func TestLiveStoreRefused(t *testing.T) {
 			t.Fatalf("mkdir: %v", err)
 		}
 	}
+	// The store's file, linked into a directory that is not the store's.
+	symlinked, hardlinked := filepath.Join(root, "symlinked"), filepath.Join(root, "hardlinked")
+	stored := filepath.Join(named, "callmeter.db")
+	if err := os.WriteFile(stored, nil, 0o600); err != nil {
+		t.Fatalf("write the store: %v", err)
+	}
+	for dir, link := range map[string]func(string, string) error{symlinked: os.Symlink, hardlinked: os.Link} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := link(stored, filepath.Join(dir, "callmeter.db")); err != nil {
+			t.Fatalf("link the store: %v", err)
+		}
+	}
 	t.Chdir(root)
 	for _, c := range []struct {
 		name, callmeterHome, xdg, dir string
 		refused                       bool
 	}{
 		{"today's default", named, "", today, true},
+		{"a symlink to the store's file", named, "", symlinked, true},
+		{"a hard link to the store's file", named, "", hardlinked, true},
 		{"CALLMETER_HOME", named, "", named, true},
 		{"a relative CALLMETER_HOME", "named", "", named, true},
 		{"XDG_STATE_HOME", "", state, underState, true},
