@@ -54,7 +54,7 @@ A long-running agent rarely runs out of ideas. It runs out of context: one `go t
 ## 🚀 Quick start
 
 ```sh
-claude plugin marketplace add rezzminator/callmeter
+claude plugin marketplace add rezzminator/professor
 claude plugin install callmeter@professor
 ```
 
