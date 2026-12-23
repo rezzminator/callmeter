@@ -13,8 +13,9 @@ import (
 	"sort"
 	"time"
 
+	"github.com/rezzminator/callmeter/internal/callmeter/command"
+
 	"github.com/rezzminator/callmeter/internal/callmeter"
-	"github.com/rezzminator/callmeter/internal/faultlog"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
@@ -40,13 +41,13 @@ const ImportUsage = `usage: callmeter import-readings [FILE]
 // line) or 2 (usage).
 func Import(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.Getenv) int {
 	fail := func(err error) int {
-		fmt.Fprintf(stderr, "callmeter import-readings: %v\n", err)
-		faultlog.Level(stderr, faultlog.ResolveSink(getenv), pluginlog.Row{Level: "error", Event: "import-failed",
-			Msg: "meter readings not imported: " + err.Error(), Where: "internal/meterentry/import.go#Import"})
+		command.Say(stderr, "callmeter import-readings: %v", err)
+		pluginlog.Open("", getenv, stderr).Bind("").Failed(pluginlog.Row{Event: "import-failed", Msg: "meter readings not imported",
+			Where: "internal/meterentry/import.go#Import"}, err, nil)
 		return 1
 	}
 	if len(args) > 1 || (len(args) == 1 && len(args[0]) > 1 && args[0][0] == '-') {
-		fmt.Fprintln(stderr, ImportUsage)
+		command.Say(stderr, "%v", ImportUsage)
 		return 2
 	}
 	input := stdin

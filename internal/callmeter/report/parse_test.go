@@ -147,6 +147,39 @@ func TestEnsureParsedSkipsANonStringCommand(t *testing.T) {
 	}
 }
 
+// A redact, or a second start write, can land between the parse and the write.
+func TestEnsureParsedLeavesACallChangedWhileItWasParsed(t *testing.T) {
+	ctx := t.Context()
+	store := openStore(t)
+	seed(t, store, bash("b1", "s", "", ms(time.Hour), workDir(t), `python3 -c "def ("`, 10))
+	arrived, release, done := make(chan struct{}, 1), make(chan struct{}), make(chan error, 1)
+	var got ParseSummary
+	go func() {
+		var err error
+		got, err = EnsureParsed(ctx, store, "", rejectingPython{arrived: arrived, release: release})
+		done <- err
+	}()
+	select {
+	case <-arrived:
+	case err := <-done:
+		t.Fatalf("returned (%v) before the Python scan", err)
+	}
+	if _, err := store.DB().Exec(`UPDATE calls SET input = '{"command":"echo removed"}' WHERE tool_use_id = 'b1'`); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var parts int
+	if err := store.DB().QueryRow("SELECT COUNT(*) FROM command_parts WHERE tool_use_id = 'b1'").Scan(&parts); err != nil {
+		t.Fatal(err)
+	}
+	if parts != 0 || got.Parsed != 0 || parseFaults(t, store) != 0 {
+		t.Errorf("parts %d, parsed %d, parse faults %d, want none of the old input", parts, got.Parsed, parseFaults(t, store))
+	}
+}
+
 func TestEnsureParsedRetriesAPythonFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name string

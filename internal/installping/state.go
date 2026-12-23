@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/rezzminator/callmeter/internal/faultlog"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
@@ -52,7 +50,7 @@ func manifestVersion(path string) (string, error) {
 // loadID returns the install id, creating the id file when it is missing or
 // replacing it when it does not hold a valid id; created reports that this
 // call wrote it.
-func loadID(sink faultlog.Sink, stderr io.Writer, home string) (id string, created bool, err error) {
+func loadID(log pluginlog.Bound, home string) (id string, created bool, err error) {
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return "", false, fmt.Errorf("create the state directory: %w", err)
 	}
@@ -64,8 +62,8 @@ func loadID(sink faultlog.Sink, stderr io.Writer, home string) (id string, creat
 		if idPattern.MatchString(id) {
 			return id, false, nil
 		}
-		faultlog.Level(stderr, sink, pluginlog.Row{Level: "warning", Event: "installping-id-replaced", Msg: "the id file does not hold a lowercase UUIDv4",
-			Where: "internal/installping/state.go#loadID", Detail: map[string]string{"path": path}})
+		log.Record(pluginlog.Row{Level: "warning", Event: "installping-id-replaced", Msg: "the id file does not hold a lowercase UUIDv4",
+			Where: "internal/installping/state.go#loadID", Detail: pluginlog.Fields{pluginlog.FieldPath: path}})
 		id = uuid.NewString()
 		if err := writeFile(path, id+"\n"); err != nil {
 			return "", false, fmt.Errorf("write the install id: %w", err)

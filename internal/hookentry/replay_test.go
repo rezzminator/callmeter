@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -122,6 +123,15 @@ func (r *replay) feedInOrder() {
 	}
 }
 
+// countedOnce checks that runs hook runs ended in one counted outcome each,
+// none of them a loss.
+func (r *replay) countedOnce(runs int) {
+	r.t.Helper()
+	if n := r.lab.count("SELECT coalesce(sum(n), 0) FROM run_counts WHERE outcome = 'done' AND op LIKE 'hook.%'"); n != runs || strings.Contains(r.lab.counts(), "failed") {
+		r.t.Errorf("done runs = %d, want %d: %s", n, runs, r.lab.counts())
+	}
+}
+
 // feedOrder feeds the payloads in order, each at its own capture index's time.
 func (r *replay) feedOrder(order []int) {
 	r.t.Helper()
@@ -169,13 +179,21 @@ func (r *replay) normalized() map[string][]string {
 	neutral := strings.NewReplacer(pairs...)
 	out := map[string][]string{}
 	for table, rows := range r.lab.dump() {
+		if table == "run_counts" {
+			continue // runs, not what they recorded: how long each took differs
+		}
 		for _, row := range rows {
+			if table == "sessions" { // how many hooks looked at the transcript, and when
+				row = transcriptLooks.ReplaceAllString(row, "")
+			}
 			out[table] = append(out[table], neutral.Replace(row))
 		}
 		slices.Sort(out[table])
 	}
 	return out
 }
+
+var transcriptLooks = regexp.MustCompile(` \| transcript_state_(count|first_ts|last_ts)=[^ ]*`)
 
 // dump is every table of the store as rows, each row its columns joined and
 // the rows sorted: two stores holding the same set of rows dump equal.

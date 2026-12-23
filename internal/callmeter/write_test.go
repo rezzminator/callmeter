@@ -851,7 +851,7 @@ func TestPutMarksWritesTheRowsOnce(t *testing.T) {
 		"compactions": {
 			"entry_id": "4c8d0498-fbb2-45a0-b6ac-7279953c4fd7", "session_id": "sess-demo", "agent_id": nil, "ts": int64(1791113158553),
 			"trigger": "auto", "pre_tokens": int64(333677), "post_tokens": int64(18677), "cumulative_dropped_tokens": int64(315000),
-			"duration_ms": int64(72119), "seat_dir": "/tmp/demo-home/.claude",
+			"duration_ms": int64(72119), "source": nil, "seat_dir": "/tmp/demo-home/.claude",
 		},
 		"stop_hooks": {
 			"entry_id": "8b7a2d0e-b849-4d10-a191-b1cd766d87f3", "session_id": "sess-demo", "agent_id": nil, "prompt_id": marksPrompt1,

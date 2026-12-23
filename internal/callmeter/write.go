@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/rezzminator/callmeter/internal/clock"
+	"github.com/rezzminator/callmeter/internal/outcome"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
 // Mode is how an upsert treats a column the caller provided.
@@ -188,7 +190,13 @@ func (c Call) columns() []column {
 	cs = add(cs, "cwd", c.Cwd)
 	cs = add(cs, "duration_ms", c.DurationMS)
 	cs = add(cs, "failed", c.Failed)
-	cs = add(cs, "is_interrupt", c.IsInterrupt)
+	// A rejection or interrupt by the user sets the flag, whatever the payload
+	// said; this is the one place it is derived.
+	interrupt := c.IsInterrupt
+	if c.Error != nil && *c.Error == OutcomeRejectedByUser {
+		interrupt = Ptr(true)
+	}
+	cs = add(cs, "is_interrupt", interrupt)
 	if c.Error != nil {
 		cs = append(cs, column{name: "error", value: cut(*c.Error, ErrorLimit)})
 	}
@@ -271,6 +279,15 @@ type Tx struct {
 	complete bool // the store has every table and column of its schema (Store.SchemaComplete)
 }
 
+// ExecContext and Countable make a Tx the transaction a run is counted in
+// (outcome.Tx).
+func (t *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return t.tx.ExecContext(ctx, query, args...)
+}
+
+// Countable reports whether the store's schema is complete, run_counts with it.
+func (t *Tx) Countable() bool { return t.complete }
+
 // Batch runs fn in one transaction, committed when fn returns nil and rolled
 // back otherwise. The transaction takes the store's write lock at its BEGIN
 // (sqlitedb.OpenStore), so a concurrent writer is waited out there, before fn
@@ -285,10 +302,14 @@ func (s *Store) Batch(ctx context.Context, fn func(*Tx) error) error {
 // there, never across the wait for a busy store. A batch whose wait failed
 // never calls held.
 func (s *Store) BatchHeld(ctx context.Context, held func(), fn func(*Tx) error) error {
+	started := clock.Real.Now()
 	tx, err := s.db.BeginTx(ctx, nil)
+	recordWait(ctx, "begin", started, err)
 	if err != nil {
 		return fmt.Errorf("callmeter store %s: begin transaction: %w", s.path, err)
 	}
+	locked := clock.Real.Now()
+	defer outcome.Locked()()
 	if held != nil {
 		held()
 	}
@@ -298,6 +319,9 @@ func (s *Store) BatchHeld(ctx context.Context, held func(), fn func(*Tx) error) 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("callmeter store %s: commit: %w", s.path, err)
 	}
+	pluginlog.From(ctx).Record(pluginlog.Row{Level: "debug", Event: "store-write-end", Msg: "a transaction committed",
+		Where:  "internal/callmeter/write.go#BatchHeld",
+		Detail: pluginlog.Fields{pluginlog.FieldDurMS: clock.Real.Now().Sub(locked).Milliseconds()}})
 	return nil
 }
 
@@ -960,6 +984,19 @@ func (t *Tx) ReplaceCommandParts(ctx context.Context, toolUseID string, parts []
 	return nil
 }
 
+// CallStillReads reports whether the call is stored with this input and cwd:
+// false when either changed or the row is gone.
+func (t *Tx) CallStillReads(ctx context.Context, toolUseID, input, cwd string) (bool, error) {
+	var same bool
+	if err := t.tx.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM calls WHERE tool_use_id = ? AND COALESCE(input, '') = ? AND COALESCE(cwd, '') = ?)",
+		toolUseID, input, cwd,
+	).Scan(&same); err != nil {
+		return false, fmt.Errorf("callmeter store %s: read the input of %q again: %w", t.path, toolUseID, err)
+	}
+	return same, nil
+}
+
 func jsonList(values []string) (string, error) {
 	if values == nil {
 		values = []string{}
@@ -1288,6 +1325,9 @@ func (t *Tx) PutMarks(ctx context.Context, sessionID, agentID, seatDir string, n
 		}
 		if err := stmt.Close(); err != nil {
 			return fail("compactions", err)
+		}
+		if err := t.dropSupersededCompactions(ctx, sessionID, agentID); err != nil {
+			return err
 		}
 	}
 	if len(m.StopHooks) > 0 {

@@ -1,4 +1,4 @@
-package main
+package outcome_test
 
 import (
 	"os"
@@ -7,6 +7,5 @@ import (
 	"github.com/rezzminator/callmeter/internal/testjail"
 )
 
-// TestMain jails HOME, TMPDIR and CALLMETER_HOME before any test runs. See
-// internal/testjail.
+// TestMain gives this package a TMPDIR and environment of its own.
 func TestMain(m *testing.M) { os.Exit(testjail.Run(m)) }

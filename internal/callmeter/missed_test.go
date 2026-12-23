@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rezzminator/callmeter/internal/outcome"
 )
 
 // missedPath is a missed.log in the test store's own directory.
@@ -264,7 +267,7 @@ func TestIngestMissedKeepsTheFilesWhenTheStoreRefuses(t *testing.T) {
 		t.Errorf("the claim lost its lines: %q, %v", data, err)
 	}
 	// The store is whole again: the next call ingests the claim.
-	if _, err := store.DB().Exec(`CREATE TABLE faults (ts INTEGER, session_id TEXT, tool_use_id TEXT, stage TEXT, error TEXT)`); err != nil {
+	if _, err := store.DB().Exec(`CREATE TABLE faults (ts INTEGER, session_id TEXT, tool_use_id TEXT, stage TEXT, error TEXT, op TEXT, outcome TEXT, cause TEXT, agent_id TEXT)`); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := store.IngestMissed(ctx, path); err != nil || n != 2 {
@@ -567,9 +570,9 @@ func TestIngestMissedKeepsTwinLostEventsOfLaterIngests(t *testing.T) {
 	}
 }
 
-// TestParseMissedLineWriterPid copies AppendMissed's timestamp, event, reason
+// TestParseMissedReadsTheWritersPid copies AppendMissed's timestamp, event, reason
 // and optional session fields, including old writers' reasons without a pid.
-func TestParseMissedLineWriterPid(t *testing.T) {
+func TestParseMissedReadsTheWritersPid(t *testing.T) {
 	for _, tc := range []struct{ reason, stage string }{
 		{"panic (pid 7)", StageTerminated},
 		{"panic", StageTerminated},
@@ -586,9 +589,13 @@ func TestParseMissedLineWriterPid(t *testing.T) {
 				if session != "" {
 					line += "\t" + session
 				}
-				got, ok := parseMissedLine(line)
-				if !ok || got.TS != 1790000001000 || got.SessionID != session || got.Stage != tc.stage || got.Error != "SessionEnd: "+tc.reason {
-					t.Errorf("parseMissedLine = %+v, %v; want timestamp 1790000001000, session %q, stage %s, error %q", got, ok, session, tc.stage, "SessionEnd: "+tc.reason)
+				lines := parseMissed([]byte(line), 0)
+				if len(lines) != 1 {
+					t.Fatalf("parseMissed gives %d lines, want 1", len(lines))
+				}
+				got := lines[0].fault
+				if got.TS != 1790000001000 || got.SessionID != session || got.Stage != tc.stage || got.Error != "SessionEnd: "+tc.reason {
+					t.Errorf("parseMissed = %+v; want timestamp 1790000001000, session %q, stage %s, error %q", got, session, tc.stage, "SessionEnd: "+tc.reason)
 				}
 			})
 		}
@@ -642,5 +649,130 @@ func TestIngestMissedKeepsATwinOfAPreClaimFd(t *testing.T) {
 				t.Errorf("done claims after grace = %v, want none", done)
 			}
 		})
+	}
+}
+
+// lossesOf is every row of run_counts and every fault, one text each.
+func lossesOf(t *testing.T, store *Store) (counts, faults string) {
+	t.Helper()
+	return keys(t, store.DB(), "SELECT op || ' ' || outcome || ' ' || cause || ' ' || n FROM run_counts ORDER BY op, outcome, cause"),
+		keys(t, store.DB(), `SELECT stage || ' ' || op || ' ' || outcome || ' ' || cause || ' ' || COALESCE(session_id, '-') || ' ' || COALESCE(agent_id, '-')
+			|| ' ' || COALESCE(tool_use_id, '-') || ' ' || error FROM faults ORDER BY fault_id`)
+}
+
+// writeCount writes missed.count beside path holding raised, last raised past
+// the grace a writer has between its raise and its line.
+func writeCount(t *testing.T, path string, raised int) {
+	t.Helper()
+	count := outcome.CountPath(filepath.Dir(path))
+	writeMissed(t, count, fmt.Sprintf("%07d\n%s", raised, strings.Repeat("0000000\n", 1023)))
+	past := time.Now().Add(-DoneGrace - time.Second)
+	if err := os.Chtimes(count, past, past); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIngestMissedCountsEachRunOnce: every announced loss is one count and one
+// fault, whatever became of its line: whole with its ids, cut short, or never
+// written; a run that lost nothing is a count alone.
+func TestIngestMissedCountsEachRunOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name, lines    string
+		raised         int
+		counts, faults string
+	}{
+		{"a whole line", "+1790000001\tPostToolUse\tterminated by store busy (pid 7)\tsess\tagent\ttoolu_1\n", 1,
+			"hook.PostToolUse failed store-busy 1",
+			"terminated hook.PostToolUse failed store-busy sess agent toolu_1 PostToolUse: terminated by store busy (pid 7)"},
+		{"the wrapper's", "+1790000001\tStop\tdownload failed\tsess\t\t\n", 1,
+			"hook.Stop failed binary-missing 1", "binary hook.Stop failed binary-missing sess - - Stop: download failed"},
+		{"killed", "+1790000001\tStop\tkilled by signal (pid 7)\tsess\t\t\n", 1,
+			"hook.Stop cut signal 1", "binary hook.Stop cut signal sess - - Stop: killed by signal (pid 7)"},
+		{"a line cut short in its reason", "+1790000001\tPostToolUse\tterminated by", 1,
+			"hook.PostToolUse failed unnamed 1", "binary hook.PostToolUse failed unnamed - - - PostToolUse: terminated by"},
+		{"a line cut short in its time", "+17900", 1,
+			"hook.unknown failed unnamed 1", "binary hook.unknown failed unnamed - - - unparsed missed.log line: +17900"},
+		{"no line", "", 2, "hook.unknown failed unnamed 2",
+			"binary hook.unknown failed unnamed - - - " + unnamedFault + ",binary hook.unknown failed unnamed - - - " + unnamedFault},
+		{"one line of two", "+1790000001\tStop\tpanic (pid 7)\tsess\t\t\n", 2,
+			"hook.Stop failed panic 1,hook.unknown failed unnamed 1",
+			"terminated hook.Stop failed panic sess - - Stop: panic (pid 7),binary hook.unknown failed unnamed - - - " + unnamedFault},
+		{"an older line, not announced", "1790000001\tStop\tpanic\tsess\n", 0,
+			"hook.Stop failed panic 1", "terminated hook.Stop failed panic sess - - Stop: panic"},
+		{"a run that lost nothing", "+1790000001\treport.cost\tdone: answered (pid 7)\t\t\t\n", 1, "report.cost done answered 1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openTestStore(t)
+			path := missedPath(store)
+			writeCount(t, path, tc.raised)
+			if tc.lines != "" {
+				writeMissed(t, path, tc.lines)
+			}
+			for range 2 { // the second finds nothing new
+				if _, err := store.IngestMissed(context.Background(), path); err != nil {
+					t.Fatal(err)
+				}
+				if counts, faults := lossesOf(t, store); counts != tc.counts || faults != tc.faults {
+					t.Errorf("counted %q, want %q\nfaults %q\nwant   %q", counts, tc.counts, faults, tc.faults)
+				}
+			}
+		})
+	}
+}
+
+// TestIngestMissedTakesBackALossWhoseLineCameLate: a loss written down without
+// its name is replaced once its line is read, never counted beside it, and a
+// missed.count made again counts from its own start.
+func TestIngestMissedTakesBackALossWhoseLineCameLate(t *testing.T) {
+	store := openTestStore(t)
+	path := missedPath(store)
+	step := func(name string, raised int, line, want string) {
+		t.Helper()
+		writeCount(t, path, raised)
+		if line != "" {
+			writeMissed(t, path, line)
+		}
+		if _, err := store.IngestMissed(context.Background(), path); err != nil {
+			t.Fatal(err)
+		}
+		if counts, _ := lossesOf(t, store); counts != want {
+			t.Errorf("%s: counted %q, want %q", name, counts, want)
+		}
+	}
+	step("announced", 1, "", "hook.unknown failed unnamed 1")
+	step("its line", 1, "+1790000001\tStop\tpanic (pid 7)\tsess\t\t\n", "hook.Stop failed panic 1")
+	step("another", 2, "", "hook.Stop failed panic 1,hook.unknown failed unnamed 1")
+	step("made again", 1, "", "hook.Stop failed panic 1,hook.unknown failed unnamed 2")
+}
+
+// TestKeptReadingsAreStoredOnce: the readings of a run that found the store out
+// of reach are stored by the next one with its count, and a line cut short is a
+// failed run.
+func TestKeptReadingsAreStoredOnce(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	logs := filepath.Join(t.TempDir(), "logs")
+	if err := KeepReadings(logs, []Reading{{TS: 1790000001000, Meter: "five_hour", UsedPercentage: 12, ResetsAt: 1790003600000}}); err != nil {
+		t.Fatal(err)
+	}
+	kept := filepath.Join(logs, keptFile)
+	data, err := os.ReadFile(kept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeMissed(t, kept, string(data)+`{"ts":17900`)
+	for _, want := range []int{1, 0} {
+		if n, err := store.IngestKept(ctx, logs); err != nil || n != want {
+			t.Errorf("IngestKept = %d, %v; want %d, nil", n, err, want)
+		}
+	}
+	if got := keys(t, store.DB(), "SELECT meter || ' ' || used_percentage || ' ' || ts FROM meter_readings"); got != "five_hour 12.0 1790000001000" {
+		t.Errorf("readings = %s", got)
+	}
+	if counts, _ := lossesOf(t, store); counts != "meter done stored 1,meter failed source-unreadable 1" {
+		t.Errorf("counted %q", counts)
+	}
+	if left, _ := filepath.Glob(kept + "*"); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
 	}
 }

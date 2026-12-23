@@ -85,7 +85,7 @@ func classifyArgs(args []string) (string, bool) {
 func Classify(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.Getenv) int {
 	rulesPath, ok := classifyArgs(args)
 	if !ok {
-		fmt.Fprintln(stderr, ClassifyUsage)
+		Say(stderr, "%v", ClassifyUsage)
 		pluginLog(stderr, getenv, "info", "usage-refused", "internal/callmeter/command/classify.go#Classify", "invalid classify arguments")
 		return 2
 	}
@@ -93,8 +93,9 @@ func Classify(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv p
 	if rulesPath != "" {
 		var err error
 		if rules, err = callclass.LoadRules(rulesPath); err != nil {
-			fmt.Fprintf(stderr, "callmeter classify: %v\n", err)
-			pluginLog(stderr, getenv, "error", "classify-failed", "internal/callmeter/command/classify.go#Classify", err.Error())
+			// The error quotes the rules file, so the log gets none of its text.
+			Say(stderr, "callmeter classify: %v", err)
+			pluginLog(stderr, getenv, "error", "classify-failed", "internal/callmeter/command/classify.go#Classify", "classify failed: rules file unusable")
 			return 1
 		}
 	}
@@ -111,11 +112,10 @@ func Classify(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv p
 		cause := ""
 		if err := json.Unmarshal(sc.Bytes(), &in); err != nil {
 			cause = "not a JSON object"
-			fmt.Fprintf(stderr, "callmeter classify: input line %d: %v\n", n, err)
-			pluginLog(stderr, getenv, "warning", "payload-unparsable", "internal/callmeter/command/classify.go#Classify", err.Error())
+			sayFailed(stderr, getenv, "warning", "payload-unparsable", "internal/callmeter/command/classify.go#Classify", err, "callmeter classify: input line %d", n)
 		} else if in.ID == "" {
 			cause = "no id"
-			fmt.Fprintf(stderr, "callmeter classify: input line %d: no id\n", n)
+			Say(stderr, "callmeter classify: input line %d: no id", n)
 			pluginLog(stderr, getenv, "warning", "payload-unparsable", "internal/callmeter/command/classify.go#Classify", "input line has no id")
 		}
 		if cause != "" {
@@ -128,22 +128,19 @@ func Classify(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv p
 		calls = append(calls, callclass.Call{ID: in.ID, Tool: in.Tool, Command: in.Command, Cwd: in.Cwd})
 	}
 	if err := sc.Err(); err != nil {
-		fmt.Fprintf(stderr, "callmeter classify: read input: %v\n", err)
-		pluginLog(stderr, getenv, "error", "payload-unparsable", "internal/callmeter/command/classify.go#Classify", err.Error())
+		sayFailed(stderr, getenv, "error", "payload-unparsable", "internal/callmeter/command/classify.go#Classify", err, "callmeter classify: read input")
 		return 1
 	}
 	res, err := callclass.Classify(context.Background(), calls, callclass.Options{Home: getenv("HOME"), Rules: rules})
 	if err != nil {
-		fmt.Fprintf(stderr, "callmeter classify: %v\n", err)
-		pluginLog(stderr, getenv, "error", "classify-failed", "internal/callmeter/command/classify.go#Classify", err.Error())
+		sayFailed(stderr, getenv, "error", "classify-failed", "internal/callmeter/command/classify.go#Classify", err, "callmeter classify")
 		return 1
 	}
 	enc := json.NewEncoder(stdout)
 	for i, in := range ins {
 		if status, skipped := unreadable[i]; skipped {
 			if err := enc.Encode(classifyOut{Status: status}); err != nil {
-				fmt.Fprintf(stderr, "callmeter classify: write output: %v\n", err)
-				pluginLog(stderr, getenv, "error", "classify-failed", "internal/callmeter/command/classify.go#Classify", err.Error())
+				sayFailed(stderr, getenv, "error", "classify-failed", "internal/callmeter/command/classify.go#Classify", err, "callmeter classify: write output")
 				return 1
 			}
 			continue
@@ -154,8 +151,7 @@ func Classify(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv p
 			out.Classes = append(out.Classes, string(c))
 		}
 		if err := enc.Encode(out); err != nil {
-			fmt.Fprintf(stderr, "callmeter classify: write output: %v\n", err)
-			pluginLog(stderr, getenv, "error", "classify-failed", "internal/callmeter/command/classify.go#Classify", err.Error())
+			sayFailed(stderr, getenv, "error", "classify-failed", "internal/callmeter/command/classify.go#Classify", err, "callmeter classify: write output")
 			return 1
 		}
 	}

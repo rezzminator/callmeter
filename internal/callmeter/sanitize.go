@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/rezzminator/callmeter/internal/callmeter/cmdparse"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
 // LongField is the size above which a field not on the keep list is stored as
@@ -65,8 +66,10 @@ const mcpToolPrefix = "mcp__"
 // (cmdparse.RedactHeredocs) and the bytes cut under heredoc_bytes, then every
 // commit message and every operand of an echo or printf writing to a file
 // replaced by cmdparse.CutPlaceholder (cmdparse.CutContent) and the bytes cut
-// under operand_bytes; a command that cannot be cut safely is stored only as
-// command_bytes. Every other
+// under operand_bytes; a secret left in the command is replaced by the same
+// placeholder (pluginlog.CutStoreSecrets); a command that cannot be cut safely
+// is stored only as command_bytes. Otherwise the command is stored as typed,
+// email addresses included, and so is a path or pattern. Every other
 // field (a dropped field, free text, an object or array, a label over
 // LongField) is replaced by its byte length under {name}_bytes. A string's
 // length is its UTF-8 bytes; any other value's is its JSON encoding's.
@@ -164,8 +167,9 @@ func authorityStart(url string) int {
 
 // putCommand stores a shell command with its heredoc bodies cut out
 // (heredoc_bytes) and then its content operands (operand_bytes: a commit
-// message, the text an echo or printf writes to a file), or only its size
-// when either cut cannot be made safely. Both cuts leave their own output
+// message, the text an echo or printf writes to a file) and last its secrets,
+// or only its size when a heredoc or content cut cannot be made safely. Every
+// cut leaves its own output
 // unchanged, so a stored input sanitized again stays the same bytes.
 func putCommand(out map[string]any, value json.RawMessage, size int) error {
 	var command string
@@ -182,6 +186,7 @@ func putCommand(out map[string]any, value json.RawMessage, size int) error {
 		out["command_bytes"] = size
 		return nil
 	}
+	redacted = pluginlog.CutStoreSecrets(redacted, cmdparse.CutPlaceholder)
 	if redacted == command {
 		out["command"] = value // as it arrived: a stored input sanitized again stays the same bytes
 		return nil
@@ -217,7 +222,7 @@ var exitCodeLine = regexp.MustCompile(`^Exit code -?[0-9]+$`)
 // ErrorNotStored for any other text, which is the tool's output.
 func SanitizeError(text string) string {
 	switch text {
-	case OutcomeDeniedByHook, OutcomeDeniedByPermission, OutcomeRejectedByUser, OutcomeRefused, ErrorNotStored:
+	case OutcomeDeniedByHook, OutcomeDeniedByPermission, OutcomeRejectedByUser, OutcomeRefused, OutcomeAgentLimit, OutcomeMCPError, ErrorNotStored:
 		return text
 	}
 	first, _, _ := strings.Cut(text, "\n")

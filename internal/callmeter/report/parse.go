@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
@@ -38,10 +39,55 @@ func EnsureParsed(
 	home string,
 	runner cmdparse.PythonRunner,
 ) (ParseSummary, error) {
+	return parseCalls(ctx, store, home, runner, parseScope{})
+}
+
+// EnsureParsedIn is EnsureParsed over the calls in f's window and chat alone:
+// every part a topic filtered by f reads.
+func EnsureParsedIn(ctx context.Context, store *callmeter.Store, home string, f Filter) (ParseSummary, error) {
+	narrow := parseScope{session: f.Session}
+	if !f.Since.IsZero() {
+		narrow.since = f.Since.UnixMilli()
+	}
+	return parseCalls(ctx, store, home, nil, narrow)
+}
+
+// ParseCall parses the one Bash call toolUseID, as EnsureParsed would.
+func ParseCall(ctx context.Context, store *callmeter.Store, home, toolUseID string) error {
+	_, err := parseCalls(ctx, store, home, nil, parseScope{only: toolUseID})
+	return err
+}
+
+// ParseOld is EnsureParsed over limit calls at most (0 for all), each written
+// by write; left is the calls still to parse.
+func ParseOld(
+	ctx context.Context, store *callmeter.Store, home string, limit int,
+	write func(context.Context, func(*callmeter.Tx) error) error,
+) (summary ParseSummary, left int, err error) {
+	summary, err = parseCalls(ctx, store, home, nil, parseScope{limit: limit, write: write, left: &left, grouped: true})
+	return summary, left, err
+}
+
+// parseScope narrows one parse run.
+type parseScope struct {
+	only    string // one tool_use_id; "" every call
+	since   int64  // calls with a ts at or after it, Unix ms; 0 every call
+	session string // calls of that chat; "" every chat
+	limit   int    // 0 no limit
+	write   func(context.Context, func(*callmeter.Tx) error) error
+	left    *int // set to the calls the limit left
+	// grouped writes a parse batch in one transaction.
+	grouped bool
+}
+
+func parseCalls(
+	ctx context.Context, store *callmeter.Store, home string, runner cmdparse.PythonRunner, narrow parseScope,
+) (ParseSummary, error) {
 	var summary ParseSummary
 	type pending struct {
 		call      cmdparse.Call
 		sessionID string
+		input     string // as stored when read
 		ts        int64
 	}
 	var todo []pending
@@ -52,16 +98,31 @@ func EnsureParsed(
 		retryStatuses += ", ?"
 		args = append(args, cmdparse.StatusPythonUnavailable)
 	}
+	one := ""
+	if narrow.only != "" {
+		one = " AND c.tool_use_id = ?"
+		args = append([]any{narrow.only}, args...)
+	}
+	if narrow.session != "" {
+		one += " AND c.session_id = ?"
+		args = append([]any{narrow.session}, args...)
+	}
+	if narrow.since != 0 {
+		one = " AND c.ts >= ?" + one
+		args = append([]any{narrow.since}, args...)
+	}
+	if narrow.write == nil {
+		narrow.write = store.Batch
+	}
 	err := query(ctx, store, "unparsed Bash calls",
 		`SELECT c.tool_use_id, COALESCE(c.session_id, ''), COALESCE(c.ts, 0), COALESCE(c.input, ''), COALESCE(c.cwd, '')
-		FROM calls c WHERE c.tool = 'Bash'
+		FROM calls c WHERE c.tool = 'Bash'`+one+`
 		AND (NOT EXISTS (SELECT 1 FROM command_parts p WHERE p.tool_use_id = c.tool_use_id AND p.parser = ?)
 		OR EXISTS (SELECT 1 FROM command_parts p WHERE p.tool_use_id = c.tool_use_id AND p.parse_status IN (`+retryStatuses+`)))
 		ORDER BY c.ts, c.tool_use_id`, args,
 		func(r rowSource) error {
 			var p pending
-			var input string
-			if err := r.Scan(&p.call.ID, &p.sessionID, &p.ts, &input, &p.call.Cwd); err != nil {
+			if err := r.Scan(&p.call.ID, &p.sessionID, &p.ts, &p.input, &p.call.Cwd); err != nil {
 				return err
 			}
 			var fields struct {
@@ -69,7 +130,7 @@ func EnsureParsed(
 			}
 			// An input that is not JSON reads as one without a command: that
 			// call stays unparsed and counted, never the run.
-			badInput := input != "" && json.Unmarshal([]byte(input), &fields) != nil
+			badInput := p.input != "" && json.Unmarshal([]byte(p.input), &fields) != nil
 			var command *string
 			switch {
 			case badInput || len(fields.Command) == 0 || json.Unmarshal(fields.Command, &command) != nil || command == nil:
@@ -84,6 +145,10 @@ func EnsureParsed(
 		})
 	if err != nil {
 		return summary, err
+	}
+	if narrow.limit > 0 && len(todo) > narrow.limit {
+		*narrow.left = len(todo) - narrow.limit
+		todo = todo[:narrow.limit]
 	}
 	for start := 0; start < len(todo); start += ParseBatchSize {
 		batch := todo[start:min(start+ParseBatchSize, len(todo))]
@@ -100,35 +165,66 @@ func EnsureParsed(
 				err,
 			)
 		}
-		for _, p := range batch {
-			parts := toStoreParts(parsed[p.call.ID])
-			if err := store.Batch(ctx, func(tx *callmeter.Tx) error {
-				if err := tx.ReplaceCommandParts(ctx, p.call.ID, parts); err != nil {
-					return fmt.Errorf("callmeter report: cache parts: %w", err)
-				}
-				for j := range parsed[p.call.ID] {
-					part := &parsed[p.call.ID][j]
-					if part.Status != cmdparse.StatusError {
+		// A report writes each call alone; a backfill writes a parse batch at
+		// once and pauses after it.
+		together := 1
+		if narrow.grouped {
+			together = len(batch)
+		}
+		for group := range slices.Chunk(batch, together) {
+			written := 0
+			if err := narrow.write(ctx, func(tx *callmeter.Tx) error {
+				written = 0
+				for _, p := range group {
+					// The parse ran outside this transaction: a call redacted,
+					// started again or pruned since is left to the next parse,
+					// never given parts of text the store no longer holds.
+					same, err := tx.CallStillReads(ctx, p.call.ID, p.input, p.call.Cwd)
+					if err != nil {
+						return fmt.Errorf("callmeter report: cache parts: %w", err)
+					}
+					if !same {
 						continue
 					}
-					if err := tx.AddFault(ctx, callmeter.Fault{
-						TS:        p.ts,
-						SessionID: p.sessionID,
-						ToolUseID: p.call.ID,
-						Stage:     callmeter.StageParse,
-						Error:     callmeter.ParseFault(part.Seq, part.Program, part.Error),
-					}); err != nil {
-						return fmt.Errorf("callmeter report: record parse fault: %w", err)
+					if err := cacheParts(ctx, tx, p.call.ID, p.sessionID, p.ts, parsed[p.call.ID]); err != nil {
+						return err
 					}
+					written++
 				}
 				return nil
 			}); err != nil {
 				return summary, err
 			}
-			summary.Parsed++
+			summary.Parsed += written
 		}
 	}
 	return summary, nil
+}
+
+// cacheParts stores one call's parsed parts, with a parse fault for each part
+// the parser could not read.
+func cacheParts(
+	ctx context.Context, tx *callmeter.Tx, toolUseID, sessionID string, ts int64, parsed []cmdparse.Part,
+) error {
+	if err := tx.ReplaceCommandParts(ctx, toolUseID, toStoreParts(parsed)); err != nil {
+		return fmt.Errorf("callmeter report: cache parts: %w", err)
+	}
+	for j := range parsed {
+		part := &parsed[j]
+		if part.Status != cmdparse.StatusError {
+			continue
+		}
+		if err := tx.AddFault(ctx, callmeter.Fault{
+			TS:        ts,
+			SessionID: sessionID,
+			ToolUseID: toolUseID,
+			Stage:     callmeter.StageParse,
+			Error:     callmeter.ParseFault(part.Seq, part.Program, part.Error),
+		}); err != nil {
+			return fmt.Errorf("callmeter report: record parse fault: %w", err)
+		}
+	}
+	return nil
 }
 
 // toStoreParts converts parsed parts to rows. A call that parsed to no part
@@ -205,7 +301,7 @@ func loadParts(ctx context.Context, store *callmeter.Store, f Filter) (map[strin
 	var badArgs, badFiles, badRefs int64
 	err := query(ctx, store, "command parts",
 		`SELECT p.tool_use_id, COALESCE(p.program, ''), COALESCE(p.args, '[]'), COALESCE(p.files, '[]'), p.conditional
-		FROM command_parts p JOIN calls c ON c.tool_use_id = p.tool_use_id
+		FROM calls c CROSS JOIN command_parts p ON c.tool_use_id = p.tool_use_id
 		WHERE `+where+` ORDER BY p.tool_use_id, p.seq`, args,
 		func(r rowSource) error {
 			var sp storedPart
@@ -213,14 +309,20 @@ func loadParts(ctx context.Context, store *callmeter.Store, f Filter) (map[strin
 			if err := r.Scan(&sp.callID, &sp.program, &argsJSON, &filesJSON, &sp.conditional); err != nil {
 				return err
 			}
-			if err := json.Unmarshal([]byte(argsJSON), &sp.args); err != nil {
+			// Most parts name no file: the empty lists are not decoded, over
+			// hundreds of thousands of rows.
+			if argsJSON == "[]" {
+				sp.args = []string{}
+			} else if err := json.Unmarshal([]byte(argsJSON), &sp.args); err != nil {
 				sp.args = nil
 				badArgs++
 			}
 			var files []string
-			if err := json.Unmarshal([]byte(filesJSON), &files); err != nil {
-				files = nil
-				badFiles++
+			if filesJSON != "[]" {
+				if err := json.Unmarshal([]byte(filesJSON), &files); err != nil {
+					files = nil
+					badFiles++
+				}
 			}
 			for _, encoded := range files {
 				ref, err := DecodeFileRef(encoded)

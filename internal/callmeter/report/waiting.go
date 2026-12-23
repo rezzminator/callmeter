@@ -63,6 +63,13 @@ func Waiting(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameO
 	}
 	where, args := f.scoped(scope{ts: "e.ts", session: "e.session_id"})
 	kind := `CASE WHEN json_valid(e.detail) THEN json_extract(e.detail, '$.notification_type') END`
+	// The origin of the prompt that ends a wait; a store that has not gained
+	// the column holds none.
+	nextOrigin := `NULL`
+	if store.SchemaComplete() {
+		nextOrigin = `(SELECT u.origin FROM events u WHERE u.session_id = e.session_id AND ` +
+			callmeter.SessionEventIs("u.event", "'"+eventUserPromptSubmit+"'") + ` AND u.ts > e.ts ORDER BY u.ts LIMIT 1)`
+	}
 	// one wait per session, kind and end: the earliest notification of each
 	type key struct {
 		session, kind string
@@ -72,7 +79,7 @@ func Waiting(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameO
 	earliest := map[key]wait{}
 	err := query(ctx, store, "waits",
 		`SELECT e.session_id, `+kind+`, e.ts,
-			`+nextEventAfter+`,
+			`+nextEventAfter+`, `+nextOrigin+`,
 			(SELECT MIN(r.ts) FROM requests r WHERE r.session_id = e.session_id AND r.source IS NOT 'ledger' AND r.ts > e.ts)
 		FROM events e WHERE e.event = ? AND `+kind+` IN (?, ?) AND e.session_id IS NOT NULL AND e.ts IS NOT NULL AND `+where,
 		append([]any{eventUserPromptSubmit, eventNotification, waitKinds[0], waitKinds[1]}, args...),
@@ -80,12 +87,15 @@ func Waiting(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameO
 			var session, notification string
 			var ts int64
 			var submit, request *int64
-			if err := r.Scan(&session, &notification, &ts, &submit, &request); err != nil {
+			var origin *string
+			if err := r.Scan(&session, &notification, &ts, &submit, &origin, &request); err != nil {
 				return err
 			}
 			end := submit
 			if notification == "permission_prompt" && request != nil && (end == nil || *request < *end) {
 				end = request
+			} else if end != nil && (origin == nil || (*origin != callmeter.OriginPerson && *origin != callmeter.OriginCommand)) {
+				return nil // no person ended it, or nothing says one did
 			}
 			w := wait{session: session, kind: notification, start: ts, end: end}
 			k := key{session: session, kind: notification, open: end == nil}
@@ -142,6 +152,9 @@ func Waiting(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameO
 	if t.Notes, err = topicNotes(ctx, store, f, n, false); err != nil {
 		return nil, err
 	}
+	if !store.SchemaComplete() {
+		t.Notes = append(t.Notes, notGained("prompt origin column")+"; a wait a prompt ended is left out")
+	}
 	open := 0
 	for _, k := range waitKinds {
 		s := perKind[k]
@@ -158,5 +171,30 @@ func Waiting(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameO
 	if open > 0 {
 		t.Notes = append(t.Notes, fmt.Sprintf("%d waits still open", open))
 	}
+	note, err := originNote(ctx, store, where, args)
+	if err != nil {
+		return nil, err
+	}
+	if note != "" {
+		t.Notes = append(t.Notes, note)
+	}
 	return t, nil
+}
+
+// originNote counts the window's prompts that carry no origin.
+func originNote(ctx context.Context, store *callmeter.Store, where string, args []any) (string, error) {
+	column := "0"
+	if store.SchemaComplete() {
+		column = "e.origin IS NOT NULL"
+	}
+	var prompts, known int64
+	if err := store.DB().QueryRowContext(ctx,
+		"SELECT COUNT(*), COALESCE(SUM("+column+"), 0) FROM events e WHERE e.event = ? AND "+where,
+		append([]any{eventUserPromptSubmit}, args...)...).Scan(&prompts, &known); err != nil {
+		return "", fmt.Errorf("callmeter report: count the prompts with no origin: %w", err)
+	}
+	if prompts == known {
+		return "", nil
+	}
+	return fmt.Sprintf("%d of %d prompts has no origin recorded: a wait it ended is not counted", prompts-known, prompts), nil
 }

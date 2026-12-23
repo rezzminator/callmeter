@@ -30,18 +30,18 @@ cmq "SELECT count(*) AS calls, datetime(max(ts)/1000,'unixepoch') AS latest_utc 
 
 The store is the user's only record of their sessions. Open it read-only, every time; scratch tables are `CREATE TEMP TABLE` (allowed on a read-only connection) or live in a snapshot. Run no `callmeter redact` or other maintenance command yourself: a report note naming one is for the user.
 
-The one exception is a report run, the store's own writer, and only when the user asked for a report or agrees to one. A run settles quiet sessions (below), fills `command_parts`, and, only when `config.json` sets `retention_days`, prunes rows older than that into `archive.db`, dropping their `calls.input`, `calls.error`, `faults.error` and `events.detail` for good. Never point one at a snapshot you want to keep raw.
+The one exception is a report run, the store's own writer, and only when the user asked for a report or agrees to one. A run settles quiet sessions (below), fills what is left of `command_parts`, and, only when `config.json` sets `retention_days`, prunes rows older than that into `archive.db`, dropping their `calls.input`, `calls.error`, `faults.error` and `events.detail` for good. Never point one at a snapshot you want to keep raw.
 
 ## Rules that keep an answer true
 
 - Times are integer Unix milliseconds, UTC: `ts`, `started`, `stopped`, `first_ts`, `last_ts`. Show one with `datetime(ts/1000,'unixepoch')` (append `,'localtime'` for the host's clock and say which you show). Filter with milliseconds: `ts >= (strftime('%s','now') - 2*3600) * 1000`. Comparing `ts` to `datetime(...)` text silently matches nothing.
 - Durations (`duration_ms`, `wall_ms`, `api_ms`) are milliseconds; divide by `1000.0` or `60000.0`, since integer division truncates.
 - The main chat is `agent_id IS NULL`; a sub-agent's rows carry its `agent_id`, and the main chat's `session_id`, so `WHERE session_id = …` covers a session's main chat and every sub-agent at any depth. Your own session id is `$CLAUDE_CODE_SESSION_ID`. A sub-agent you spawned has, as its `agents.agent_id`, the agent id the Agent tool returned.
-- An empty result is not proof of absence. Before you report "none", run the same query without its narrowest filter (or `count(*), max(ts)` over the table) and read `faults` for the window: hooks killed by a busy store or a missing binary leave rows there, not in `calls`.
+- An empty result is not proof of absence. Before you report "none", run the same query without its narrowest filter (or `count(*), max(ts)` over the table) and read `recording_loss` for the window: hooks killed by a busy store or a missing binary are counted there, not in `calls`.
 - Content is never stored. `calls.input` is sanitized JSON (per tool in [schema.md § calls](schema.md#calls)): Bash keeps its `command` with heredoc bodies and some operands cut, or only `command_bytes`; Edit and Write keep `file_path` and the byte counts of their text. Size an edit by `lines_added`, `lines_removed`, `file_bytes` and `file_bytes_before` (0 on a Write that created the file). Edits made through Bash (`sed -i`, a Python heredoc) carry no line counts.
-- `tool = 'Read'` undercounts reading: agents read mostly through Bash (`cat`, `sed -n`, `rg`). The files a Bash call touched are in `command_parts.files`, which only a report run fills.
+- `tool = 'Read'` undercounts reading: agents read mostly through Bash (`cat`, `sed -n`, `rg`). The files a Bash call touched are in `command_parts.files`, filled as each call is written; calls stored before that wait for a report run or `callmeter backfill`.
 - `context_tokens` is a request's whole prompt (`input_tokens + cache_read_tokens + cache_creation_tokens`), so peak context is `max(context_tokens)`. `sum(context_tokens)` re-counts the cached prefix at every request: label it "tokens processed", never "unique tokens". `thinking_tokens` is part of `output_tokens`, never added to it; NULL means not reported, not 0.
-- A request with `pending = 1` (its `request_id` starts `pending:`) has no final usage yet; exclude it from sums and say how many you excluded. `agents.total_tokens` and `tool_uses` are written when a stop is recorded or rebuilt, so NULL means a running agent or a lost stop; sum its `requests` instead. `agents.stopped IS NULL` is an agent still running or one whose stop was never recorded.
+- A request with `pending = 1` (its `request_id` starts `pending:`) has no final usage yet; exclude it from sums and say how many you excluded; with `unknowable = 1` it never will have, since its chat left no transcript. `agents.total_tokens` and `tool_uses` are written when a stop is recorded or rebuilt, so NULL means a running agent or a lost stop; sum its `requests` instead. `agents.stopped IS NULL` is an agent still running or one whose stop was never recorded.
 - Cost: `session_costs.cost_usd` is Claude Code's own cumulative USD per session (`model_costs` JSON per model, NULL when Claude Code gave no split), the number to quote for a chat; only sessions recorded by a recent callmeter on a recent Claude Code have a row, so count the sessions without one. `requests.cost_usd_micros` (USD millionths) prices each request: `cost_source = 'ledger'` is Claude Code's own price of that call, `'table'` is callmeter's embedded price list applied to the row's tokens (no web-search fee, no advisor iteration), set when the request is written (a row written by an older callmeter keeps its price or NULL), NULL is an unknown model or a pending row, never zero: count the NULLs and say the sum is a floor. A `gpt-` model's price is a list-equivalent, not a bill (that route runs on a ChatGPT subscription): label it so, and never quote `session_costs.model_costs` for a non-Claude model, which is Claude Code's fallback rate, not a price. `requests` rows with `source = 'ledger'` are calls no stored transcript request holds, usually side calls no transcript records (until its transcript request is written, a main-chat or sub-agent call can be one too), there only when a hook or a report run found a cost ledger; a chat's request sum is not `session_costs.cost_usd`: name the difference (`callmeter report cost` does, per chat), and the part of the total that predates the ledger (`PRE-LEDGER USD`: Claude Code restores its total on resume, so a chat resumed under a ledger keeps its earlier spend in `session_costs.cost_usd`). Their `agent_id` is NULL (main) or `?` (unknown), so a sum over agents is a floor for the sub-agents.
 - Numbers settle late. A session quiet for an hour is completed from its transcripts (missing sizes, pending requests, lost stops) only when a report runs (§ Never write to the store). Without one, say that a quiet session's numbers may be unsettled.
 - `tool` is the name as the model called it: a handful of calls refused by Claude Code carry a misspelt name such as `bash`.
@@ -49,6 +49,25 @@ The one exception is a report run, the store's own writer, and only when the use
 ## Recipes
 
 Every recipe runs as written inside `cmq "…"` or the heredoc form. `:sid` stands for a session id and `:aid` for an agent id: substitute the quoted literal (`'$CLAUDE_CODE_SESSION_ID'` inside double quotes expands in the shell).
+
+What happened to one chat, agent, call or request (its id or a prefix only it has): its rows, faults and log rows in time order, no SQL needed:
+
+```sh
+callmeter trace {id}
+```
+
+What was lost and why, with the ids `trace` takes:
+
+```sh
+callmeter report recording --since 7d
+```
+
+The same per day for a query of your own, before any sum over a window (a NULL `runs` is a day before runs were counted):
+
+```sql
+SELECT day, runs, failed, cut, lost, cause, chats_without_cost, datetime(last_ts/1000, 'unixepoch') AS last_event
+FROM recording_loss ORDER BY day DESC LIMIT 14;
+```
 
 Spend and peak context per agent in one session, main chat included:
 
@@ -79,7 +98,7 @@ Each Agent call in a session and the agent it started, with wall time:
 SELECT c.tool_use_id, coalesce(c.agent_id, '(main)') AS spawned_by,
        json_extract(c.input, '$.subagent_type') AS type, coalesce(a.model, json_extract(c.input, '$.model')) AS model,
        a.agent_id, datetime(a.started/1000, 'unixepoch') AS started_utc,
-       round((a.stopped - a.started)/60000.0, 1) AS wall_min, a.total_tokens, a.tool_uses
+       CASE WHEN a.stop_source IS NULL THEN round((a.stopped - a.started)/60000.0, 1) END AS wall_min, a.total_tokens, a.tool_uses
 FROM calls c LEFT JOIN agents a ON a.parent_tool_use_id = c.tool_use_id
 WHERE c.session_id = :sid AND c.tool IN ('Agent', 'Task')
 ORDER BY c.ts LIMIT 50;
@@ -124,7 +143,7 @@ FROM calls WHERE ts >= (strftime('%s','now') - 86400) * 1000
 GROUP BY tool ORDER BY bytes DESC LIMIT 15;
 ```
 
-Compactions, newest first (`agent_id` NULL is the main chat; the `PreCompact` and `PostCompact` events carry no agent id, so this table is the one that tells them apart):
+Compactions, newest first (`agent_id` NULL is the main chat; the `PreCompact` and `PostCompact` events carry no agent id, so this table is the one that tells them apart; a row with `source = 'inferred'` was not recorded but read off a halved context, so count it apart):
 
 ```sql
 SELECT datetime(ts/1000, 'unixepoch') AS utc, session_id, coalesce(agent_id, '(main)') AS agent, trigger,

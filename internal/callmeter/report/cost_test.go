@@ -293,3 +293,52 @@ func TestCostLabelsTheGPTSubtotalListEquivalent(t *testing.T) {
 		}
 	}
 }
+
+// seedCostChat stores one chat's Claude Code total and its sessions row.
+func seedCostChat(t *testing.T, store *callmeter.Store, session, startSource string, started, first, written time.Duration, usd float64) {
+	t.Helper()
+	exec(t, store, `INSERT INTO sessions (session_id, first_ts, last_ts, start_source) VALUES (?, ?, ?, ?)`,
+		session, ms(first), ms(written), startSource)
+	exec(t, store, `INSERT INTO session_costs (session_id, ts, started, cost_usd) VALUES (?, ?, ?, ?)`,
+		session, ms(written), ms(started), usd)
+}
+
+func TestCostTakesAForkedChatsParentOutOfItsTotal(t *testing.T) {
+	store := openStore(t)
+	// p stopped spending before f forked from it; q went on after g forked.
+	seedCostChat(t, store, "p", "startup", 10*time.Hour, 10*time.Hour, 6*time.Hour, 5)
+	seedPricedRequest(t, store, "rp", "p", "", 7*time.Hour, "hook", 1000000, "table", nil)
+	seedCostChat(t, store, "f", "fork", 10*time.Hour, 5*time.Hour, time.Hour, 8)
+	seedCostChat(t, store, "q", "startup", 20*time.Hour, 20*time.Hour, 2*time.Hour, 783)
+	seedPricedRequest(t, store, "rq", "q", "", 3*time.Hour, "hook", 1000000, "table", nil)
+	seedCostChat(t, store, "g", "fork", 20*time.Hour, 5*time.Hour, 4*time.Hour, 787)
+	// The harness's per-model costs of a fork hold its parent's spend too.
+	for chat, models := range map[string]string{"p": `{"m":5}`, "f": `{"m":7,"n":1}`, "g": `{"m":787}`} {
+		exec(t, store, `UPDATE session_costs SET model_costs = ? WHERE session_id = ?`, models, chat)
+	}
+	table, err := Cost(context.Background(), store, Filter{}, chatOf)
+	if err != nil {
+		t.Fatalf("Cost: %v", err)
+	}
+	got := map[string]string{}
+	for _, row := range table.Rows {
+		got[row[0]] = row[2]
+	}
+	for chat, want := range map[string]string{"chat-p": "5.00", "chat-f": "3.00", "chat-q": "783.00", "chat-g": "unknown (fork)"} {
+		if got[chat] != want {
+			t.Errorf("%s CLAUDE CODE USD = %q, want %q", chat, got[chat], want)
+		}
+	}
+	models := map[string]string{}
+	for _, row := range table.Rows {
+		models[row[0]] = row[10]
+	}
+	for chat, want := range map[string]string{"chat-p": "m=5.00", "chat-f": "m=2.00 n=1.00", "chat-g": "-"} {
+		if models[chat] != want {
+			t.Errorf("%s MODELS = %q, want %q", chat, models[chat], want)
+		}
+	}
+	hasNote(t, table, "791.00 USD in total over 3 sessions (Claude Code's own accounting)")
+	hasNote(t, table, "forked chats: 1 shows CLAUDE CODE USD less its parent's total at the fork, 1 shows unknown (fork): the parent's total then is not known, so it is not in the total; MODELS is less the parent's too, or - where unknown")
+	hasNote(t, table, "USD per chat (Claude Code's total): 0 attended -, 0 unattended -, 3 unknown (in neither average)")
+}

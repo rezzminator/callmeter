@@ -51,6 +51,7 @@ type Event struct {
 	PromptBytes    *int64
 	Detail         *string // sanitized JSON
 	SeatDir        *string
+	Origin         *string // a UserPromptSubmit's PromptOrigin
 }
 
 // LabelNotStored is what events.error_type or events.reason holds, followed by
@@ -107,6 +108,7 @@ func (e Event) columns() []column {
 	cs = add(cs, "task_id", e.TaskID)
 	cs = add(cs, "prompt_bytes", e.PromptBytes)
 	cs = add(cs, "detail", e.Detail)
+	cs = add(cs, "origin", e.Origin)
 	return add(cs, "seat_dir", e.SeatDir)
 }
 
@@ -155,12 +157,16 @@ type Session struct {
 	Host            *string
 	TZName          *string
 	TZOffsetMinutes *int64
+	Attended        *bool // what a SessionStart's environment says (Attended)
 }
 
 // InsertEvent writes e under the clash rule of insertEarliest (a payload
 // delivered twice is one row, the earliest delivery's) and reports whether a
 // row went in or was replaced.
 func (t *Tx) InsertEvent(ctx context.Context, e Event) (bool, error) {
+	if !t.complete {
+		e.Origin = nil
+	}
 	if e.Event == "" {
 		return false, fmt.Errorf("callmeter store %s: insert event %q without a hook_event_name", t.path, e.EventID)
 	}
@@ -747,6 +753,11 @@ func (t *Tx) TouchSession(ctx context.Context, s Session) error {
 		newest = add(newest, "transcript_path", s.TranscriptPath)
 	}
 
+	var attended []column
+	if t.complete {
+		attended = add(attended, "attended", s.Attended)
+	}
+
 	names := []string{"session_id", "first_ts", "last_ts", "engine"}
 	values := []any{s.SessionID, s.TS, s.TS, engineClaude}
 	sets := []string{
@@ -771,6 +782,11 @@ func (t *Tx) TouchSession(ctx context.Context, s Session) error {
 		sets = append(sets,
 			fmt.Sprintf("%[1]s = CASE WHEN %[2]s THEN excluded.%[1]s ELSE sessions.%[1]s END", c.name, wins),
 			fmt.Sprintf("%[1]s_ts = CASE WHEN %[2]s THEN excluded.%[1]s_ts ELSE sessions.%[1]s_ts END", c.name, wins))
+	}
+	for _, c := range attended {
+		names = append(names, c.name)
+		values = append(values, c.value)
+		sets = append(sets, mergeSet("sessions", c.name, KeepMax, nil))
 	}
 	marks := strings.TrimSuffix(strings.Repeat("?, ", len(names)), ", ")
 	statement := fmt.Sprintf("INSERT INTO sessions (%s) VALUES (%s) ON CONFLICT(session_id) DO UPDATE SET %s",

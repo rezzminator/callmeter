@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -885,6 +886,10 @@ func TestLedgerReadsRefuseAPathThatIsNoRegularFile(t *testing.T) {
 	got := <-report
 	if got.err != nil || got.sum.Files != 2 || got.sum.FilesSkipped != 2 || got.sum.Rows != 1 || got.sum.Side != 1 {
 		t.Errorf("the report run's ledger read = %+v, %v; want the pipe and the dangling link skipped, 1 side call from %s", got.sum, got.err, ledgerSession)
+	}
+	// The first cause is kept: the dangling link sorts before the pipe.
+	if !errors.Is(got.sum.SkipCause, fs.ErrNotExist) {
+		t.Errorf("skip cause = %v, want the dangling link's", got.sum.SkipCause)
 	}
 	scan := make(chan error, 1)
 	go func() {

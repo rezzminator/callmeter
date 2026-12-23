@@ -1,8 +1,16 @@
-// Package pluginlog is the plugin-log library: level files under one directory per plugin, rows bounded and
+// Package pluginlog is callmeter's one log door: level files under the plugin log directory, rows bounded and
 // keyed in one order, rotation past a cap, and rows held in memory across a failed write. It imports the standard
 // library only.
 //
-// This is callmeter's own logging module; edit it here.
+// An entry point opens it once and hands it on, by value or in its context:
+//
+//		log := pluginlog.Open("", getenv, stderr).Bind(session)
+//		log.Record(pluginlog.Row{Level: "info", Event: "prune-end", Msg: …, Where: …, Detail: pluginlog.Fields{pluginlog.FieldRows: n}})
+//		log.Failed(pluginlog.Row{Event: "report-failed", Where: …}, err, nil)
+//
+//	  - read.go: Read, the rows that name one id.
+//	  - open.go: Open, Bind, Failed, the level (CALLMETER_LOG_LEVEL), and the log a context carries (With, From).
+//	  - redact.go: the declared Fields, and what is cut from a row before it is written.
 package pluginlog
 
 import (
@@ -32,7 +40,7 @@ const (
 var levelFiles = map[string]string{"error": "errors.jsonl", "warning": "warnings.jsonl", "info": "info.jsonl", "debug": "debug.jsonl"}
 
 // Row is one level row. A Logger fills an empty TS with the writing time and an empty Plugin and Version with its own.
-// Detail carries operational metadata only, never prompt, transcript or tool bodies.
+// Detail holds declared fields (redact.go) alone.
 type Row struct {
 	TS      string `json:"ts"`
 	Plugin  string `json:"plugin"`
@@ -42,12 +50,7 @@ type Row struct {
 	Msg     string `json:"msg"`
 	Where   string `json:"where"`
 	Session string `json:"session,omitempty"`
-	Detail  any    `json:"detail,omitempty"`
-}
-
-type truncated struct {
-	Truncated bool `json:"truncated"`
-	Bytes     int  `json:"bytes"`
+	Detail  Fields `json:"detail,omitempty"`
 }
 
 // Dir is $PLUGIN_LOG_DIR/{plugin} when override is set, else {home}/.local/state/{plugin}/logs; "" is logging off.
@@ -81,7 +84,7 @@ func Encode(row Row) ([]byte, error) {
 	if err != nil || len(raw) <= RowMaxBytes {
 		return raw, err
 	}
-	row.Detail = truncated{Truncated: true, Bytes: len(raw)}
+	row.Detail = Fields{FieldTruncated: true, FieldBytes: len(raw)}
 	for _, field := range []*string{&row.Msg, &row.Session, &row.Where, &row.Event, &row.Plugin} {
 		whole := []rune(*field)
 		low, high := 0, len(whole)
@@ -123,7 +126,8 @@ type held struct {
 
 // Logger writes one plugin's rows under one directory. A row that cannot be written is held and written first by the
 // next Record; past HoldRows the oldest go, and the next write that succeeds carries a plugin-log-rows-dropped error
-// row counting them. The screen gets one line per failing streak, re-armed by a success, and never a row.
+// row counting them. The screen gets one line per failing streak, re-armed by a success, and an error row that could
+// not be written, since no other place holds it.
 type Logger struct {
 	mu      sync.Mutex
 	plugin  string
@@ -134,6 +138,8 @@ type Logger struct {
 	pending []held
 	lost    int
 	failing bool
+	floor   int    // the lowest rank written (Open)
+	home    string // written as ~ (Open)
 }
 
 // New is a Logger for plugin at version under dir ("" is logging off); an empty version is written as "unknown",
@@ -175,11 +181,16 @@ func For(plugin, version, dir string, screen io.Writer) *Logger {
 func (l *Logger) Record(row Row) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if rank, known := ranks[row.Level]; known && rank < l.floor {
+		return
+	}
+	row = scrub(row, l.home)
 	if l.dir == "" {
 		if !l.failing {
 			l.failing = true
 			l.say("plugin log off: no PLUGIN_LOG_DIR and no HOME")
 		}
+		l.unwritten(row)
 		return
 	}
 	if row.Plugin == "" {
@@ -203,6 +214,16 @@ func (l *Logger) Record(row Row) {
 		l.lost += over
 	}
 	l.flush()
+	if len(l.pending) > 0 {
+		l.unwritten(row)
+	}
+}
+
+// unwritten says on the screen an error row that reached no file.
+func (l *Logger) unwritten(row Row) {
+	if OnScreen(row.Level) {
+		l.say(row.Event + ": " + strings.NewReplacer("\r", " ", "\n", "; ").Replace(row.Msg))
+	}
 }
 
 // Held is how many rows wait for the next write.
@@ -214,7 +235,7 @@ func (l *Logger) Held() int {
 
 func (l *Logger) flush() {
 	if l.lost > 0 && len(l.pending) > 0 {
-		drop := Row{TS: l.pending[0].row.TS, Plugin: l.plugin, Version: l.version, Level: "error", Event: "plugin-log-rows-dropped", Msg: fmt.Sprintf("%d unwritten %s dropped past the %d-row hold", l.lost, plural(l.lost, "row was", "rows were"), HoldRows), Where: "internal/pluginlog/pluginlog.go#Logger.flush", Detail: map[string]int{"rows": l.lost}}
+		drop := Row{TS: l.pending[0].row.TS, Plugin: l.plugin, Version: l.version, Level: "error", Event: "plugin-log-rows-dropped", Msg: fmt.Sprintf("%d unwritten %s dropped past the %d-row hold", l.lost, plural(l.lost, "row was", "rows were"), HoldRows), Where: "internal/pluginlog/pluginlog.go#Logger.flush", Detail: Fields{FieldRows: l.lost}}
 		raw, err := Encode(drop)
 		if err == nil {
 			err = l.write(held{row: drop, raw: raw})
@@ -274,7 +295,7 @@ func (l *Logger) capped(source Row, file string) error {
 		// debug.jsonl is a bounded ring: its cap row stays in the fresh debug file at debug level.
 		level, target = "debug", "debug.jsonl"
 	}
-	raw, err := Encode(Row{TS: source.TS, Plugin: l.plugin, Version: l.version, Level: level, Event: "log-capped", Msg: fmt.Sprintf("level file exceeded %d bytes; moved aside", CapBytes), Where: "internal/pluginlog/pluginlog.go#Logger.write", Session: source.Session, Detail: map[string]string{"file": file}})
+	raw, err := Encode(Row{TS: source.TS, Plugin: l.plugin, Version: l.version, Level: level, Event: "log-capped", Msg: fmt.Sprintf("level file exceeded %d bytes; moved aside", CapBytes), Where: "internal/pluginlog/pluginlog.go#Logger.write", Session: source.Session, Detail: Fields{FieldFile: file}})
 	if err != nil {
 		return err
 	}

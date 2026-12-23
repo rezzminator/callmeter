@@ -1,12 +1,18 @@
 package callmeter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/rezzminator/callmeter/internal/sqlitedb"
 )
 
 // oldRows are rows as the store held them before the heredoc and free-text
@@ -19,11 +25,13 @@ var oldRows = []string{
 		('toolu_plain', 'Bash', 2, '/tmp/demo-proj', '{"command":"ls /tmp/demo-proj"}', NULL),
 		('toolu_message', 'SendMessage', 3, '/tmp/demo-proj', '{"message":"private-message","to":"helper"}', NULL),
 		('toolu_denied', 'Bash', 4, '/tmp/demo-proj', '{"command":"ls"}', 'denied by permission'),
-		('toolu_read', 'Read', 5, '/tmp/demo-proj', '{"file_path":"/tmp/demo-proj/a.txt"}', 'private-tool-output')`,
+		('toolu_read', 'Read', 5, '/tmp/demo-proj', '{"file_path":"/tmp/demo-proj/a.txt"}', 'private-tool-output'),
+		('toolu_key', 'Bash', 6, '/tmp/demo-proj', '{"command":"export K=sk-' || 'inventedinventedinvented"}', NULL)`,
 	`INSERT INTO command_parts (tool_use_id, seq, lang, program, args, files, parse_status, parser) VALUES
 		('toolu_heredoc', 0, 'sh', 'cat', '[]', '[]', 'ok', 1),
 		('toolu_heredoc', 1, 'sh', 'wc', '["-l"]', '[]', 'ok', 1),
-		('toolu_plain', 0, 'sh', 'ls', '[]', '[]', 'ok', 1)`,
+		('toolu_plain', 0, 'sh', 'ls', '[]', '[]', 'ok', 1),
+		('toolu_key', 0, 'sh', 'export', '["K=sk-' || 'inventedinventedinvented"]', '[]', 'ok', 1)`,
 	`INSERT INTO events (event_id, event, ts, detail) VALUES
 		('ev1', 'Notification', 6, '{"notification_type":"idle","message":"private-note"}'),
 		('ev2', 'Notification', 7, '{"notification_type":"idle","message_bytes":4}'),
@@ -56,14 +64,17 @@ func TestRedactRewritesStoredRows(t *testing.T) {
 			t.Fatalf("seed %q: %v", stmt, err)
 		}
 	}
-	counts, err := store.Redact(ctx)
+	counts, err := (&Backfiller{Store: store}).Redact(ctx)
 	if err != nil {
 		t.Fatalf("Redact: %v", err)
 	}
-	want := []RedactCount{{"calls.input", 2, nil}, {"calls.error", 2, nil}, {"events.detail", 4, nil}, {"faults.error", 2, nil},
-		{"stop_hook_runs.name", 0, nil}, {"command_parts", 2, nil}}
+	want := []RedactCount{{"calls.input", 3, nil}, {"calls.error", 2, nil}, {"events.detail", 4, nil}, {"faults.error", 2, nil},
+		{"stop_hook_runs.name", 0, nil}, {"command_parts", 3, nil}}
 	if !reflect.DeepEqual(counts, want) {
 		t.Fatalf("Redact = %v, want %v", counts, want)
+	}
+	if findings, err := Check(ctx, store.DB()); err != nil || len(findings) != 0 {
+		t.Fatalf("Check after Redact = %+v, %v; want nothing found", findings, err)
 	}
 	var dump string
 	if err := store.DB().QueryRow(`SELECT group_concat(COALESCE(input, '') || '|' || COALESCE(error, ''), char(10)) FROM calls`).Scan(&dump); err != nil {
@@ -126,7 +137,7 @@ func TestRedactRewritesStoredRows(t *testing.T) {
 	if err := store.DB().QueryRow(`SELECT count(*) FROM command_parts WHERE tool_use_id = 'toolu_plain'`).Scan(&parts); err != nil || parts != 1 {
 		t.Fatalf("the unchanged call's parts = %d (%v), want 1 kept", parts, err)
 	}
-	again, err := store.Redact(ctx)
+	again, err := (&Backfiller{Store: store}).Redact(ctx)
 	if err != nil {
 		t.Fatalf("second Redact: %v", err)
 	}
@@ -161,12 +172,12 @@ func TestRedactKeepsARowItCannotRead(t *testing.T) {
 			t.Fatalf("seed %q: %v", stmt, err)
 		}
 	}
-	counts, err := store.Redact(ctx)
+	counts, err := (&Backfiller{Store: store}).Redact(ctx)
 	if err != nil {
 		t.Fatalf("Redact: %v", err)
 	}
-	want := []RedactCount{{"calls.input", 2, []string{"toolu_torn"}}, {"calls.error", 2, nil}, {"events.detail", 0, []string{"bad"}},
-		{"faults.error", 0, nil}, {"stop_hook_runs.name", 0, nil}, {"command_parts", 2, nil}}
+	want := []RedactCount{{"calls.input", 3, []string{"toolu_torn"}}, {"calls.error", 2, nil}, {"events.detail", 0, []string{"bad"}},
+		{"faults.error", 0, nil}, {"stop_hook_runs.name", 0, nil}, {"command_parts", 3, nil}}
 	if !reflect.DeepEqual(counts, want) {
 		t.Fatalf("Redact = %v, want %v", counts, want)
 	}
@@ -243,7 +254,7 @@ func TestRedactRewritesProseHookNames(t *testing.T) {
 		return got
 	}
 	for pass, want := range []int64{1, 0} {
-		counts, err := store.Redact(ctx)
+		counts, err := (&Backfiller{Store: store}).Redact(ctx)
 		if err != nil {
 			t.Fatalf("Redact pass %d: %v", pass+1, err)
 		}
@@ -266,21 +277,168 @@ func TestRedactRewritesProseHookNames(t *testing.T) {
 	}
 }
 
-// TestUnredactedCallsCountsEveryBatch: the older-rules check sanitizes the
-// calls in batches across workers, so a store of more calls than one batch
-// holds, ending on a part batch, is counted whole: every third of 1,100 calls
-// holds a description stored before its rule (366), the rest a bare command.
-func TestUnredactedCallsCountsEveryBatch(t *testing.T) {
-	ctx := context.Background()
+// seedOlderCalls stores n calls under an older rule, each with one part, in
+// rowid order toolu_1..toolu_n.
+func seedOlderCalls(t *testing.T, n int) *Store {
+	t.Helper()
 	store := openTestStore(t)
-	if _, err := store.DB().ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1100)
-		INSERT INTO calls (tool_use_id, tool, ts, input)
-		SELECT 'toolu_' || i, 'Bash', i, CASE WHEN i % 3 = 0
-			THEN '{"command":"ls","description":"private-description"}' ELSE '{"command":"ls"}' END FROM n`); err != nil {
-		t.Fatalf("seed calls: %v", err)
+	for _, statement := range []string{
+		`INSERT INTO calls (tool_use_id, tool, ts, input) SELECT 'toolu_' || i, 'Bash', i,
+			'{"command":"ls","description":"private-description"}' FROM n`,
+		`INSERT INTO command_parts (tool_use_id, seq, lang, program, args, files, parse_status, parser)
+			SELECT 'toolu_' || i, 0, 'sh', 'ls', '[]', '[]', 'ok', 1 FROM n`,
+	} {
+		if _, err := store.DB().Exec(fmt.Sprintf("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d) ", n) + statement); err != nil {
+			t.Fatalf("seed calls: %v", err)
+		}
 	}
-	got, err := store.UnredactedCalls(ctx)
-	if err != nil || got != 366 {
-		t.Fatalf("UnredactedCalls = %d, %v; want 366, nil", got, err)
+	return store
+}
+
+// olderLeft is the calls still under the older rule, the parts stored, and the
+// calls under the older rule that lost their part.
+func olderLeft(t *testing.T, store *Store) [3]int {
+	t.Helper()
+	var left [3]int
+	if err := store.DB().QueryRow(`SELECT
+		(SELECT count(*) FROM calls WHERE input LIKE '%private-description%'),
+		(SELECT count(*) FROM command_parts),
+		(SELECT count(*) FROM calls c WHERE input LIKE '%private-description%'
+			AND NOT EXISTS (SELECT 1 FROM command_parts p WHERE p.tool_use_id = c.tool_use_id))`).Scan(&left[0], &left[1], &left[2]); err != nil {
+		t.Fatal(err)
+	}
+	return left
+}
+
+func redacted(input, parts int64) []RedactCount {
+	return []RedactCount{{"calls.input", input, nil}, {"calls.error", 0, nil}, {"events.detail", 0, nil},
+		{"faults.error", 0, nil}, {"stop_hook_runs.name", 0, nil}, {"command_parts", parts, nil}}
+}
+
+// 1,100 rows are three writes, and another connection takes the write lock and
+// commits between any two of them.
+func TestRedactLetsAnotherWriterInBetweenBatches(t *testing.T) {
+	store := seedOlderCalls(t, 1100)
+	probe, err := sqlitedb.OpenReadWrite(store.path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	writes := 0
+	b := &Backfiller{Store: store, Pause: func() {
+		writes++
+		if _, err := probe.Exec("INSERT INTO faults (ts, stage, error) VALUES (1, 'binary', 'probe')"); err != nil {
+			t.Errorf("a second connection's write after batch %d: %v, want it to succeed", writes, err)
+		}
+	}}
+	counts, err := b.Redact(context.Background())
+	if err != nil || !reflect.DeepEqual(counts, redacted(1100, 1100)) {
+		t.Fatalf("Redact = %v, %v; want %v", counts, err, redacted(1100, 1100))
+	}
+	if probes := count(t, store, "faults"); writes != 3 || probes != 3 {
+		t.Fatalf("%d writes and %d rows of the second connection, want 3 and 3", writes, probes)
+	}
+}
+
+// A hook rewriting a row between the pass's read and its write leaves no old
+// text behind: the row is read again.
+func TestRedactReadsAgainARowChangedUnderIt(t *testing.T) {
+	store := seedOlderCalls(t, 1100)
+	writes := 0
+	b := &Backfiller{Store: store, Pause: func() {
+		if writes++; writes == 1 {
+			if _, err := store.DB().Exec("UPDATE calls SET input = input || ' ' WHERE rowid = (SELECT MAX(rowid) FROM calls)"); err != nil {
+				t.Errorf("rewrite the last call: %v", err)
+			}
+		}
+	}}
+	counts, err := b.Redact(context.Background())
+	if err != nil || !reflect.DeepEqual(counts, redacted(1100, 1100)) {
+		t.Fatalf("Redact = %v, %v; want %v", counts, err, redacted(1100, 1100))
+	}
+}
+
+// A run stopped after its first write leaves every row whole, rewritten with
+// its parts gone or as stored with them, and the next run finishes the rest.
+func TestRedactStoppedIsFinishedByTheNextRun(t *testing.T) {
+	store := seedOlderCalls(t, 1100)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	counts, err := (&Backfiller{Store: store, Pause: stop}).Redact(ctx)
+	if !errors.Is(err, context.Canceled) || !reflect.DeepEqual(counts, []RedactCount{{"calls.input", 500, nil}, {"command_parts", 500, nil}}) {
+		t.Fatalf("stopped Redact = %v, %v; want 500 inputs, 500 parts and context.Canceled", counts, err)
+	}
+	if got := olderLeft(t, store); got != [3]int{600, 600, 0} {
+		t.Fatalf("after the stop: older calls, parts, older calls without parts = %v, want [600 600 0]", got)
+	}
+	counts, err = (&Backfiller{Store: store}).Redact(context.Background())
+	if err != nil || !reflect.DeepEqual(counts, redacted(600, 600)) {
+		t.Fatalf("next Redact = %v, %v; want %v", counts, err, redacted(600, 600))
+	}
+	if got := olderLeft(t, store); got != [3]int{} {
+		t.Fatalf("after the next run: %v, want nothing left", got)
+	}
+}
+
+// A row another writer changes after it was read keeps that writer's value and
+// its parts.
+func TestRedactDoesNotOverwriteARowChangedSinceItWasRead(t *testing.T) {
+	store := seedOlderCalls(t, 1100)
+	changed := false
+	b := &Backfiller{Store: store, Pause: func() {
+		if changed {
+			return
+		}
+		changed = true
+		if _, err := store.DB().Exec(`UPDATE calls SET input = '{"command":"pwd"}' WHERE tool_use_id = 'toolu_1100'`); err != nil {
+			t.Error(err)
+		}
+	}}
+	counts, err := b.Redact(context.Background())
+	if err != nil || !reflect.DeepEqual(counts, redacted(1099, 1099)) {
+		t.Fatalf("Redact = %v, %v; want %v", counts, err, redacted(1099, 1099))
+	}
+	var input string
+	var parts int
+	if err := store.DB().QueryRow(`SELECT input, (SELECT count(*) FROM command_parts WHERE tool_use_id = 'toolu_1100')
+		FROM calls WHERE tool_use_id = 'toolu_1100'`).Scan(&input, &parts); err != nil {
+		t.Fatal(err)
+	}
+	if input != `{"command":"pwd"}` || parts != 1 {
+		t.Fatalf("the changed row = %s with %d parts, want the other writer's value and 1 part", input, parts)
+	}
+}
+
+// Text a rewrite removes is zeroed where it was and dropped from the
+// write-ahead log: a long value fills pages of its own, which the rewrite
+// frees.
+func TestRedactZeroesRemovedTextAndEmptiesTheLog(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.DB().Exec(`INSERT INTO calls (tool_use_id, tool, ts, input) VALUES ('toolu_long', 'Bash', 1,
+		'{"command":"ls","description":"' || replace(hex(zeroblob(1000)), '00', 'private-description ') || '"}')`); err != nil {
+		t.Fatal(err)
+	}
+	held := func() (n int) {
+		for _, name := range []string{store.path, store.path + "-wal"} {
+			content, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n += bytes.Count(content, []byte("private-description"))
+		}
+		return n
+	}
+	if held() < 900 {
+		t.Fatalf("the seeded files hold the text %d times, want 900 or more", held())
+	}
+	b := &Backfiller{Store: store}
+	if _, err := b.Redact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if emptied, err := b.TruncateWAL(context.Background()); err != nil || !emptied {
+		t.Fatalf("TruncateWAL = %v, %v; want the log emptied", emptied, err)
+	}
+	if n := held(); n != 0 {
+		t.Fatalf("%s and its log hold the removed text %d times, want 0", store.path, n)
 	}
 }

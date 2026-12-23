@@ -28,9 +28,6 @@ const (
 	weeklyWindow = 70 * 24 * time.Hour
 	// searchBudget bounds the search for unhooked homes.
 	searchBudget = time.Minute
-	// recoverBudget bounds the settling of quiet chats, which on a big store
-	// left alone for long outlasts hostWait.
-	recoverBudget = 45 * time.Second
 	// hostWait bounds the machines' answers, asked all at once: each one's own
 	// search and a first reading of its unhooked homes included. This machine's
 	// own reading before it and hostWait stay under the 10 minutes a command
@@ -79,8 +76,7 @@ func localUsage(ctx context.Context, db *callmeter.Store, cfg config.Config, sin
 	found, err := db.IngestUnhooked(ctx, search)
 	gaps := unhookedGaps(found)
 	if err != nil {
-		fmt.Fprintf(stderr, "callmeter: read unhooked homes: %v\n", err)
-		pluginLog(stderr, getenv, "warning", "unhooked-failed", "internal/callmeter/command/weeklylimit.go#localUsage", err.Error())
+		sayFailed(stderr, getenv, "warning", "unhooked-failed", "internal/callmeter/command/weeklylimit.go#localUsage", err, "callmeter: read unhooked homes")
 		gaps = append(gaps, report.Gap{Text: "the homes without the hooks could not all be read: their spend is missing", Low: true})
 	}
 	host, err := os.Hostname()
@@ -105,6 +101,9 @@ func unhookedGaps(found callmeter.UnhookedSummary) (gaps []report.Gap) {
 	if found.Unreadable > 0 {
 		gaps = append(gaps, report.Gap{Text: fmt.Sprintf("%d transcripts or directories of homes without the hooks could not be read", found.Unreadable), Low: true})
 	}
+	if found.Closed > 0 {
+		gaps = append(gaps, report.Gap{Text: fmt.Sprintf("%d directories could not be listed in the search for homes without the hooks: a home under one is not counted", found.Closed)})
+	}
 	if found.Partial > 0 {
 		gaps = append(gaps, report.Gap{Text: fmt.Sprintf("%d transcripts of homes without the hooks hold lines that did not decode: a request in them is not counted", found.Partial), Low: true})
 	}
@@ -121,8 +120,7 @@ func gatherUsage(ctx context.Context, own *report.Usage, hosts, files []string, 
 	in := &report.WeeklyLimitInput{Now: now, Usages: []*report.Usage{own}}
 	add := func(name string, usage *report.Usage, err error) {
 		if err != nil {
-			fmt.Fprintf(stderr, "callmeter: weekly-limit: %s: %v\n", name, err)
-			pluginLog(stderr, getenv, "warning", "host-unread", "internal/callmeter/command/weeklylimit.go#gatherUsage", err.Error())
+			sayFailed(stderr, getenv, "warning", "host-unread", "internal/callmeter/command/weeklylimit.go#gatherUsage", err, "callmeter: weekly-limit: %s", name)
 			in.Gaps = append(in.Gaps, report.Gap{Text: fmt.Sprintf("%s is NOT counted: %v", name, err), Low: true})
 			return
 		}

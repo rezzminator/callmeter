@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -154,5 +155,48 @@ func TestOpenersReachAPathWithURICharacters(t *testing.T) {
 	var count int
 	if err := database.QueryRow("SELECT count(*) FROM marker").Scan(&count); err != nil {
 		t.Fatalf("read-write handle does not see the store's table: %v", err)
+	}
+}
+
+// TestStoreFilesAreTheOwnersAlone: a new database, its -wal and its -shm are
+// 0600 whatever the umask, and Tighten takes the others' rights off an older
+// one and its directory, leaving the owner's.
+func TestStoreFilesAreTheOwnersAlone(t *testing.T) {
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
+	path := filepath.Join(t.TempDir(), "state", "store.db")
+	database, err := OpenStore(context.Background(), path, storeTestBusy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.Exec("CREATE TABLE t (a)"); err != nil {
+		t.Fatal(err)
+	}
+	modes := func() string {
+		var out []string
+		for _, name := range []string{filepath.Dir(path), path, path + "-wal", path + "-shm"} {
+			info, err := os.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, info.Mode().Perm().String())
+		}
+		return strings.Join(out, " ")
+	}
+	const private = "-rwx------ -rw------- -rw------- -rw-------"
+	if got := modes(); got != private {
+		t.Errorf("a new store is %s, want %s", got, private)
+	}
+	for name, mode := range map[string]os.FileMode{filepath.Dir(path): 0o755, path: 0o644, path + "-wal": 0o664, path + "-shm": 0o606} {
+		if err := os.Chmod(name, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if failed := Tighten(path); len(failed) != 0 {
+		t.Errorf("Tighten: %v", failed)
+	}
+	if got := modes(); got != private {
+		t.Errorf("a tightened store is %s, want %s", got, private)
 	}
 }

@@ -1,4 +1,4 @@
-package main
+package reconcile
 
 import (
 	"bufio"
@@ -49,6 +49,7 @@ type message struct {
 	ts                                    int64
 	endTS                                 int64 // the line that set a turn-ending stop_reason (set, not tool_use); 0: none
 	usage                                 tokens
+	write5m, write1h                      *int64 // the cache write split by lifetime, when the line carries one
 	toolIDs                               map[string]bool
 }
 
@@ -287,6 +288,10 @@ type line struct {
 			Output        int64 `json:"output_tokens"`
 			CacheRead     int64 `json:"cache_read_input_tokens"`
 			CacheCreation int64 `json:"cache_creation_input_tokens"`
+			Split         *struct {
+				Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
+				Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
+			} `json:"cache_creation"`
 		} `json:"usage"`
 	} `json:"message"`
 }
@@ -686,6 +691,9 @@ func (w *world) assistant(t *transcript, l *line, blocks []block, ms int64, n in
 	}
 	if m.Usage != nil {
 		msg.usage = tokens{input: m.Usage.Input, output: m.Usage.Output, cacheRead: m.Usage.CacheRead, cacheCreation: m.Usage.CacheCreation}
+		if split := m.Usage.Split; split != nil {
+			msg.write5m, msg.write1h = &split.Ephemeral5m, &split.Ephemeral1h
+		}
 	}
 	if m.StopReason != nil && *m.StopReason != "" {
 		msg.stopReason = *m.StopReason

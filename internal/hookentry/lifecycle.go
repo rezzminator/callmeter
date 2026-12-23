@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
-	"github.com/rezzminator/callmeter/internal/faultlog"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
@@ -102,6 +101,10 @@ func (run *callmeterRun) eventOf() *callmeter.Event {
 		e.ToolName = presentString(p.ToolName)
 	case "UserPromptSubmit":
 		e.PromptBytes = run.stringBytes("prompt", p.Prompt)
+		var prompt string
+		if json.Unmarshal(p.Prompt, &prompt) == nil {
+			e.Origin = callmeter.PromptOrigin(prompt, callmeter.Attended(run.getenv("CLAUDE_CODE_ENTRYPOINT")))
+		}
 	case "UserPromptExpansion":
 		e.CommandName, e.PromptBytes = presentString(p.CommandName), run.stringBytes("prompt", p.Prompt)
 	case "TaskCreated", "TaskCompleted":
@@ -190,14 +193,9 @@ func (run *callmeterRun) recoverTurnEnd() {
 		return // as sweepRequests: no file to read is no fault
 	}
 	end, err := callmeter.TranscriptTurnEnd(p.TranscriptPath)
-	if errors.Is(err, fs.ErrNotExist) {
+	run.transcriptRead("", "", err, nil)
+	if err != nil && !callmeter.LinesSkipped(err) {
 		return
-	}
-	if err != nil {
-		run.fault(callmeter.StageTranscript, "", err)
-		if !callmeter.LinesSkipped(err) {
-			return
-		}
 	}
 	if end.Event == "" {
 		return
@@ -311,6 +309,11 @@ func (run *callmeterRun) runRows(tx *callmeter.Tx) error {
 	if err := tx.TouchSession(run.ctx, run.sessionOf()); err != nil {
 		return err
 	}
+	if run.transcript != run.stored {
+		if err := tx.ObserveTranscript(run.ctx, run.payload.SessionID, run.transcript, run.now); err != nil {
+			return err
+		}
+	}
 	if run.endsTurn {
 		// This hook's own turn end, written in the same transaction, replaces
 		// the one SessionEnd or a quiet-session recovery rebuilt from the
@@ -341,6 +344,12 @@ func (run *callmeterRun) runRows(tx *callmeter.Tx) error {
 			return err
 		}
 	}
+	// The turn and its prompt's event land in either order.
+	if run.turn != nil || (run.event != nil && run.event.Event == "UserPromptSubmit") {
+		if err := tx.StampTurnOrigin(run.ctx, run.payload.SessionID, run.payload.PromptID); err != nil {
+			return err
+		}
+	}
 	if run.agentTurns {
 		if run.payload.HookEventName == callmeter.EventSubagentStop {
 			// This hook's own SubagentStop replaces the one a quiet-session
@@ -355,7 +364,14 @@ func (run *callmeterRun) runRows(tx *callmeter.Tx) error {
 		}
 	}
 	if run.refresh {
-		return tx.RefreshSession(run.ctx, run.payload.SessionID)
+		if err := tx.RefreshSession(run.ctx, run.payload.SessionID); err != nil {
+			return err
+		}
+	}
+	if run.transcript == callmeter.TranscriptStateAbsent {
+		// The requests of a chat that ended without one are never read.
+		_, err := tx.MarkUnknowable(run.ctx, run.payload.SessionID, false)
+		return err
 	}
 	return nil
 }
@@ -371,14 +387,20 @@ func (run *callmeterRun) sessionOf() callmeter.Session {
 		SeatDir:        run.seat.dir,
 		ConfigDir:      run.seat.configDir,
 	}
+	if p.HookEventName == callmeter.EventSessionStart {
+		s.Attended = callmeter.Attended(run.getenv("CLAUDE_CODE_ENTRYPOINT"))
+	}
 	host, err := os.Hostname()
 	if err != nil {
 		// The session row lands without its host; the gap is said, not hidden.
-		faultlog.FailureAt(run.stderr, run.sink, "host", p.SessionID, "", fmt.Errorf("read the host name: %w", err), pluginlog.Row{Level: "warning", Event: "host-unreadable", Where: "internal/hookentry/lifecycle.go#sessionOf"})
+		run.say("host", "", fmt.Errorf("read the host name: %w", err), pluginlog.Row{Level: "warning", Event: "host-unreadable", Where: "internal/hookentry/lifecycle.go#sessionOf"})
 	} else {
 		s.Host = presentString(host)
 	}
-	zone := hostZone(run.getenv, time.UnixMilli(run.now))
+	zone, zoneErr := hostZone(run.getenv, time.UnixMilli(run.now))
+	if zoneErr != nil {
+		run.say("host", "", zoneErr, pluginlog.Row{Level: "warning", Event: "zone-unreadable", Where: "internal/hookentry/lifecycle.go#sessionOf"})
+	}
 	s.TZName, s.TZOffsetMinutes = zone.name, &zone.offsetMinutes
 	return s
 }
@@ -399,12 +421,15 @@ type zone struct {
 // is a copy, not a link, names no zone, so the name stays NULL rather than a
 // guess. The offset is that zone's (the process's local zone without a name)
 // at now.
-func hostZone(getenv paths.Getenv, now time.Time) zone {
+func hostZone(getenv paths.Getenv, now time.Time) (zone, error) {
+	var unread error // a zone that is named and does not load is replaced, and said
 	location := time.Local
 	var name *string
 	if tz := strings.TrimPrefix(getenv("TZ"), ":"); tz != "" && tz != "Local" {
 		if loaded, err := time.LoadLocation(tz); err == nil {
 			location, name = loaded, &tz
+		} else {
+			unread = fmt.Errorf("load the time zone TZ names: %w", err)
 		}
 	}
 	if name == nil {
@@ -413,10 +438,12 @@ func hostZone(getenv paths.Getenv, now time.Time) zone {
 				linked := target[i+len("zoneinfo/"):]
 				if loaded, err := time.LoadLocation(linked); err == nil {
 					location, name = loaded, &linked
+				} else {
+					unread = errors.Join(unread, fmt.Errorf("load the machine's time zone %s: %w", linked, err))
 				}
 			}
 		}
 	}
 	_, offset := now.In(location).Zone()
-	return zone{name: name, offsetMinutes: int64(offset / 60)}
+	return zone{name: name, offsetMinutes: int64(offset / 60)}, unread
 }

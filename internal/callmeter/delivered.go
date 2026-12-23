@@ -142,7 +142,42 @@ const (
 	OutcomeDeniedByPermission = "denied by permission"
 	OutcomeRejectedByUser     = "rejected or interrupted by the user"
 	OutcomeRefused            = "refused by Claude Code"
+	OutcomeAgentLimit         = "refused: agent limit" // a spawn past the harness's depth or concurrency limit
+	OutcomeMCPError           = "MCP tool error"
 )
+
+// agentLimits are what the harness's refusal of a spawn says.
+var agentLimits = []string{
+	"Concurrent subagent limit reached", "instead of spawning another agent", "New agents cannot be started",
+}
+
+// agentLimitBytes is the longest a refusal of a spawn runs: a longer result
+// is a sub-agent's own answer, whatever it quotes.
+// shortcut: a shorter answer quoting a limit reads as the refusal; test the
+// result's error flag where the caller has one once that happens.
+const agentLimitBytes = 600
+
+// CallOutcome is ResultOutcome for a call of tool: a spawn the agent limit
+// refused is told apart from any other refusal.
+func CallOutcome(tool, text string) (outcome string, failed bool) {
+	if (tool == "Agent" || tool == "Task") && len(text) <= agentLimitBytes && slices.ContainsFunc(agentLimits, func(limit string) bool { return strings.Contains(text, limit) }) {
+		return OutcomeAgentLimit, true
+	}
+	return ResultOutcome(text)
+}
+
+// FailureClass is the stored error of a failed call of tool: its outcome, else
+// SanitizeError's, else an MCP tool's error; never the text.
+func FailureClass(tool, text string) string {
+	if outcome, refused := CallOutcome(tool, text); refused {
+		return outcome
+	}
+	stored := SanitizeError(text)
+	if stored == ErrorNotStored && strings.HasPrefix(tool, "mcp__") {
+		return OutcomeMCPError
+	}
+	return stored
+}
 
 // toolUseError opens the result of a call the harness refused to run (a
 // blocked command, a tool the session lacks, an Edit whose old_string is not
@@ -310,10 +345,10 @@ func resultsOf(line []byte, ids []string, tools map[string]string, found map[str
 			lost = append(lost, fmt.Errorf("tool_result %s: %w", block.ToolUseID, err))
 			continue
 		}
-		outcome, refused := ResultOutcome(text)
+		outcome, refused := CallOutcome(tools[block.ToolUseID], text)
 		failed := block.IsError || refused
 		if failed && outcome == "" {
-			outcome = SanitizeError(text)
+			outcome = FailureClass(tools[block.ToolUseID], text)
 		}
 		result := Result{Bytes: int64(len(text)), Failed: failed, Outcome: outcome, Refused: refused}
 		if hasUseResult && !failed { // a failed call's whole output is its text

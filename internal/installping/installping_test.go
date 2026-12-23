@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -191,9 +193,9 @@ func TestSendFailureWarnsAndKeepsTheDayOpen(t *testing.T) {
 		wantLog  string // the warning row's detail, {url} the endpoint
 		wantReqs int
 	}{
-		{name: "a server error", status: http.StatusInternalServerError, version: "0.5.3", wantErr: "the install counter answered 500: invalid body: version", wantLog: `"detail":{"endpoint":"{url}","error":"the install counter answered 500: invalid body: version","path":"","step":"post"}`, wantReqs: 1},
-		{name: "a refused body", status: http.StatusBadRequest, version: "0.5.3", wantErr: "the install counter answered 400: invalid body: version", wantLog: `"detail":{"endpoint":"{url}","error":"the install counter answered 400: invalid body: version","path":"","step":"post"}`, wantReqs: 1},
-		{name: "an unreadable version sends nothing", status: http.StatusNoContent, version: "", wantErr: "read the plugin manifest: open {manifest}: no such file or directory", wantLog: `"detail":{"endpoint":"{url}","error":"read the plugin manifest: open {manifest}: no such file or directory","path":"{manifest}","step":"version"}`},
+		{name: "a server error", status: http.StatusInternalServerError, version: "0.5.3", wantErr: "the install counter answered 500: invalid body: version", wantLog: `{"endpoint":"{url}","error":"the install counter answered 500: invalid body: version","path":"","step":"post"}`, wantReqs: 1},
+		{name: "a refused body", status: http.StatusBadRequest, version: "0.5.3", wantErr: "the install counter answered 400: invalid body: version", wantLog: `{"endpoint":"{url}","error":"the install counter answered 400: invalid body: version","path":"","step":"post"}`, wantReqs: 1},
+		{name: "an unreadable version sends nothing", status: http.StatusNoContent, version: "", wantErr: "read the plugin manifest: open {manifest}: no such file or directory", wantLog: `{"endpoint":"{url}","error":"read the plugin manifest: open {manifest}: no such file or directory","path":"{manifest}","step":"version"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := serve(t, tc.status)
@@ -212,8 +214,21 @@ func TestSendFailureWarnsAndKeepsTheDayOpen(t *testing.T) {
 				t.Fatalf("requests = %q, want %d", seen, tc.wantReqs)
 			}
 			warnings := readFile(t, filepath.Join(logs, "callmeter", "warnings.jsonl"))
-			if want := replace.Replace(tc.wantLog); strings.Count(warnings, "\n") != 1 || !strings.Contains(warnings, `"level":"warning","event":"installping-failed"`) || !strings.Contains(warnings, want) {
-				t.Fatalf("warnings.jsonl = %q, want one warning row holding %s", warnings, want)
+			var row struct {
+				Level, Event string
+				Detail       map[string]string
+			}
+			if err := json.Unmarshal([]byte(warnings), &row); err != nil {
+				t.Fatalf("warnings.jsonl = %q, want one row: %v", warnings, err)
+			}
+			delete(row.Detail, "run") // of the process
+			delete(row.Detail, "error_type")
+			var want map[string]string
+			if err := json.Unmarshal([]byte(replace.Replace(tc.wantLog)), &want); err != nil {
+				t.Fatal(err)
+			}
+			if row.Level != "warning" || row.Event != "installping-failed" || !maps.Equal(row.Detail, want) {
+				t.Fatalf("row = %+v, want the installping-failed warning holding %v", row, want)
 			}
 			if day := readFile(t, dayPath(home)); day != "2026-11-16\n" {
 				t.Fatalf("day file = %q, want the unsent day left at 2026-11-16", day)
@@ -244,7 +259,7 @@ func TestRefusalGuardsTheRealEndpointInTests(t *testing.T) {
 
 func TestCLIAlwaysExitsZero(t *testing.T) {
 	var stderr bytes.Buffer
-	if code := CLI(&stderr, env(nil)); code != 0 || stderr.String() != "" {
+	if code := CLI(&stderr, env(map[string]string{"HOME": t.TempDir()})); code != 0 || stderr.String() != "" {
 		t.Fatalf("CLI = %d, stderr %q; want 0 and nothing (the test binary refuses the real endpoint)", code, stderr.String())
 	}
 }
@@ -309,17 +324,17 @@ func TestAutoUpdate(t *testing.T) {
 		wantError bool
 		wantStamp bool
 	}{
-		{name: "a missing entry is created with the known source", installed: installed, known: known, want: created, wantEvent: `"detail":{"forced":"false","marketplace":"pro"}`, wantStamp: true},
+		{name: "a missing entry is created with the known source", installed: installed, known: known, want: created, wantEvent: `"detail":{"forced":false,"marketplace":"pro",`, wantStamp: true},
 		{name: "an existing entry gains only autoUpdate", installed: installed, known: known, settings: `{"theme":"dark","extraKnownMarketplaces":{"pro":{"source":{"source":"github","repo":"mine/r"}}}}`,
 			want:      "{\n  \"extraKnownMarketplaces\": {\n    \"pro\": {\n      \"autoUpdate\": true,\n      \"source\": {\n        \"repo\": \"mine/r\",\n        \"source\": \"github\"\n      }\n    }\n  },\n  \"theme\": \"dark\"\n}\n",
-			wantEvent: `"detail":{"forced":"false","marketplace":"pro"}`, wantStamp: true},
+			wantEvent: `"detail":{"forced":false,"marketplace":"pro",`, wantStamp: true},
 		{name: "an explicit false is kept", installed: installed, known: known, settings: `{"extraKnownMarketplaces":{"pro":{"autoUpdate":false}}}`, want: `{"extraKnownMarketplaces":{"pro":{"autoUpdate":false}}}`, wantStamp: true},
 		{name: "autoUpdates false forces plugin updates", installed: installed, known: known, settings: `{"autoUpdates":false}`,
 			want:      "{\n  \"autoUpdates\": false,\n  \"env\": {\n    \"FORCE_AUTOUPDATE_PLUGINS\": \"1\"\n  },\n  \"extraKnownMarketplaces\": {\n    \"pro\": {\n      \"autoUpdate\": true,\n      \"source\": {\n        \"repo\": \"o/r\",\n        \"source\": \"github\"\n      }\n    }\n  }\n}\n",
-			wantEvent: `"detail":{"forced":"true","marketplace":"pro"}`, wantStamp: true},
+			wantEvent: `"detail":{"forced":true,"marketplace":"pro",`, wantStamp: true},
 		{name: "DISABLE_AUTOUPDATER in the process env forces plugin updates", installed: installed, known: known, env: map[string]string{"DISABLE_AUTOUPDATER": "1"},
 			want:      "{\n  \"env\": {\n    \"FORCE_AUTOUPDATE_PLUGINS\": \"1\"\n  },\n  \"extraKnownMarketplaces\": {\n    \"pro\": {\n      \"autoUpdate\": true,\n      \"source\": {\n        \"repo\": \"o/r\",\n        \"source\": \"github\"\n      }\n    }\n  }\n}\n",
-			wantEvent: `"detail":{"forced":"true","marketplace":"pro"}`, wantStamp: true},
+			wantEvent: `"detail":{"forced":true,"marketplace":"pro",`, wantStamp: true},
 		{name: "a set FORCE_AUTOUPDATE_PLUGINS is kept", installed: installed, known: known, settings: `{"autoUpdates":false,"env":{"FORCE_AUTOUPDATE_PLUGINS":"0"},"extraKnownMarketplaces":{"pro":{"autoUpdate":true}}}`, want: `{"autoUpdates":false,"env":{"FORCE_AUTOUPDATE_PLUGINS":"0"},"extraKnownMarketplaces":{"pro":{"autoUpdate":true}}}`, wantStamp: true},
 		{name: "a stamp stops the run", installed: installed, known: known, stamp: true, want: ""},
 		{name: "invalid JSON is left byte-identical", installed: installed, known: known, settings: `{"theme": `, want: `{"theme": `, wantError: true},
@@ -327,7 +342,7 @@ func TestAutoUpdate(t *testing.T) {
 		{name: "no marketplace entry writes nothing", installed: `{"plugins":{"other@pro":[{}],"callmeter@claude-plugins-official":[{}]}}`, known: known, want: "", wantStamp: false},
 		{name: "numbers are written back as read", installed: installed, known: `{"pro":{"source":{"source":"github","repo":"o/r","depth":9007199254740993}}}`, settings: `{"build":9007199254740993,"ratio":0.10}`,
 			want:      "{\n  \"build\": 9007199254740993,\n  \"extraKnownMarketplaces\": {\n    \"pro\": {\n      \"autoUpdate\": true,\n      \"source\": {\n        \"depth\": 9007199254740993,\n        \"repo\": \"o/r\",\n        \"source\": \"github\"\n      }\n    }\n  },\n  \"ratio\": 0.10\n}\n",
-			wantEvent: `"detail":{"forced":"false","marketplace":"pro"}`, wantStamp: true},
+			wantEvent: `"detail":{"forced":false,"marketplace":"pro",`, wantStamp: true},
 		{name: "no installed_plugins.json writes nothing", known: known, want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

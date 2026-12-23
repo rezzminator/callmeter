@@ -11,7 +11,8 @@ import (
 // when, the trigger, the context size before and after, the tokens freed
 // (before minus after), the running total Claude Code dropped in the session
 // and how long the compaction took. A size the transcript did not carry is "-",
-// never 0. The note totals the window's compactions.
+// never 0. The note totals the window's recorded compactions; inferred ones are
+// counted apart.
 func Compactions(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf) (*Table, error) {
 	n := newNames(nameOf)
 	t := &Table{
@@ -27,7 +28,7 @@ func Compactions(ctx context.Context, store *callmeter.Store, f Filter, nameOf N
 	var sessions []*string
 	where, args := f.scoped(scope{ts: "c.ts", session: "c.session_id"})
 	err = query(ctx, store, "compactions",
-		`SELECT c.session_id, c.ts, c.trigger, c.pre_tokens, c.post_tokens, c.pre_tokens - c.post_tokens,
+		`SELECT c.session_id, c.ts, COALESCE(c.trigger, c.source), c.pre_tokens, c.post_tokens, c.pre_tokens - c.post_tokens,
 			c.cumulative_dropped_tokens, c.duration_ms
 		FROM compactions c WHERE `+where+` ORDER BY c.ts DESC, c.entry_id LIMIT ?`,
 		append(args, f.limit()),
@@ -52,7 +53,7 @@ func Compactions(ctx context.Context, store *callmeter.Store, f Filter, nameOf N
 	if err := store.DB().QueryRowContext(ctx,
 		`SELECT COUNT(*), COALESCE(SUM(c.trigger = 'auto'), 0), COALESCE(SUM(c.trigger = 'manual'), 0),
 			COALESCE(SUM(c.pre_tokens - c.post_tokens), 0), COALESCE(SUM(c.duration_ms), 0)
-		FROM compactions c WHERE `+where, args...,
+		FROM compactions c WHERE c.source IS NOT 'inferred' AND `+where, args...,
 	).Scan(&count, &auto, &manual, &freed, &duration); err != nil {
 		return nil, fmt.Errorf("callmeter report: total the compactions: %w", err)
 	}
@@ -63,5 +64,24 @@ func Compactions(ctx context.Context, store *callmeter.Store, f Filter, nameOf N
 		t.Notes = append(t.Notes, fmt.Sprintf("%d compactions (%d auto, %d manual), %d tokens freed, %s s spent compacting",
 			count, auto, manual, freed, secondsCell(float64(duration))))
 	}
+	_, inferred, err := countCompactions(ctx, store, where, args)
+	if err != nil {
+		return nil, err
+	}
+	if inferred > 0 {
+		t.Notes = append(t.Notes, fmt.Sprintf(
+			"%d more inferred from a context that fell by half with no compaction recorded: not in the counts above", inferred))
+	}
 	return t, nil
+}
+
+// countCompactions is the window's recorded and inferred compactions.
+func countCompactions(ctx context.Context, store *callmeter.Store, where string, args []any) (recorded, inferred int64, err error) {
+	if err := store.DB().QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(c.source IS NOT 'inferred'), 0), COALESCE(SUM(c.source IS 'inferred'), 0)
+		FROM compactions c WHERE `+where, args...,
+	).Scan(&recorded, &inferred); err != nil {
+		return 0, 0, fmt.Errorf("callmeter report: count the compactions: %w", err)
+	}
+	return recorded, inferred, nil
 }

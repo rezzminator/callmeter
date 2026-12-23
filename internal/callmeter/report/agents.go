@@ -2,6 +2,8 @@ package report
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
 )
@@ -62,5 +64,44 @@ func Agents(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf
 	if t.Notes, err = topicNotes(ctx, store, f, n, false); err != nil {
 		return nil, err
 	}
+	verdicts, err := verdictNotes(ctx, store, f)
+	if err != nil {
+		return nil, err
+	}
+	t.Notes = append(t.Notes, verdicts...)
 	return t, nil
+}
+
+// verdictNotes counts, per agent type, the word each sub-agent's last message
+// opened with.
+func verdictNotes(ctx context.Context, store *callmeter.Store, f Filter) ([]string, error) {
+	if !store.SchemaComplete() {
+		return []string{"verdicts not read: the store's schema is incomplete"}, nil
+	}
+	where, args := f.scoped(scope{ts: "a.stopped", session: "a.session_id", agentType: "a.agent_type"})
+	var types []string
+	counts := map[string][]string{}
+	err := query(ctx, store, "verdicts",
+		`SELECT COALESCE(a.agent_type, '-'), a.verdict, COUNT(*) FROM agents a WHERE a.verdict IS NOT NULL AND `+where+`
+		GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2`, args,
+		func(r rowSource) error {
+			var agentType, verdict string
+			var runs int64
+			if err := r.Scan(&agentType, &verdict, &runs); err != nil {
+				return err
+			}
+			if counts[agentType] == nil {
+				types = append(types, agentType)
+			}
+			counts[agentType] = append(counts[agentType], verdict+" "+itoa(runs))
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	notes := make([]string, len(types))
+	for i, agentType := range types {
+		notes[i] = fmt.Sprintf("last word of %s runs: %s", agentType, strings.Join(counts[agentType], ", "))
+	}
+	return notes, nil
 }

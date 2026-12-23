@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rezzminator/callmeter/internal/clock"
 )
 
 // writeHome puts a config home at dir signed in to account ("" for none).
@@ -101,7 +104,27 @@ func TestIngestUnhookedReadsTheHomesTheHooksMiss(t *testing.T) {
 	writeFile(t, at("torn", ".claude.json"), `{"oauthAcc`)
 	writeFile(t, at("torn", "projects", "-p", "s8.jsonl"), usageLine("m99", 4))
 
-	search := UnhookedSearch{Roots: []string{root, at("absent default")}, Named: []string{at("named but gone")}, Since: since, Budget: time.Minute}
+	// A directory the search cannot list is counted, never read as empty.
+	closed := at("closed")
+	if err := os.MkdirAll(closed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(closed, 0o700); err != nil {
+			t.Errorf("reopen %s: %v", closed, err)
+		}
+	})
+
+	// A default root that is there and cannot be listed counts too.
+	closedRoot := filepath.Join(t.TempDir(), "closed root")
+	if err := os.Mkdir(closedRoot, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	search := UnhookedSearch{Roots: []string{root, at("absent default"), closedRoot}, Named: []string{at("named but gone")}, Since: since, Budget: time.Minute}
 	ingest := func() string {
 		t.Helper()
 		summary, err := store.IngestUnhooked(ctx, search)
@@ -110,7 +133,7 @@ func TestIngestUnhookedReadsTheHomesTheHooksMiss(t *testing.T) {
 		}
 		return strings.ReplaceAll(fmt.Sprintf("%+v", summary), root, "")
 	}
-	if got, want := ingest(), "{Homes:3 Files:5 Unreadable:1 Partial:1 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
+	if got, want := ingest(), "{Homes:3 Files:5 Unreadable:1 Closed:2 Partial:1 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
 		t.Errorf("first ingest = %s, want %s", got, want)
 	}
 	rows := func() string {
@@ -120,11 +143,11 @@ func TestIngestUnhookedReadsTheHomesTheHooksMiss(t *testing.T) {
 	if got := rows(); got != want {
 		t.Errorf("rows = %s, want %s", got, want)
 	}
-	if got, want := ingest(), "{Homes:3 Files:0 Unreadable:1 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
+	if got, want := ingest(), "{Homes:3 Files:0 Unreadable:1 Closed:2 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
 		t.Errorf("a second ingest = %s, want nothing read: %s", got, want)
 	}
 	writeFile(t, chat, usageLine("m1", 5)+usageLine("m9", 3))
-	if got, want := ingest(), "{Homes:3 Files:1 Unreadable:1 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
+	if got, want := ingest(), "{Homes:3 Files:1 Unreadable:1 Closed:2 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
 		t.Errorf("an ingest after one chat grew = %s, want that one read: %s", got, want)
 	}
 	if got, want := rows(), strings.Replace(want, ",missed", ",m9 s1 acct-1 3,missed", 1); got != want {
@@ -134,7 +157,7 @@ func TestIngestUnhookedReadsTheHomesTheHooksMiss(t *testing.T) {
 		t.Errorf("the hooks' requests = %s, want them untouched", got)
 	}
 	writeHome(t, at("torn"), at("torn", ".claude.json"), "acct-1")
-	if got, want := ingest(), "{Homes:4 Files:1 Unreadable:0 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
+	if got, want := ingest(), "{Homes:4 Files:1 Unreadable:0 Closed:2 Partial:0 Stopped:false Missing:[/named but gone] Unrecorded:1}"; got != want {
 		t.Errorf("an ingest once the account file is whole = %s, want %s", got, want)
 	}
 	if got := keys(t, store.DB(), "SELECT account_uuid || ' ' || api_request_id FROM unhooked_requests WHERE request_id = 'm99'"); got != "acct-1 req_m99" {
@@ -143,5 +166,52 @@ func TestIngestUnhookedReadsTheHomesTheHooksMiss(t *testing.T) {
 	search.Budget = time.Nanosecond
 	if summary, err := store.IngestUnhooked(ctx, search); err != nil || !summary.Stopped {
 		t.Errorf("a search out of time = %+v, %v; want it to say it stopped", summary, err)
+	}
+}
+
+// TestIngestUnhookedHoldsTheStoreInShortBatches: a long transcript is stored 500
+// requests at a time, the store left to the other writers between two batches,
+// and counts as read only once the last of them is in.
+func TestIngestUnhookedHoldsTheStoreInShortBatches(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := openTestStore(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeHome(t, root, filepath.Join(root, ".claude.json"), "acct-1")
+	const requests = 1001
+	var transcript strings.Builder
+	for n := range requests {
+		transcript.WriteString(usageLine(fmt.Sprintf("m%04d", n), 1))
+	}
+	writeFile(t, filepath.Join(root, "projects", "-p", "long.jsonl"), transcript.String())
+	search := UnhookedSearch{Roots: []string{root}, Since: time.Now().Add(-time.Hour), Budget: time.Minute}
+	var stored []int
+	cut := true
+	saved := pauseClock
+	t.Cleanup(func() { pauseClock = saved })
+	pauseClock = steppedPause{Clock: clock.Real, onSleep: func(time.Duration) {
+		stored = append(stored, count(t, store, "unhooked_requests"))
+		if n := count(t, store, "unhooked_files"); n != 0 {
+			t.Errorf("transcripts marked read at a pause = %d, want 0", n)
+		}
+		if cut {
+			cancel()
+		}
+	}}
+	if summary, err := store.IngestUnhooked(ctx, search); err == nil || summary.Files != 0 {
+		t.Errorf("an ingest cut at its first pause = %+v, %v; want an error and no file read", summary, err)
+	}
+	cut = false
+	if summary, err := store.IngestUnhooked(context.Background(), search); err != nil || summary.Files != 1 {
+		t.Errorf("the ingest after it = %+v, %v; want the transcript read", summary, err)
+	}
+	if want := []int{500, 500, 1000}; !slices.Equal(stored, want) {
+		t.Errorf("requests stored at each pause = %v, want %v", stored, want)
+	}
+	if n, files := count(t, store, "unhooked_requests"), count(t, store, "unhooked_files"); n != requests || files != 1 {
+		t.Errorf("stored = %d requests of %d transcripts, want %d of 1", n, files, requests)
 	}
 }

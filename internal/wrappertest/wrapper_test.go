@@ -280,6 +280,7 @@ func (r *rig) start(shell, stdin string, extraEnv []string, args ...string) *pro
 		"HOME=" + filepath.Join(filepath.Dir(r.home), "userhome"),
 		"CALLMETER_HOME=" + r.home,
 		"CALLMETER_RELEASE_BASE=" + r.base,
+		"CALLMETER_SELF_CHECK=off",
 	}, extraEnv...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
@@ -478,7 +479,7 @@ func (r *rig) wantMissed(event, reason string) {
 
 // wantMissedSession asserts missed.log holds exactly one line for event,
 // reason with its writer pid and session, stamped with unix seconds of this test;
-// an empty session is a line without the session field. A known pid is exact.
+// its agent and call are empty. A known pid is exact.
 func (r *rig) wantMissedSession(event, reason, session string, pid ...int) {
 	r.t.Helper()
 	lines := r.missed()
@@ -489,17 +490,14 @@ func (r *rig) wantMissedSession(event, reason, session string, pid ...int) {
 	if len(pid) != 0 {
 		writer = strconv.Itoa(pid[0])
 	}
-	want := `^[0-9]+\t` + regexp.QuoteMeta(event) + `\t` + regexp.QuoteMeta(reason) + ` \(pid ` + writer + `\)`
-	if session != "" {
-		want += `\t` + regexp.QuoteMeta(session)
-	}
-	want += `$`
+	want := `^\+[0-9]+\t` + regexp.QuoteMeta(event) + `\t` + regexp.QuoteMeta(reason) + ` \(pid ` + writer + `\)`
+	want += `\t` + regexp.QuoteMeta(session) + `\t\t$`
 	fields := strings.Split(lines[0], "\t")
 	if !regexp.MustCompile(want).MatchString(lines[0]) {
 		r.t.Fatalf("missed line = %q, want %s", lines[0], want)
 	}
 	var seconds int64
-	if _, err := fmt.Sscan(fields[0], &seconds); err != nil || seconds < r.born.Unix() || seconds > time.Now().Unix() {
+	if _, err := fmt.Sscan(strings.TrimPrefix(fields[0], "+"), &seconds); err != nil || seconds < r.born.Unix() || seconds > time.Now().Unix() {
 		r.t.Fatalf("missed line time %q is not between %d and now", fields[0], r.born.Unix())
 	}
 }
@@ -914,8 +912,8 @@ func TestMissedLineFollowsATornLineOnItsOwnLine(t *testing.T) {
 			lines := r.missed()
 			want := []string{
 				`^1790000000\tSto$`,
-				`^[0-9]+\tStop\tdownload failed \(pid [1-9][0-9]*\)$`,
-				`^[0-9]+\tStop\tdownload failed \(pid [1-9][0-9]*\)\ts-1$`,
+				`^\+[0-9]+\tStop\tdownload failed \(pid [1-9][0-9]*\)\t\t\t$`,
+				`^\+[0-9]+\tStop\tdownload failed \(pid [1-9][0-9]*\)\ts-1\t\t$`,
 			}
 			if len(lines) != len(want) {
 				t.Fatalf("%s = %q, want %d lines", r.missedPath(), lines, len(want))
@@ -1525,13 +1523,13 @@ func TestMissedLinesAppend(t *testing.T) {
 	r.run(`{"hook_event_name":"Stop"}`, nil, "hook")
 	r.run(`{"hook_event_name":"SubagentStop"}`, nil, "hook")
 	lines := r.missed()
-	if len(lines) != 2 || !regexp.MustCompile(`^[0-9]+\tStop\tdownload failed \(pid [1-9][0-9]*\)$`).MatchString(lines[0]) || !regexp.MustCompile(`^[0-9]+\tSubagentStop\tdownload failed \(pid [1-9][0-9]*\)$`).MatchString(lines[1]) {
+	if len(lines) != 2 || !regexp.MustCompile(`^\+[0-9]+\tStop\tdownload failed \(pid [1-9][0-9]*\)\t\t\t$`).MatchString(lines[0]) || !regexp.MustCompile(`^\+[0-9]+\tSubagentStop\tdownload failed \(pid [1-9][0-9]*\)\t\t\t$`).MatchString(lines[1]) {
 		t.Fatalf("missed.log = %q, want a Stop line then a SubagentStop line", lines)
 	}
 }
 
 // SessionStart: stdout stays empty and exit 0 on every outcome.
-func TestSessionStartStdoutStaysEmpty(t *testing.T) {
+func TestSessionStartStdoutIsTheAlarmOrEmpty(t *testing.T) {
 	const payload = `{"hook_event_name":"SessionStart","source":"startup"}`
 	cases := []struct {
 		name   string
@@ -1548,10 +1546,19 @@ func TestSessionStartStdoutStaysEmpty(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(t, tc.opts)
 			res := r.run(payload, nil, "hook")
-			if res.code != 0 || res.stdout != "" {
-				t.Fatalf("exit %d stdout %q, want 0 and empty", res.code, res.stdout)
+			want := `{"systemMessage":"callmeter records nothing on this machine: its program could not run — run ` + "`callmeter doctor`" + `"}` + "\n"
+			if res.code != 0 || res.stdout != want {
+				t.Fatalf("exit %d stdout %q, want 0 and %q", res.code, res.stdout, want)
 			}
 			r.wantMissed("SessionStart", tc.reason)
+			// Said once until a run records again; the switch silences it.
+			if again := r.run(payload, nil, "hook"); again.code != 0 || again.stdout != "" {
+				t.Fatalf("second run: exit %d stdout %q, want 0 and empty", again.code, again.stdout)
+			}
+			quiet := newRig(t, tc.opts)
+			if off := quiet.run(payload, []string{"CALLMETER_ALARMS=off"}, "hook"); off.code != 0 || off.stdout != "" {
+				t.Fatalf("alarms off: exit %d stdout %q, want 0 and empty", off.code, off.stdout)
+			}
 		})
 	}
 	t.Run("success", func(t *testing.T) {
@@ -1589,7 +1596,7 @@ func TestHookBinaryFailureIsMissed(t *testing.T) {
 			t.Fatalf("exit %d stdout %q, want 0 and empty", res.code, res.stdout)
 		}
 		lines := r.missed()
-		if len(lines) != 1 || !regexp.MustCompile(`^[0-9]+\tunknown\tbinary exited (126|127|1) \(pid [1-9][0-9]*\)$`).MatchString(lines[0]) {
+		if len(lines) != 1 || !regexp.MustCompile(`^\+[0-9]+\tunknown\tbinary exited (126|127|1) \(pid [1-9][0-9]*\)\t\t\t$`).MatchString(lines[0]) {
 			t.Fatalf("missed.log = %q, want one `binary exited` line", lines)
 		}
 	})

@@ -25,8 +25,8 @@ import (
 // unhookedDepth is how many directories below a root a home is looked for.
 const unhookedDepth = 8
 
-// unhookedBatch is how many transcripts one write transaction holds, so a
-// live hook never waits on the whole ingest.
+// unhookedBatch is how many transcripts are read before their requests are
+// stored (inBatches).
 const unhookedBatch = 200
 
 // unhookedSkip are directory names never entered in the search: they hold many
@@ -49,6 +49,7 @@ type UnhookedSummary struct {
 	Homes      int      // unhooked homes found
 	Files      int      // transcripts read this time: new or grown since the last
 	Unreadable int      // transcripts, project directories or account files that could not be read
+	Closed     int      // directories the search for homes could not list
 	Partial    int      // transcripts read but for a line or more that did not decode
 	Stopped    bool     // the budget ran out before every directory was seen
 	Missing    []string // named roots that could not be opened
@@ -91,7 +92,7 @@ func homeAt(dir string, names map[string]bool) (configHome, bool) {
 
 // findHomes searches the roots level by level, never through a symlink, for
 // config homes; stopped tells whether the budget ended it early.
-func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, stopped bool, missing []string) {
+func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, stopped bool, missing []string, closed int) {
 	seen := map[string]bool{}
 	var level []string
 	add := func(root string) error {
@@ -114,14 +115,18 @@ func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, 
 		}
 	}
 	for _, root := range search.Roots {
-		_ = add(root) // a default root this host lacks
+		// A default root this host lacks is no loss; one not listed is.
+		if err := add(root); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			closed++
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, search.Budget)
 	defer cancel()
 	for depth := 0; depth <= unhookedDepth && len(level) > 0; depth++ {
 		type found struct {
-			home *configHome
-			next []string
+			home   *configHome
+			next   []string
+			closed bool
 		}
 		results := eachParallel(level, func(dir string) (out found) {
 			if ctx.Err() != nil {
@@ -129,7 +134,8 @@ func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, 
 			}
 			entries, err := os.ReadDir(dir)
 			if err != nil {
-				return out // another user's or a protected directory
+				out.closed = !errors.Is(err, fs.ErrNotExist) // another user's or a protected directory
+				return out
 			}
 			names := make(map[string]bool, len(entries))
 			for _, entry := range entries {
@@ -151,6 +157,9 @@ func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, 
 		}
 		level = nil
 		for _, result := range results {
+			if result.closed {
+				closed++
+			}
 			if result.home != nil {
 				homes = append(homes, *result.home)
 			}
@@ -165,7 +174,7 @@ func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, 
 			break
 		}
 	}
-	return homes, stopped, missing
+	return homes, stopped, missing, closed
 }
 
 // eachParallel runs fn over items on a few goroutines, results in item order.
@@ -207,8 +216,8 @@ func (s *Store) IngestUnhooked(ctx context.Context, search UnhookedSearch) (summ
 	if !s.complete {
 		return summary, fmt.Errorf("callmeter store %s: unhooked homes not read: the schema is incomplete", s.path)
 	}
-	homes, stopped, missing := findHomes(ctx, search)
-	summary.Stopped, summary.Missing = stopped, missing
+	homes, stopped, missing, closed := findHomes(ctx, search)
+	summary.Stopped, summary.Missing, summary.Closed = stopped, missing, closed
 	recorded := map[string]bool{} // projects directories of the seats the hooks recorded
 	seats, err := s.stringsOf(ctx, "SELECT DISTINCT seat_dir FROM requests WHERE seat_dir IS NOT NULL")
 	if err != nil {
@@ -350,15 +359,25 @@ func (s *Store) readUnhooked(ctx context.Context, files []unhookedFile, summary 
 			}
 			return out
 		})
-		err := s.Batch(ctx, func(tx *Tx) error {
-			for i, file := range batch {
-				if err := tx.insertUnhooked(ctx, file, results[i].requests, results[i].failed); err != nil {
+		// A file is marked read after its last request, so one cut short is read
+		// again; one that failed is never marked.
+		var writes []func(*Tx) error
+		for i, file := range batch {
+			for _, request := range results[i].requests {
+				writes = append(writes, func(tx *Tx) error { return tx.insertUnhooked(ctx, file, request) })
+			}
+			if !results[i].failed {
+				writes = append(writes, func(tx *Tx) error { return tx.markUnhookedRead(ctx, file) })
+			}
+		}
+		if err := inBatches(ctx, s, writes, func(tx *Tx, batch []func(*Tx) error) error {
+			for _, write := range batch {
+				if err := write(tx); err != nil {
 					return err
 				}
 			}
 			return nil
-		})
-		if err != nil {
+		}); err != nil {
 			return err
 		}
 		for _, result := range results {
@@ -375,18 +394,17 @@ func (s *Store) readUnhooked(ctx context.Context, files []unhookedFile, summary 
 	return nil
 }
 
-// insertUnhooked stores one transcript's requests and marks it read unless the
-// read failed. A request already there keeps its account and takes the usage
-// of the read that holds more output: a copied transcript may stop early.
-func (t *Tx) insertUnhooked(ctx context.Context, file unhookedFile, requests []RequestUsage, failed bool) error {
-	for _, request := range requests {
-		at := request.TS
-		if at == 0 {
-			at = file.written // no readable time of its own
-		}
-		row := Request{}
-		ApplyUsage(&row, request)
-		if _, err := t.tx.ExecContext(ctx, `INSERT INTO unhooked_requests (request_id, session_id, ts, model, input_tokens,
+// insertUnhooked stores one request of a transcript. A request already there
+// keeps its account and takes the usage of the read that holds more output: a
+// copied transcript may stop early.
+func (t *Tx) insertUnhooked(ctx context.Context, file unhookedFile, request RequestUsage) error {
+	at := request.TS
+	if at == 0 {
+		at = file.written // no readable time of its own
+	}
+	row := Request{}
+	ApplyUsage(&row, request)
+	if _, err := t.tx.ExecContext(ctx, `INSERT INTO unhooked_requests (request_id, session_id, ts, model, input_tokens,
 				cache_read_tokens, cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, output_tokens,
 				account_uuid, home_dir, api_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (request_id) DO UPDATE SET model = excluded.model, input_tokens = excluded.input_tokens,
@@ -395,14 +413,15 @@ func (t *Tx) insertUnhooked(ctx context.Context, file unhookedFile, requests []R
 				cache_creation_1h_tokens = excluded.cache_creation_1h_tokens, output_tokens = excluded.output_tokens,
 				api_request_id = COALESCE(excluded.api_request_id, api_request_id)
 			WHERE excluded.output_tokens > COALESCE(output_tokens, -1)`,
-			request.MessageID, file.session, at, row.Model, row.InputTokens, row.CacheReadTokens, row.CacheCreationTokens,
-			row.CacheCreation5mTokens, row.CacheCreation1hTokens, row.OutputTokens, nullable(file.account), file.home, row.APIRequestID); err != nil {
-			return fmt.Errorf("callmeter store %s: insert unhooked request %q: %w", t.path, request.MessageID, err)
-		}
+		request.MessageID, file.session, at, row.Model, row.InputTokens, row.CacheReadTokens, row.CacheCreationTokens,
+		row.CacheCreation5mTokens, row.CacheCreation1hTokens, row.OutputTokens, nullable(file.account), file.home, row.APIRequestID); err != nil {
+		return fmt.Errorf("callmeter store %s: insert unhooked request %q: %w", t.path, request.MessageID, err)
 	}
-	if failed {
-		return nil
-	}
+	return nil
+}
+
+// markUnhookedRead records that the transcript was read at its size and time.
+func (t *Tx) markUnhookedRead(ctx context.Context, file unhookedFile) error {
 	if _, err := t.tx.ExecContext(ctx, "INSERT OR REPLACE INTO unhooked_files (path, ts, size) VALUES (?, ?, ?)",
 		file.path, file.written, file.size); err != nil {
 		return fmt.Errorf("callmeter store %s: mark an unhooked transcript read: %w", t.path, err)

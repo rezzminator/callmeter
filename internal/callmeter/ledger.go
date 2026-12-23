@@ -109,15 +109,16 @@ type LedgerSummary struct {
 	Err string
 	// SchemaIncomplete: the store lacks the cost columns, so nothing was ingested.
 	SchemaIncomplete bool
-	Files            int // ledger files read
-	Rows             int // distinct calls read; inside the retention window when one is set
-	Faults           int // lines skipped: not a JSON object, or naming no request_id
-	Partial          int // lines kept with a field unknown: absent, of another JSON type, past its bound, or a ts that does not parse
-	FilesSkipped     int // ledger files that could not be read whole (stat, open or read failed, or no regular file): their unread calls are not counted
-	Held             int // calls a transcript of their session records
-	HeldUnrecorded   int // of Held, those the store has no request for yet: their cost is unwritten until a hook or recovery writes the request
-	Side             int // calls no transcript records: ingested as source 'ledger' requests
-	Unreadable       int // sessions whose transcripts could not be read whole (none named, a file unread, a requestId line not JSON): their unknown calls count as side calls
+	Files            int   // ledger files read
+	Rows             int   // distinct calls read; inside the retention window when one is set
+	Faults           int   // lines skipped: not a JSON object, or naming no request_id
+	Partial          int   // lines kept with a field unknown: absent, of another JSON type, past its bound, or a ts that does not parse
+	SkipCause        error // why the first of the skipped files could not be read
+	FilesSkipped     int   // ledger files that could not be read whole (stat, open or read failed, or no regular file): their unread calls are not counted
+	Held             int   // calls a transcript of their session records
+	HeldUnrecorded   int   // of Held, those the store has no request for yet: their cost is unwritten until a hook or recovery writes the request
+	Side             int   // calls no transcript records: ingested as source 'ledger' requests
+	Unreadable       int   // sessions whose transcripts could not be read whole (none named, a file unread, a requestId line not JSON): their unknown calls count as side calls
 }
 
 // IngestLedger brings the cost ledger in dir into the store, idempotently:
@@ -426,6 +427,15 @@ func (r ledgerRow) sideCallArgs() []any {
 	}
 }
 
+// skip counts a ledger file that could not be read whole, keeping the first
+// cause.
+func (sum *LedgerSummary) skip(err error) {
+	sum.FilesSkipped++
+	if sum.SkipCause == nil {
+		sum.SkipCause = err
+	}
+}
+
 // readLedger reads every ledger file of dir touched at or after cutoff and
 // returns its distinct calls in the window (inWindow; all of them when cutoff
 // is the zero time), the best join of each request id (a later line among
@@ -448,7 +458,7 @@ func readLedger(dir string, cutoff time.Time, sum *LedgerSummary) ([]ledgerRow, 
 		path := filepath.Join(dir, name)
 		info, err := os.Stat(path)
 		if err != nil {
-			sum.FilesSkipped++
+			sum.skip(err)
 			continue
 		}
 		if info.ModTime().Before(cutoff) {
@@ -456,7 +466,7 @@ func readLedger(dir string, cutoff time.Time, sum *LedgerSummary) ([]ledgerRow, 
 		}
 		sum.Files++
 		if err := readLedgerFile(path, strings.TrimSuffix(name, ".jsonl"), best, sum); err != nil {
-			sum.FilesSkipped++ // the lines read before the failure stand
+			sum.skip(err) // the lines read before the failure stand
 		}
 	}
 	rows := make([]ledgerRow, 0, len(best))

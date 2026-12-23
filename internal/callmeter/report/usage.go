@@ -63,7 +63,7 @@ func loadSpends(ctx context.Context, store *callmeter.Store, q spendQuery) ([]Sp
 	hooked, hookedArgs := where+` AND NOT (source IS 'ledger' AND EXISTS (SELECT 1 FROM unhooked_requests u
 		WHERE u.api_request_id = requests.request_id))`, args
 	if q.Account != "" {
-		hooked, hookedArgs = where+" AND account_uuid = ?", append(args, q.Account)
+		hooked, hookedArgs = hooked+" AND account_uuid = ?", append(slices.Clip(args), q.Account)
 	}
 	type origin struct{ session, seat string }
 	var spends []Spend
