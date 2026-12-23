@@ -47,7 +47,11 @@ func Check(ctx context.Context, db *sql.DB) ([]Finding, error) {
 			}
 		}
 	}
-	for _, r := range redactions {
+	held, err := heldRedactions(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range held {
 		older, unread, err := checkRedaction(ctx, db, r)
 		if err != nil {
 			return nil, fmt.Errorf("check %s: %w", r.column, err)

@@ -24,6 +24,7 @@ import (
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 	"github.com/rezzminator/callmeter/internal/runner"
 	"github.com/rezzminator/callmeter/internal/selfcheck"
+	"github.com/rezzminator/callmeter/internal/sqlitedb"
 )
 
 // mapEnv is a Getenv over a fixed map.
@@ -2068,5 +2069,119 @@ func TestCallmeterCLIReportParsesOnlyWhatItReads(t *testing.T) {
 		if !slices.Equal(got, step.want) {
 			t.Errorf("parsed after %v = %v, want %v", step.args, got, step.want)
 		}
+	}
+}
+
+// redact and redact --check reach the rows a prune moved to archive.db, and
+// name its figures apart; with no archive the output is the store's alone.
+func TestCallmeterCLIRedactReachesTheArchive(t *testing.T) {
+	fixture := newLab(t)
+	ctx := context.Background()
+	archive := filepath.Join(filepath.Dir(fixture.storePath), callmeter.ArchiveFile)
+	held := regexp.MustCompile(`held: \d+ ms`)
+	run := func(want int, args ...string) string {
+		t.Helper()
+		var out, errs bytes.Buffer
+		if code := Redact(args, &out, &errs, fixture.getenv); code != want {
+			t.Fatalf("%v = %d, want %d\n%s\n%s", args, code, want, out.String(), errs.String())
+		}
+		return held.ReplaceAllString(out.String(), "held: N ms")
+	}
+	block := func(path string, lines ...string) string {
+		return "callmeter redact: " + path + "\n" + strings.Join(lines, "\n") + "\nlongest write lock held: N ms\n"
+	}
+	storeBlock := func(names int) string {
+		return block(fixture.storePath,
+			"calls.input     0 rows rewritten", "calls.error     0 rows rewritten", "events.detail   0 rows rewritten",
+			"faults.error    0 rows rewritten", fmt.Sprintf("stop_hook_runs.name %d rows rewritten", names),
+			"command_parts   0 rows deleted (parsed again by the next report)")
+	}
+	exec := func(path, statement string, args ...any) {
+		t.Helper()
+		db, err := sqlitedb.OpenReadWrite(path, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.ExecContext(ctx, statement, args...)
+		if err := errors.Join(err, db.Close()); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	name := func() (got string) {
+		t.Helper()
+		db, err := sqlitedb.OpenReadWrite(archive, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = db.QueryRowContext(ctx, "SELECT name FROM stop_hook_runs").Scan(&got)
+		if err := errors.Join(err, db.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	store, err := callmeter.OpenDB(ctx, fixture.storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := run(0, "redact"), storeBlock(0); got != want {
+		t.Fatalf("redact with no archive = %q, want %q", got, want)
+	}
+	exec(fixture.storePath, "INSERT INTO stop_hook_runs (entry_id, seq, ts, name) VALUES ('e1', 0, 1, 'I')")
+	if store, err = callmeter.OpenDB(ctx, fixture.storePath); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := store.Prune(ctx, time.Now())
+	if err := errors.Join(err, store.Close()); err != nil || removed != 1 {
+		t.Fatalf("Prune = %d, %v; want 1 row archived", removed, err)
+	}
+
+	older := " holds text the privacy rules now remove (`callmeter redact` rewrites it): 1\n"
+	if got, want := run(0, "redact", "--check"), "archive.db stop_hook_runs.name"+older+"callmeter redact --check: 1 found\n"; got != want {
+		t.Errorf("check = %q, want %q", got, want)
+	}
+	archiveBlock := func(names int) string {
+		return block(archive, fmt.Sprintf("stop_hook_runs.name %d rows rewritten", names),
+			"command_parts   0 rows deleted (parsed again by the next report)")
+	}
+	if got, want := run(0, "redact"), storeBlock(0)+archiveBlock(1); got != want {
+		t.Errorf("redact = %q, want %q", got, want)
+	}
+	if got := name(); !strings.HasPrefix(got, "prompt#") {
+		t.Errorf("archived name after redact = %q, want prompt#…", got)
+	}
+	if got, want := run(0, "redact", "--check"), "callmeter redact --check: 0 found\n"; got != want {
+		t.Errorf("check after redact = %q, want %q", got, want)
+	}
+
+	// The archive is redacted with no store beside it.
+	exec(archive, "UPDATE stop_hook_runs SET name = 'I'")
+	if err := os.Rename(fixture.storePath, fixture.storePath+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	want := "callmeter redact: no store at " + fixture.storePath + ", nothing to rewrite\n" + archiveBlock(1)
+	if got := run(0, "redact"); got != want {
+		t.Errorf("redact with no store = %q, want %q", got, want)
+	}
+
+	// An archive a newer callmeter wrote is refused, never written.
+	exec(archive, "UPDATE stop_hook_runs SET name = 'I'")
+	exec(archive, fmt.Sprintf("PRAGMA user_version=%d", callmeter.SchemaVersion+1))
+	run(1, "redact")
+	if got := name(); got != "I" {
+		t.Errorf("newer archive's name = %q, want it untouched", got)
+	}
+
+	// One with none of the tables has nothing to rewrite; one that is no
+	// database is a failure, never "nothing there".
+	for content, want := range map[string]int{"": 0, "not a database, but long enough to be read as a header": 1} {
+		if err := os.WriteFile(archive, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run(want, "redact")
+		run(want, "redact", "--check")
 	}
 }

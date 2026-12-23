@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/rezzminator/callmeter/internal/callmeter/command"
+	"github.com/rezzminator/callmeter/internal/paths"
 )
 
 type config struct {
@@ -88,16 +90,30 @@ func buildConfig(db, since, until, projects, allow string) (config, error) {
 	return cfg, nil
 }
 
-// refuseLiveStore refuses a path inside the live store's directory: the check
-// reads a snapshot copy only, never the store hooks are writing.
+// refuseLiveStore refuses a path inside the live store's directory, the one
+// callmeter resolves or the default one: the check reads a snapshot copy only,
+// never the store hooks are writing.
 func refuseLiveStore(db string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("resolve home to guard the live store: %w", err)
 	}
-	live, err := filepath.EvalSymlinks(filepath.Join(home, ".local", "state", "callmeter"))
+	resolved, err := paths.LiveHome(os.Getenv)
 	if err != nil {
-		return nil // no live store on this host
+		return fmt.Errorf("resolve the live store to guard it: %w", err)
+	}
+	var live []string
+	for _, candidate := range []string{resolved, filepath.Join(home, ".local", "state", "callmeter")} {
+		abs, err := filepath.Abs(candidate)
+		if err != nil {
+			return fmt.Errorf("resolve the live store %s to guard it: %w", candidate, err)
+		}
+		if real, err := filepath.EvalSymlinks(abs); err == nil { // else no live store there
+			live = append(live, real)
+		}
+	}
+	if len(live) == 0 {
+		return nil
 	}
 	abs, err := filepath.Abs(db)
 	if err != nil {
@@ -107,7 +123,7 @@ func refuseLiveStore(db string) error {
 	if err != nil {
 		return fmt.Errorf("resolve --db directory %s: %w", filepath.Dir(abs), err)
 	}
-	if dir == live {
+	if slices.Contains(live, dir) {
 		return fmt.Errorf("--db %s is in the live store's directory: snapshot it first and pass the copy", db)
 	}
 	return nil

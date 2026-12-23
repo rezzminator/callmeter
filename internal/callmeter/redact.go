@@ -2,6 +2,7 @@ package callmeter
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,14 +41,20 @@ type RedactCount struct {
 // stay until a VACUUM, which would hold the write lock for the whole store. It
 // returns the rows changed per column: calls.input, calls.error,
 // events.detail, faults.error, stop_hook_runs.name, then the command_parts
-// rows deleted; with an error, the columns it reached.
+// rows deleted; with an error, the columns it reached. A column the file does
+// not have (the archive keeps no input, error or detail) holds nothing and is
+// left out.
 func (b *Backfiller) Redact(ctx context.Context) ([]RedactCount, error) {
 	if _, err := b.Store.db.ExecContext(ctx, "PRAGMA secure_delete=ON"); err != nil {
 		return nil, fmt.Errorf("callmeter store %s: redact: set secure_delete: %w", b.Store.path, err)
 	}
+	held, err := heldRedactions(ctx, b.Store.db)
+	if err != nil {
+		return nil, fmt.Errorf("callmeter store %s: redact: %w", b.Store.path, err)
+	}
 	var counts []RedactCount
 	var parts int64
-	for _, r := range redactions {
+	for _, r := range held {
 		count, deleted, err := b.redactColumn(ctx, r)
 		counts, parts = append(counts, count), parts+deleted
 		if err != nil {
@@ -205,6 +212,22 @@ type redaction struct {
 func (r redaction) table() string { table, _, _ := strings.Cut(r.column, "."); return table }
 
 func (r redaction) value() string { _, value, _ := strings.Cut(r.column, "."); return value }
+
+// heldRedactions is the redactions whose column db has.
+func heldRedactions(ctx context.Context, db *sql.DB) ([]redaction, error) {
+	var held []redaction
+	for _, r := range redactions {
+		var has bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
+			r.table(), r.value()).Scan(&has); err != nil {
+			return nil, fmt.Errorf("look for %s: %w", r.column, err)
+		}
+		if has {
+			held = append(held, r)
+		}
+	}
+	return held, nil
+}
 
 // selectRows reads every (key, aux, value) row of the column.
 func (r redaction) selectRows() string {

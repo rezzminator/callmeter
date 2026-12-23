@@ -702,14 +702,44 @@ func TestLiveStoreRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("home: %v", err)
 	}
-	live := filepath.Join(home, ".local", "state", "callmeter")
-	if err := os.MkdirAll(live, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
+	root := t.TempDir()
+	named, state := filepath.Join(root, "named"), filepath.Join(root, "state")
+	today := filepath.Join(home, ".local", "state", "callmeter")
+	underState := filepath.Join(state, "callmeter")
+	snapshots := filepath.Join(root, "snapshot")
+	for _, dir := range []string{today, named, underState, snapshots} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
 	}
-	var out, errOut bytes.Buffer
-	code := Audit([]string{"--db", filepath.Join(live, "callmeter.db"), "--since", "2030-01-01T00:00:00Z"}, &out, &errOut)
-	if code != 2 || !strings.Contains(errOut.String(), "live store") {
-		t.Fatalf("exit %d, want 2 and a live-store refusal: %s", code, errOut.String())
+	t.Chdir(root)
+	for _, c := range []struct {
+		name, callmeterHome, xdg, dir string
+		refused                       bool
+	}{
+		{"today's default", named, "", today, true},
+		{"CALLMETER_HOME", named, "", named, true},
+		{"a relative CALLMETER_HOME", "named", "", named, true},
+		{"XDG_STATE_HOME", "", state, underState, true},
+		{"XDG_STATE_HOME under CALLMETER_HOME", named, state, underState, false},
+		{"a relative XDG_STATE_HOME", "", "state", underState, false},
+		{"a snapshot elsewhere", named, state, snapshots, false},
+		{"a CALLMETER_HOME that is not there", filepath.Join(root, "gone"), "", snapshots, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("CALLMETER_HOME", c.callmeterHome)
+			t.Setenv("XDG_STATE_HOME", c.xdg)
+			db := filepath.Join(c.dir, "callmeter.db")
+			var out, errOut bytes.Buffer
+			code := Audit([]string{"--db", db, "--since", "2030-01-01T00:00:00Z", "--scratch", ""}, &out, &errOut)
+			refusal := "reconcile: --db " + db + " is in the live store's directory: snapshot it first and pass the copy\n"
+			if c.refused && (code != 2 || errOut.String() != refusal) {
+				t.Fatalf("exit %d, want 2 and %q, got %q", code, refusal, errOut.String())
+			}
+			if !c.refused && strings.Contains(errOut.String(), "live store") {
+				t.Fatalf("exit %d, want no live-store refusal: %s", code, errOut.String())
+			}
+		})
 	}
 }
 

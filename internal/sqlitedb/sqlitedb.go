@@ -114,10 +114,19 @@ func storePragmas(ctx context.Context, database *sql.DB, busy time.Duration) err
 // connection, without changing its journal or sync settings. busy bounds how
 // long a statement waits on the owner's writer.
 func OpenReadWrite(path string, busy time.Duration) (*sql.DB, error) {
-	database, err := sql.Open(
-		driverName,
-		fileURI(path, fmt.Sprintf("_pragma=busy_timeout(%d)", busy.Milliseconds())),
-	)
+	return openAsIs(path, fmt.Sprintf("_pragma=busy_timeout(%d)", busy.Milliseconds()))
+}
+
+// OpenImmediate is OpenReadWrite whose every BeginTx transaction takes the
+// write lock at its start, as OpenStore's do: for callmeter's archive, rewritten
+// in the journal mode it already has.
+func OpenImmediate(path string, busy time.Duration) (*sql.DB, error) {
+	return openAsIs(path, fmt.Sprintf("_pragma=busy_timeout(%d)&_txlock=immediate", busy.Milliseconds()))
+}
+
+// openAsIs opens one connection with the DSN query, setting nothing else.
+func openAsIs(path, query string) (*sql.DB, error) {
+	database, err := sql.Open(driverName, fileURI(path, query))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database %s: %w", path, err)
 	}

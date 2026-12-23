@@ -40,6 +40,12 @@ func Home(getenv Getenv) (string, error) {
 	return resolveHome(getenv, testing.Testing())
 }
 
+// LiveHome is the directory Home names outside go test. It is for a guard that
+// compares paths with the live store's and never opens or writes it.
+func LiveHome(getenv Getenv) (string, error) {
+	return resolveHome(getenv, false)
+}
+
 func resolveHome(getenv Getenv, underTest bool) (string, error) {
 	if home := getenv(EnvHome); home != "" {
 		return home, nil

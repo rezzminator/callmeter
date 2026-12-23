@@ -1437,6 +1437,40 @@ func pruneRowIDs(ctx context.Context, conn *sql.Conn, table, predicate string, c
 	return ids, nil
 }
 
+// refuseNewerArchive is an error for an archive written by a newer schema.
+func refuseNewerArchive(archivePath string, version int) error {
+	if version > SchemaVersion {
+		return fmt.Errorf(
+			"archive %s has schema version %d, newer than this callmeter's version %d: refusing to write it",
+			archivePath,
+			version,
+			SchemaVersion,
+		)
+	}
+	return nil
+}
+
+// OpenArchive is a handle that rewrites the archive at path in place: no
+// creation, no migration, no change of journal mode. An archive a newer schema
+// wrote is refused.
+func OpenArchive(ctx context.Context, path string) (*Store, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("open callmeter archive: %w", err)
+	}
+	db, err := sqlitedb.OpenImmediate(path, clock.Bound(BusyTimeout))
+	if err != nil {
+		return nil, fmt.Errorf("open callmeter archive: %w", err)
+	}
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return nil, errors.Join(fmt.Errorf("archive %s: read schema version: %w", path, err), db.Close())
+	}
+	if err := refuseNewerArchive(path, version); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	return &Store{db: db, path: path, complete: true}, nil
+}
+
 // prepareArchive creates the archive's tables on first use, adds to a table an
 // older archive wrote the kept columns it lacks, and stamps its version; an
 // archive written by a newer schema is refused, never written.
@@ -1445,13 +1479,8 @@ func prepareArchive(ctx context.Context, conn *sql.Conn, archivePath string) err
 	if err := conn.QueryRowContext(ctx, "PRAGMA archive.user_version").Scan(&version); err != nil {
 		return fmt.Errorf("archive %s: read schema version: %w", archivePath, err)
 	}
-	if version > SchemaVersion {
-		return fmt.Errorf(
-			"archive %s has schema version %d, newer than this callmeter's version %d: refusing to write it",
-			archivePath,
-			version,
-			SchemaVersion,
-		)
+	if err := refuseNewerArchive(archivePath, version); err != nil {
+		return err
 	}
 	for _, table := range pruneTables {
 		if _, err := conn.ExecContext(ctx, archiveTables[table.name].ddl); err != nil {

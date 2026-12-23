@@ -47,6 +47,9 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ### Fixed
 
+- `callmeter redact` and `redact --check` also cover `archive.db`, its figures named apart; the archive's `command_parts` rows cannot be parsed again and stay as stored.
+- One account's spend no longer counts a side call twice when the transcripts of an unhooked config home hold it too.
+- The dev reconcile audit also refuses a snapshot path inside the store directory `CALLMETER_HOME` or `XDG_STATE_HOME` names, not the default one alone.
 - A call the user rejected or interrupted has `is_interrupt = 1` whatever the hook payload said.
 - A sub-agent run still without a stop when its chat ends gets the time of its last request or call, marked `stop_source = 'chat_end'`.
 - A forked chat's `CLAUDE CODE USD` no longer holds what its parent had spent at the fork; where that is not known the row says `unknown (fork)` and stays out of the total; its `MODELS` cell follows the same rule.

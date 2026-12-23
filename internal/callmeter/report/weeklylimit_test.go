@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -518,5 +519,41 @@ func TestLimitOfRefusesUnderTenPoints(t *testing.T) {
 	got := limitOf(220, 10)
 	if got == nil || got.USD != 2200 || got.Low != 2000 || math.Round(got.High) != 2444 {
 		t.Errorf("limitOf(220, 10) = %+v, want 2200 between 2000 and 2444", got)
+	}
+}
+
+// An account's spend drops a ledger side call an unhooked home's transcript
+// also holds, as the spend of every account does.
+func TestAccountSpendCountsASideCallOnce(t *testing.T) {
+	store := openStore(t)
+	for _, r := range []struct {
+		id, source, account string
+		age                 time.Duration
+	}{
+		{"req_side", "ledger", "a", time.Hour},    // also in unhooked_requests
+		{"req_only", "ledger", "a", time.Hour},    // a side call nothing else holds
+		{"req_hooked", "hook", "a", time.Hour},    // not the ledger's: kept
+		{"req_other", "hook", "b", time.Hour},     // another account
+		{"req_late", "hook", "a", time.Second},    // past To
+		{"req_early", "hook", "a", 3 * time.Hour}, // before From
+	} {
+		exec(t, store, `INSERT INTO requests (request_id, ts, model, cost_usd_micros, source, account_uuid)
+			VALUES (?, ?, 'claude-opus-5-5', 10, ?, ?)`, r.id, ms(r.age), r.source, r.account)
+	}
+	for _, id := range []string{"req_side", "req_hooked"} {
+		exec(t, store, `INSERT INTO unhooked_requests (request_id, ts, model, input_tokens, output_tokens, account_uuid, home_dir, api_request_id)
+			VALUES (?, ?, 'claude-opus-5-5', 1, 1, 'a', '/sandbox', ?)`, "msg_"+id, ms(time.Hour), id)
+	}
+	spends, err := loadSpends(context.Background(), store, spendQuery{From: ms(2 * time.Hour), To: ms(time.Minute), Account: "a"})
+	if err != nil {
+		t.Fatalf("loadSpends: %v", err)
+	}
+	var got []string
+	for _, s := range spends {
+		got = append(got, s.ID)
+	}
+	slices.Sort(got)
+	if want := []string{"req_hooked", "req_only"}; !slices.Equal(got, want) {
+		t.Errorf("account spends = %q, want %q", got, want)
 	}
 }
