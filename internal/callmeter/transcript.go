@@ -700,7 +700,7 @@ type transcriptRequests struct {
 	turn     string         // the promptId whose answer final waits for; "" for none
 	final    bool
 	marks    TranscriptMarks
-	seen     map[string]bool // entry ids of the marks kept, so a repeated line counts once
+	seen     map[string]bool // entry ids and turn keys of the marks kept, so a repeated line counts once
 }
 
 func (scan *transcriptRequests) entry(raw []byte) error {
@@ -1326,6 +1326,16 @@ func (scan *transcriptRequests) system(raw []byte, uuid, subtype, timestamp stri
 		if err := json.Unmarshal(raw, &entry); err != nil {
 			return fmt.Errorf("malformed turn_duration entry: %w", err)
 		}
+		turn, err := TurnDurationKey(raw)
+		if err != nil {
+			return err
+		}
+		if turn != "" {
+			if scan.seen[turn] {
+				return nil
+			}
+			scan.seen[turn] = true
+		}
 		at, err := markTime(timestamp)
 		timeErr = err
 		scan.marks.TurnDurations = append(scan.marks.TurnDurations, TurnDuration{
@@ -1337,6 +1347,29 @@ func (scan *transcriptRequests) system(raw []byte, uuid, subtype, timestamp stri
 	}
 	scan.seen[uuid] = true
 	return timeErr
+}
+
+// TurnDurationKey tells the turn one turn_duration line closes from another:
+// its timestamp, durationMs and messageCount. Claude Code at times writes one
+// such line twice, under two uuids, so the uuid does not tell them apart. A line
+// with no timestamp has the key "": it is no other line's turn.
+func TurnDurationKey(raw []byte) (string, error) {
+	var turn struct {
+		Timestamp    string   `json:"timestamp"`
+		DurationMS   *float64 `json:"durationMs"`
+		MessageCount *float64 `json:"messageCount"`
+	}
+	if err := json.Unmarshal(raw, &turn); err != nil {
+		return "", fmt.Errorf("malformed turn_duration entry: %w", err)
+	}
+	if turn.Timestamp == "" {
+		return "", nil
+	}
+	key, err := json.Marshal(turn)
+	if err != nil {
+		return "", fmt.Errorf("key turn_duration entry: %w", err)
+	}
+	return "turn#" + string(key), nil
 }
 
 // lineKey is the entry id of a mark line that carries no uuid: "line#" and the

@@ -69,7 +69,8 @@ type transcript struct {
 	prompts              map[string]bool // promptIds of model-bound prompt lines
 	queued               int             // queued_command attachments
 	compacts             int
-	turnDurations        int
+	turnDurations        int             // turns a turn_duration line closed
+	turns                map[string]bool // their callmeter.TurnDurationKey
 	apiErrors            int
 	assistants           int // non-synthetic assistant lines
 	toolUses             map[string]bool
@@ -343,6 +344,7 @@ func (w *world) readFile(path, session, agent string) (*transcript, error) {
 		path: real, session: session, agent: agent,
 		prompts: map[string]bool{}, toolUses: map[string]bool{}, endTurns: map[string]bool{}, nullEnds: map[string]bool{},
 		entrypoints: map[string]bool{}, preToolUses: map[string]bool{}, preByMsg: map[string]*preCount{}, earlyToolUses: map[string]bool{},
+		turns: map[string]bool{},
 	}
 	lower := w.lower(session)
 	sc := bufio.NewScanner(f)
@@ -492,6 +494,15 @@ func (w *world) readFile(path, session, agent string) (*transcript, error) {
 			case "compact_boundary":
 				t.compacts++
 			case "turn_duration":
+				turn, err := callmeter.TurnDurationKey(raw)
+				if err != nil {
+					w.skip(session, fmt.Sprintf("parse turn duration in %s line %d: %v", real, n, err))
+					continue
+				}
+				if t.turns[turn] {
+					continue
+				}
+				t.turns[turn] = true
 				t.turnDurations++
 				// A turn an API error ended fires StopFailure, not Stop.
 				if t.afterAPIError {

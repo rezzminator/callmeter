@@ -133,7 +133,7 @@ One row per session: Claude Code's latest cumulative cost snapshot. Key `session
 
 ## turn_durations
 
-One row per turn wall time Claude Code measured. Key `entry_id`. `session_id`, `agent_id`, `prompt_id`, `ts` (NULL: the entry's timestamp could not be read), `duration_ms`, `message_count`, `background_agents`. Join to prompts by `prompt_id`.
+One row per turn wall time Claude Code measured: a `turn_duration` line it wrote twice (same timestamp, `durationMs` and `messageCount`) is one row, though a store an earlier release wrote may hold both. Key `entry_id`. `session_id`, `agent_id`, `prompt_id`, `ts` (NULL: the entry's timestamp could not be read), `duration_ms`, `message_count`, `background_agents`. Join to prompts by `prompt_id`.
 
 ## meter_readings
 
