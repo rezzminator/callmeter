@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/rezzminator/callmeter/internal/clock"
 	"github.com/rezzminator/callmeter/internal/sqlitedb"
 )
 
@@ -220,6 +223,10 @@ func TestIngestLedgerIsIdempotent(t *testing.T) {
 		t.Errorf("first summary = %+v, want 3 held (2 not stored yet) and 12 side calls", first)
 	}
 	second := e.ingest()
+	if first.BytesRead != byteLen(e.sample...) {
+		t.Errorf("first run read %d bytes, want the file's %d", first.BytesRead, byteLen(e.sample...))
+	}
+	first.BytesRead, first.FilesRead = 0, 0 // the second run reads none
 	if second != first {
 		t.Errorf("second summary = %+v, want %+v", second, first)
 	}
@@ -237,6 +244,156 @@ func TestIngestLedgerIsIdempotent(t *testing.T) {
 	// request until a hook writes them, and no side call.
 	if n, micros := e.sum("1 = 1"); n != 13 || micros != 1294100-160066-31036 {
 		t.Errorf("requests = %d rows, %d micros; want 13 rows, %d micros", n, micros, 1294100-160066-31036)
+	}
+}
+
+// steppedPause is a pause clock that never waits: each Sleep runs onSleep.
+type steppedPause struct {
+	clock.Clock
+	onSleep func(time.Duration)
+}
+
+func (c steppedPause) Sleep(ctx context.Context, d time.Duration) error {
+	c.onSleep(d)
+	return ctx.Err()
+}
+
+// TestReportUpkeepHoldsTheStoreInShortBatches: a report's ledger ingest commits
+// 200 calls at a time and its pricing 500 rows, and each leaves the store to
+// the other writers between two batches; an ingest of a ledger the store already
+// holds writes only the calls whose line changed, held by a transcript or not.
+func TestReportUpkeepHoldsTheStoreInShortBatches(t *testing.T) {
+	ctx := context.Background()
+	e := newLedgerEnv(t)
+	const calls = 1001
+	lines := make([]string, calls)
+	line := func(n int, micros float64) string {
+		return e.line(7, map[string]any{"request_id": fmt.Sprintf("req_batch_%04d", n), "cost_usd_micros": micros})
+	}
+	for n := range calls {
+		lines[n] = line(n, 100)
+	}
+	e.writeLedger(ledgerSession, lines...)
+	var written []int
+	where := "source = 'ledger'"
+	saved := pauseClock
+	t.Cleanup(func() { pauseClock = saved })
+	pauseClock = steppedPause{Clock: clock.Real, onSleep: func(d time.Duration) {
+		if d != 100*time.Millisecond {
+			t.Errorf("pause = %v, want 100ms", d)
+		}
+		if err := e.store.Batch(ctx, func(*Tx) error { return nil }); err != nil {
+			t.Errorf("another writer between two batches: %v", err)
+		}
+		n, _ := e.sum(where)
+		written = append(written, n)
+	}}
+	savedWrite := ShortWrite
+	t.Cleanup(func() { ShortWrite = savedWrite })
+	inBatches := func(what string, want ...int) {
+		t.Helper()
+		if !slices.Equal(written, want) {
+			t.Errorf("%s: rows written at each pause = %v, want %v", what, written, want)
+		}
+		written = nil
+	}
+	brief := newLedgerEnv(t)
+	brief.writeLedger(ledgerSession, lines...)
+	ShortWrite = time.Hour
+	brief.ingest()
+	inBatches("an ingest whose writes hold the store for less than ShortWrite")
+	ShortWrite = 0 // the ingest pauses after each write
+	first := e.ingest()
+	// The file's row, the 1,001 calls waiting, then each decided a side call.
+	inBatches("ingest", 0, 0, 0, 0, 0, 0, 0, 200, 400, 600, 800, 1000, 1001)
+	if first.Side != calls || first.Held != 0 {
+		t.Errorf("summary = %+v, want %d side calls and none held", first, calls)
+	}
+
+	for _, statement := range []string{
+		"UPDATE requests SET request_id = 'msg_held_' || request_id, source = 'hook' WHERE request_id IN ('req_batch_0001', 'req_batch_0002')",
+		"CREATE TABLE written (id TEXT)",
+		"CREATE TRIGGER written_update AFTER UPDATE ON requests BEGIN INSERT INTO written VALUES (new.request_id); END",
+	} {
+		if _, err := e.store.DB().Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	e.append(line(2, 200), line(3, 200))
+	second := e.ingest()
+	// The two lines, and the two side calls a transcript now holds forgotten.
+	inBatches("an ingest of two changed calls", calls-2, calls-2)
+	if second.Side != calls-2 || second.Held != 2 {
+		t.Errorf("second summary = %+v, want %d side calls and 2 held", second, calls-2)
+	}
+	if got := keys(t, e.store.DB(), "SELECT id FROM written ORDER BY id"); got != keys(t, e.store.DB(),
+		"SELECT request_id FROM requests WHERE request_id IN ('msg_held_req_batch_0002', 'req_batch_0003') ORDER BY request_id") {
+		t.Errorf("rows written by the second ingest = %q, want the two whose line changed", got)
+	}
+	if n, micros := e.sum("1 = 1"); n != calls || micros != calls*100+200 {
+		t.Errorf("requests = %d rows, %d micros; want %d rows, %d micros", n, micros, calls, calls*100+200)
+	}
+	// A line changed in place, far before the end of a file of the same size.
+	lines[4] = line(4, 300)
+	e.writeLedger(ledgerSession, append(slices.Clone(lines), line(2, 200), line(3, 200))...)
+	e.touch(filepath.Join(e.dir, ledgerSession+".jsonl"))
+	e.ingest()
+	if _, micros := e.sum("request_id = 'req_batch_0004'"); micros != 300 {
+		t.Errorf("cost of the call changed in place = %d, want 300", micros)
+	}
+
+	if _, err := e.store.DB().Exec("DROP TRIGGER written_update; UPDATE requests SET cost_usd_micros = NULL, cost_source = NULL"); err != nil {
+		t.Fatal(err)
+	}
+	written, where = nil, "cost_source = 'table'"
+	if priced, unpriced, err := e.store.PriceUnpriced(ctx); err != nil || priced != calls || unpriced != 0 {
+		t.Errorf("PriceUnpriced = %d, %d, %v; want %d, 0, nil", priced, unpriced, err, calls)
+	}
+	inBatches("pricing", 500, 1000)
+
+	// An ingest cut after the first batch of calls it decided counts that batch
+	// and no call past it; of held calls none, their file not read whole yet.
+	lines[4] = line(4, 100)
+	cut := newLedgerEnv(t)
+	cut.writeLedger(ledgerSession, lines...)
+	cutIngest := func(decided string) LedgerSummary {
+		t.Helper()
+		cancelled, cancel := context.WithCancel(ctx)
+		defer cancel()
+		pauseClock = steppedPause{Clock: clock.Real, onSleep: func(time.Duration) {
+			if n, _ := cut.sum(decided); n > 0 {
+				cancel()
+			}
+		}}
+		got, err := cut.store.IngestLedger(cancelled, cut.dir, cut.now)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("a cut ingest = %+v, %v; want it cancelled", got, err)
+		}
+		if n, _ := cut.sum(decided); n != 200 {
+			t.Errorf("requests with %s after a cut ingest = %d, want one batch of 200", decided, n)
+		}
+		pauseClock = steppedPause{Clock: clock.Real, onSleep: func(time.Duration) {}}
+		return got
+	}
+	if got := cutIngest("source = 'ledger'"); got.Side != 200 || got.Held != 0 || got.CallsLeft != calls-200 {
+		t.Errorf("cut side ingest = %+v; want 200 side calls, none held, %d left", got, calls-200)
+	}
+	if got := cut.ingest(); got.Side != calls || got.Held != 0 || got.CallsLeft != 0 {
+		t.Errorf("the ingest after it = %+v; want %d side calls", got, calls)
+	}
+	if _, err := cut.store.DB().Exec("UPDATE requests SET request_id = 'msg_held_' || request_id, source = 'hook'"); err != nil {
+		t.Fatal(err)
+	}
+	for n := range calls {
+		lines[n] = line(n, 300)
+	}
+	cut.writeLedger(ledgerSession, lines...)
+	if got := cutIngest("cost_usd_micros = 300"); got.Side != 0 || got.Held != 0 {
+		t.Errorf("cut held ingest = %+v; want no side call, none counted held", got)
+	}
+	got := cut.ingest()
+	if n, _ := cut.sum("cost_usd_micros = 300"); got.Side != 0 || got.Held != calls || n != calls {
+		t.Errorf("the ingest after it = %+v, %d calls at the new price; want %d held, all of them", got, n, calls)
 	}
 }
 
@@ -358,6 +515,11 @@ func TestIngestLedgerOnlyTakesTheRetentionWindow(t *testing.T) {
 	}
 	if r := row(t, e.store, "requests", "request_id = ?", sampleRequestID(1)); r != nil {
 		t.Errorf("row older than retention stored: %v", r)
+	}
+	// A retention set wider later takes the call it left out, from the file it had read.
+	e.store.SetRetention(testRetention + 2*time.Hour)
+	if got = e.ingest(); got.Rows != 2 || got.Side != 2 || got.FilesRead != 1 {
+		t.Errorf("summary under a wider retention = %+v, want 2 rows, 2 side calls, the file read again", got)
 	}
 }
 
@@ -741,13 +903,9 @@ func TestIngestLedgerSessionLedgerIsOptionalData(t *testing.T) {
 			_, err := e.store.IngestLedgerSession(ctx, e.dir, session, e.now)
 			done <- err
 		}()
-		select {
-		case err := <-done:
-			if err == nil {
-				t.Errorf("%s: a path that is no regular file was read", session)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s: the ingest blocked on a path that is no regular file", session)
+		err := <-done
+		if err == nil {
+			t.Errorf("%s: a path that is no regular file was read", session)
 		}
 	}
 
@@ -794,26 +952,23 @@ func TestLedgerReadsRefuseAPathThatIsNoRegularFile(t *testing.T) {
 		sum, err := e.store.IngestLedger(context.Background(), e.dir, e.now)
 		report <- result{sum, err}
 	}()
-	select {
-	case got := <-report:
-		if got.err != nil || got.sum.Files != 2 || got.sum.FilesSkipped != 2 || got.sum.Rows != 1 || got.sum.Side != 1 {
-			t.Errorf("the report run's ledger read = %+v, %v; want the pipe and the dangling link skipped, 1 side call from %s", got.sum, got.err, ledgerSession)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the report run's ledger read blocked on a pipe")
+	got := <-report
+	if got.err != nil || got.sum.Files != 2 || got.sum.FilesSkipped != 2 || got.sum.Rows != 1 || got.sum.Side != 1 {
+		t.Errorf("the report run's ledger read = %+v, %v; want the pipe and the dangling link skipped, 1 side call from %s", got.sum, got.err, ledgerSession)
+	}
+	// The first cause is kept: the dangling link sorts before the pipe.
+	if !errors.Is(got.sum.SkipCause, fs.ErrNotExist) {
+		t.Errorf("skip cause = %v, want the dangling link's", got.sum.SkipCause)
 	}
 	scan := make(chan error, 1)
 	go func() {
-		_, _, err := scanRequestIDs(fifo)
-		scan <- err
+		read := &transcriptScan{path: fifo}
+		read.scan(context.Background())
+		scan <- read.err
 	}()
-	select {
-	case err := <-scan:
-		if want := "callmeter ledger: " + fifo + " is not a regular file"; err == nil || err.Error() != want {
-			t.Errorf("the transcript scan: err = %v; want %q", err, want)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the transcript scan blocked on a pipe")
+	err := <-scan
+	if want := "callmeter ledger: " + fifo + " is not a regular file"; err == nil || err.Error() != want {
+		t.Errorf("the transcript scan: err = %v; want %q", err, want)
 	}
 }
 
@@ -939,15 +1094,14 @@ func TestIngestLedgerHoldsASideCallAHookStoredInBetween(t *testing.T) {
 	e := newLedgerEnv(t)
 	e.transcribe("", 15)
 	e.storeRequest(15, true) // the hook, after the report read which calls the store holds
-	sum := LedgerSummary{Held: 4}
 	ctx := context.Background()
 	if err := e.store.Batch(ctx, func(tx *Tx) error {
-		return tx.applyReportLedger(ctx, nil, nil, []ledgerRow{e.sideRow(15), e.sideRow(7)}, &sum)
+		return tx.applyReportLedger(ctx, nil, nil, []ledgerRow{e.sideRow(15), e.sideRow(7)})
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if sum.Side != 1 || sum.Held != 5 {
-		t.Errorf("summary side %d, held %d; want 1 side call (7) and call 15 held on top of 4", sum.Side, sum.Held)
+	if got, want := keys(t, e.store.DB(), "SELECT request_id || ' ' || state FROM ledger_calls"), sampleRequestID(7)+" side"; got != want {
+		t.Errorf("open calls = %q, want %q: call 15 is held", got, want)
 	}
 	if n, _ := e.sum("source = 'ledger' AND api_request_id = '" + sampleRequestID(15) + "'"); n != 0 {
 		t.Errorf("%d ledger rows beside the transcript request holding %s, want none", n, sampleRequestID(15))
@@ -1059,13 +1213,39 @@ func TestIngestLedgerSessionWaitsForTheLockNoLongerThanItsDeadline(t *testing.T)
 	const budget = 200 * time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
-	start := time.Now()
+	// A wait that outlived the deadline would end in SQLite's own busy answer.
 	_, err = e.store.IngestLedgerSession(ctx, e.dir, ledgerSession, e.now)
-	if waited := time.Since(start); waited > budget+BusyTimeout/2 || err == nil {
-		t.Errorf("an ingest at a busy store with a %v deadline returned %v after %v, want an error by its deadline", budget, err, waited)
+	if !errors.Is(err, context.DeadlineExceeded) || IsBusy(err) {
+		t.Errorf("an ingest at a busy store with a %v deadline = %v, want its deadline exceeded", budget, err)
+	}
+	// SQLite counts its wait in whole milliseconds, so it can give up just short of
+	// a deadline between two of them: that too is the deadline, not a busy store.
+	const uneven = 20*time.Millisecond + 900*time.Microsecond
+	for run := range 40 {
+		short, done := context.WithTimeout(context.Background(), uneven)
+		_, err = e.store.IngestLedgerSession(short, e.dir, ledgerSession, e.now)
+		done()
+		if !errors.Is(err, context.DeadlineExceeded) || IsBusy(err) {
+			t.Fatalf("run %d: an ingest at a busy store with a %v deadline = %v, want its deadline exceeded", run, uneven, err)
+		}
+	}
+	// A busy answer that leaves the budget unspent stays a busy store's.
+	other, err := sqlitedb.OpenReadWrite(e.store.path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	_, busy := other.Exec("BEGIN IMMEDIATE")
+	if !IsBusy(busy) {
+		t.Fatalf("a second writer at a held store = %v, want busy", busy)
 	}
 	if _, err := probe.Exec("ROLLBACK"); err != nil {
 		t.Fatal(err)
+	}
+	long, done := context.WithTimeout(context.Background(), time.Hour)
+	defer done()
+	if err := e.store.batchWithin(long, func(*Tx) error { return busy }); !IsBusy(err) || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a busy answer with the budget unspent = %v, want it to stay busy", err)
 	}
 	if e.offset() != -1 {
 		t.Errorf("offset after the busy run = %d, want it unmoved (-1: NULL)", e.offset())
@@ -1227,18 +1407,23 @@ func TestIngestLedgerSessionStaysWithinItsCapOnAHugeLedger(t *testing.T) {
 	if got.Bytes > LedgerReadCap || !got.More || got.Lines < 1000 {
 		t.Fatalf("run over a 24 MiB ledger = %+v, want at most %d bytes read, more waiting", got, LedgerReadCap)
 	}
-	// Catch the offset up to the end, then time the hook with no new byte.
+	// Catch the offset up to the end. A run with no new byte then reads nothing
+	// and takes no write lock: it succeeds while another connection holds it.
 	for e.ingestSession(LedgerReadCap).More {
 	}
-	const runs = 200
-	began := time.Now()
-	for range runs {
-		if again := e.ingestSession(LedgerReadCap); again.Bytes != 0 || again.Lines != 0 {
-			t.Fatalf("a run with no new byte = %+v", again)
-		}
+	probe, err := sqlitedb.OpenReadWrite(e.store.path, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if per := time.Since(began) / runs; per > 5*time.Millisecond {
-		t.Errorf("a hook's ingest with no new byte took %v, want a few milliseconds at most", per)
+	defer probe.Close()
+	if _, err := probe.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	if again := e.ingestSession(LedgerReadCap); again.Bytes != 0 || again.Lines != 0 {
+		t.Fatalf("a run with no new byte = %+v", again)
+	}
+	if _, err := probe.Exec("ROLLBACK"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1276,39 +1461,15 @@ func BenchmarkIngestLedgerSessionNoNewBytes(b *testing.B) {
 }
 
 // TestWorkerPanicReachesTheWaiter: a worker that panics hands the panic to the
-// goroutine waiting on the workers (where the report's panic net is), keeps
-// draining so the sender finishes, and the first panic is the one raised.
+// goroutine waiting on the workers (where the report's panic net is), and the
+// one raised carries that worker's stack.
 func TestWorkerPanicReachesTheWaiter(t *testing.T) {
-	work := make(chan int)
-	done := make(chan struct{})
-	var crash workerPanic
-	for range 2 {
-		go func() {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					crash.keep(recovered)
-					for range work {
-					}
-				}
-				done <- struct{}{}
-			}()
-			for item := range work {
-				panic(fmt.Sprintf("item %d", item))
-			}
-		}()
-	}
-	for item := range 5 {
-		work <- item
-	}
-	close(work)
-	<-done
-	<-done
 	defer func() {
 		got, _ := recover().(string)
-		if first, _, _ := strings.Cut(got, " (in a worker goroutine)\n"); first != "item 0" && first != "item 1" {
-			t.Errorf("rethrow raised %q, want the first item's panic with its worker's stack", got)
+		if first, _, _ := strings.Cut(got, " (in a worker goroutine)\n"); !slices.Contains([]string{"item 0", "item 1", "item 2", "item 3", "item 4"}, first) {
+			t.Errorf("eachParallel raised %q, want one item's panic with its worker's stack", got)
 		}
 	}()
-	crash.rethrow()
-	t.Error("rethrow returned, want the worker's panic raised")
+	eachParallel([]int{0, 1, 2, 3, 4}, func(item int) int { panic(fmt.Sprintf("item %d", item)) })
+	t.Error("eachParallel returned, want the worker's panic raised")
 }

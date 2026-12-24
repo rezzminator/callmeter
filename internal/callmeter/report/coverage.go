@@ -36,14 +36,15 @@ type transcript struct {
 // The classes of an unrecorded transcript, read from the transcript itself, in
 // the order their notes print.
 const (
-	whyBeforeStore = "before-store" // its first entry predates the store's earliest record
-	whyNoTurn      = "no-turn"      // no timestamped entry: no turn ran
-	whyNoHook      = "no-hook"      // no stop-hook summary names callmeter's hook
-	whyHookRan     = "hook-ran"     // callmeter's hook ran, yet the store holds nothing
-	whyUnreadable  = "unreadable"   // the transcript could not be read; a note names it
+	whyBeforeStore = "before-store"  // its first entry predates the store's earliest record
+	whyNoTurn      = "no-turn"       // no timestamped entry: no turn ran
+	whyNotRun      = "before-window" // its latest entry predates the window: the file alone changed
+	whyNoHook      = "no-hook"       // no stop-hook summary names callmeter's hook
+	whyHookRan     = "hook-ran"      // callmeter's hook ran, yet the store holds nothing
+	whyUnreadable  = "unreadable"    // the transcript could not be read; a note names it
 )
 
-var whyOrder = []string{whyBeforeStore, whyNoTurn, whyNoHook, whyHookRan, whyUnreadable}
+var whyOrder = []string{whyBeforeStore, whyNoTurn, whyNotRun, whyNoHook, whyHookRan, whyUnreadable}
 
 // hookBinary ends the command plugins/callmeter/hooks/hooks.json registers for
 // every hook event, Stop included, as a stop-hook summary names it.
@@ -62,6 +63,13 @@ const hookBinary = "/libexec/callmeter"
 // --session and --limit narrow it: --project and --agent-type name no column of
 // a transcript.
 func Coverage(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf) (*Table, error) {
+	t, _, err := CoverageFolders(ctx, store, f, nameOf)
+	return t, err
+}
+
+// CoverageFolders is Coverage and, for each of its rows, the working folder the
+// transcript names first, "" when it names none.
+func CoverageFolders(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf) (*Table, []string, error) {
 	n := newNames(nameOf)
 	t := &Table{
 		Empty:  "callmeter: every transcript in the window is recorded",
@@ -70,20 +78,20 @@ func Coverage(ctx context.Context, store *callmeter.Store, f Filter, nameOf Name
 	}
 	seats, err := coverageSeats(ctx, store, f.OwnSeat)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	recorded, err := recordedSessions(ctx, store)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	earliest, err := earliestRecord(ctx, store)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	walk := &walker{since: f.Since, session: f.Session, remaining: walkLimit}
 	for _, dir := range projectsDirs(seats) {
 		if err := walk.seat(ctx, dir); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	var missing []transcript
@@ -94,17 +102,18 @@ func Coverage(ctx context.Context, store *callmeter.Store, f Filter, nameOf Name
 	}
 	started := make(map[string]time.Time, len(missing))
 	why := make(map[string]string, len(missing))
+	folder := make(map[string]string, len(missing))
 	counts := map[string]int{}
 	var readNotes []string
 	for _, found := range missing {
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("callmeter report: classify transcripts: %w", err)
+			return nil, nil, fmt.Errorf("callmeter report: classify transcripts: %w", err)
 		}
-		at, class, err := classify(found.path, earliest)
+		at, cwd, class, err := classify(found.path, earliest, f.Since)
 		if err != nil {
 			readNotes = append(readNotes, fmt.Sprintf("cannot read %s: %v", found.path, err))
 		}
-		started[found.path], why[found.path] = at, class
+		started[found.path], why[found.path], folder[found.path] = at, class, cwd
 		counts[class]++
 	}
 	sort.Slice(missing, func(i, j int) bool {
@@ -135,7 +144,9 @@ func Coverage(ctx context.Context, store *callmeter.Store, f Filter, nameOf Name
 	if len(missing) > f.limit() {
 		missing = missing[:f.limit()]
 	}
+	folders := make([]string, 0, len(missing))
 	for _, found := range missing {
+		folders = append(folders, folder[found.path])
 		start := "-"
 		if at := started[found.path]; !at.IsZero() {
 			start = at.UTC().Format("2006-01-02 15:04")
@@ -147,10 +158,10 @@ func Coverage(ctx context.Context, store *callmeter.Store, f Filter, nameOf Name
 	}
 	rest, err := topicNotes(ctx, store, f, n, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	t.Notes = append(notes, rest...)
-	return t, nil
+	return t, folders, nil
 }
 
 // coverageSeats are the Claude Code config dirs to scan: the report's own seat
@@ -262,6 +273,8 @@ func whyMeaning(class string, earliest time.Time) string {
 		return "started before the store's earliest record, " + earliest.UTC().Format("2006-01-02 15:04") + " UTC"
 	case whyNoTurn:
 		return "no timestamped entry, so no turn ran"
+	case whyNotRun:
+		return "its latest entry is older than the window: something changed the file, the chat did not run"
 	case whyNoHook:
 		return "no stop-hook summary names callmeter's hook: the plugin was not loaded for that launch, or no turn ended"
 	case whyHookRan:
@@ -276,51 +289,69 @@ func whyMeaning(class string, earliest time.Time) string {
 var openTranscript = os.Open
 
 // classify reads a transcript line by line for when it started (its first
-// top-level timestamp) and why the store holds none of it: before-store when
+// top-level timestamp), the first working folder it names (top-level cwd) and why the store holds none of it: before-store when
 // it started before earliest (a non-zero store's first record), no-turn when no
-// entry carries a timestamp, hook-ran once a stop_hook_summary names callmeter's
-// hook, no-hook otherwise. Only the timestamp and the hook commands are decoded;
-// nothing of the transcript leaves this function but the time and the class. A
+// entry carries a timestamp, before-window when its latest is older than since
+// (a copy, a sync or a touch moves a file's modified time), hook-ran when a
+// stop_hook_summary names callmeter's hook, no-hook otherwise. Only the
+// timestamp, the cwd and the hook commands are decoded; nothing of the
+// transcript leaves this function but the time, the folder and the class. A
 // read failure is the unreadable class and the error.
-func classify(path string, earliest time.Time) (time.Time, string, error) {
+func classify(path string, earliest, since time.Time) (time.Time, string, string, error) {
 	file, err := openTranscript(path)
 	if err != nil {
-		return time.Time{}, whyUnreadable, err
+		return time.Time{}, "", whyUnreadable, err
 	}
 	defer file.Close()
 	reader := bufio.NewReaderSize(file, 64<<10)
 	var started time.Time
+	var ran, hookRan bool // an entry at or after since; callmeter's hook named
+	var cwd string
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		if len(line) > 0 {
-			if started.IsZero() {
+			if !ran || cwd == "" {
 				var head struct {
 					Timestamp string `json:"timestamp"`
+					Cwd       string `json:"cwd"`
 				}
-				if json.Unmarshal(line, &head) == nil && head.Timestamp != "" {
+				decoded := json.Unmarshal(line, &head) == nil
+				if decoded && cwd == "" {
+					cwd = head.Cwd
+				}
+				if decoded && head.Timestamp != "" {
 					if at, err := time.Parse(time.RFC3339Nano, head.Timestamp); err == nil {
-						started = at
-						if !earliest.IsZero() && at.Before(earliest) {
-							return started, whyBeforeStore, nil
+						ran = ran || !at.Before(since)
+						if started.IsZero() {
+							started = at
+							if !earliest.IsZero() && at.Before(earliest) {
+								return started, cwd, whyBeforeStore, nil
+							}
 						}
 					}
 				}
 			}
-			if bytes.Contains(line, []byte(`"stop_hook_summary"`)) && namesCallmeterHook(line) {
-				return started, whyHookRan, nil
+			hookRan = hookRan || bytes.Contains(line, []byte(`"stop_hook_summary"`)) && namesCallmeterHook(line)
+			if ran && hookRan {
+				break
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
 		if readErr != nil {
-			return started, whyUnreadable, readErr
+			return started, cwd, whyUnreadable, readErr
 		}
 	}
-	if started.IsZero() {
-		return started, whyNoTurn, nil
+	switch {
+	case started.IsZero():
+		return started, cwd, whyNoTurn, nil
+	case !ran:
+		return started, cwd, whyNotRun, nil
+	case hookRan:
+		return started, cwd, whyHookRan, nil
 	}
-	return started, whyNoHook, nil
+	return started, cwd, whyNoHook, nil
 }
 
 // namesCallmeterHook reports whether a stop_hook_summary line lists a command

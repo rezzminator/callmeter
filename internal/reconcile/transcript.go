@@ -1,4 +1,4 @@
-package main
+package reconcile
 
 import (
 	"bufio"
@@ -49,6 +49,7 @@ type message struct {
 	ts                                    int64
 	endTS                                 int64 // the line that set a turn-ending stop_reason (set, not tool_use); 0: none
 	usage                                 tokens
+	write5m, write1h                      *int64 // the cache write split by lifetime, when the line carries one
 	toolIDs                               map[string]bool
 }
 
@@ -89,7 +90,16 @@ type transcript struct {
 	earlyToolUses        map[string]bool      // an agent transcript's tool uses before --since
 	failedDurations      int                  // turn_duration lines ending a turn an API error ended
 	afterAPIError        bool                 // the latest assistant line is an API error
+	sent                 []sentPrompt         // each prompt and queued_command, in file order
 	blocks               []int64              // system lines with preventContinuation (unix ms)
+}
+
+// sentPrompt is one prompt the transcript holds: its promptId ("" for a
+// queued_command, taken mid-turn), size and time, never its text.
+type sentPrompt struct {
+	id        string
+	ts, bytes int64
+	queued    bool
 }
 
 // preCount is one message's lines before its session's first store row.
@@ -256,6 +266,8 @@ type line struct {
 	PromptID   string `json:"promptId"`
 	IsMeta     bool   `json:"isMeta"`
 	TurnOrigin string `json:"turnOrigin"`
+	// PromptSource is "queued" for a prompt typed while a turn ran.
+	PromptSource string `json:"promptSource"`
 	// QueueTranscriptOnly: a queued line written to the transcript and never
 	// submitted (a pending task notification on resume); no UserPromptSubmit.
 	QueueTranscriptOnly bool `json:"queueTranscriptOnly"`
@@ -287,6 +299,10 @@ type line struct {
 			Output        int64 `json:"output_tokens"`
 			CacheRead     int64 `json:"cache_read_input_tokens"`
 			CacheCreation int64 `json:"cache_creation_input_tokens"`
+			Split         *struct {
+				Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
+				Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
+			} `json:"cache_creation"`
 		} `json:"usage"`
 	} `json:"message"`
 }
@@ -453,6 +469,7 @@ func (w *world) readFile(path, session, agent string) (*transcript, error) {
 			}
 			if l.PromptID != "" && isPrompt(l.Message.Content, blocks) {
 				t.prompts[l.PromptID] = true
+				t.sent = append(t.sent, sentPrompt{id: l.PromptID, ts: ms, bytes: int64(len(promptText(l.Message.Content))), queued: l.PromptSource == "queued"})
 				t.afterAPIError = false
 				// The hook's SubagentStop ends the turn whatever the stop_reason.
 				if t.lastMsg != "" && t.lastStop == "" {
@@ -465,6 +482,7 @@ func (w *world) readFile(path, session, agent string) (*transcript, error) {
 			}
 			if l.Attachment != nil && l.Attachment.Type == "queued_command" {
 				t.queued++
+				t.sent = append(t.sent, sentPrompt{ts: ms, bytes: int64(len(promptText(l.Attachment.Prompt))), queued: true})
 			}
 		case "system":
 			if l.PreventContinuation {
@@ -686,6 +704,9 @@ func (w *world) assistant(t *transcript, l *line, blocks []block, ms int64, n in
 	}
 	if m.Usage != nil {
 		msg.usage = tokens{input: m.Usage.Input, output: m.Usage.Output, cacheRead: m.Usage.CacheRead, cacheCreation: m.Usage.CacheCreation}
+		if split := m.Usage.Split; split != nil {
+			msg.write5m, msg.write1h = &split.Ephemeral5m, &split.Ephemeral1h
+		}
 	}
 	if m.StopReason != nil && *m.StopReason != "" {
 		msg.stopReason = *m.StopReason

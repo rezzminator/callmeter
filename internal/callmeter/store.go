@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -20,6 +21,8 @@ import (
 	modernsqlite "modernc.org/sqlite"
 
 	"github.com/rezzminator/callmeter/internal/clock"
+	"github.com/rezzminator/callmeter/internal/outcome"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 	"github.com/rezzminator/callmeter/internal/sqlitedb"
 )
 
@@ -57,7 +60,7 @@ const CostSourceTable = "table"
 // Fault stages: where a failure to record or parse happened. StageBinary and
 // StageTerminated rows come only from ingesting missed.log (IngestMissed):
 // binary from a wrapper line, terminated from a line the binary itself wrote
-// (a signal, a busy or unavailable store, a panic: parseMissedLine).
+// (a signal, a busy or unavailable store, a panic: missedStage).
 // IngestMissed writes such a row only beyond the identical rows already
 // stored, so a missed.log claim ingested again adds none.
 const (
@@ -67,7 +70,14 @@ const (
 	StageParse      = "parse"
 	StageBinary     = "binary"
 	StageTerminated = "terminated"
+	StageRecovered  = "recovered" // work a transcript shows whose hook left nothing, rebuilt from it (RecoverQuiet)
 )
+
+// LossCause is the cause, in SQL, of a loss from before runs were counted: its
+// fault row names none. A busy store stops a run under the same stage as a
+// signal: its text tells.
+const LossCause = `CASE WHEN stage = '` + StageBinary + `' THEN '` + string(outcome.BinaryMissing) + `'
+	WHEN instr(error, ': ` + outcome.TerminatedByStoreBusy + `') > 0 THEN '` + string(outcome.StoreBusy) + `' ELSE '` + string(outcome.Signal) + `' END`
 
 // ArchiveFile is the archive database's name, kept in the store file's own
 // directory.
@@ -154,7 +164,8 @@ CREATE TABLE IF NOT EXISTS requests (
 	cost_usd_micros INTEGER,
 	cost_source TEXT,
 	query_source TEXT,
-	account_uuid TEXT
+	account_uuid TEXT,
+	unknowable INTEGER
 );
 CREATE INDEX IF NOT EXISTS requests_session_agent_pending ON requests(session_id, agent_id, pending);
 CREATE INDEX IF NOT EXISTS requests_session_agent_ts ON requests(session_id, agent_id, ts);
@@ -174,8 +185,11 @@ CREATE TABLE IF NOT EXISTS agents (
 	model TEXT,
 	source TEXT,
 	config_dir TEXT,
-	seat_dir TEXT
+	seat_dir TEXT,
+	verdict TEXT,
+	stop_source TEXT
 );
+CREATE INDEX IF NOT EXISTS agents_session ON agents(session_id);
 CREATE TABLE IF NOT EXISTS agent_turns (
 	agent_id TEXT NOT NULL,
 	seq INTEGER NOT NULL,
@@ -202,7 +216,8 @@ CREATE TABLE IF NOT EXISTS turns (
 	session_crons TEXT,
 	last_assistant_message_bytes INTEGER,
 	stop_hook_active INTEGER,
-	seat_dir TEXT
+	seat_dir TEXT,
+	origin TEXT
 );
 CREATE INDEX IF NOT EXISTS turns_session_ts ON turns(session_id, ts);
 CREATE TABLE IF NOT EXISTS events (
@@ -228,7 +243,8 @@ CREATE TABLE IF NOT EXISTS events (
 	task_id TEXT,
 	prompt_bytes INTEGER,
 	detail TEXT,
-	seat_dir TEXT
+	seat_dir TEXT,
+	origin TEXT
 );
 CREATE INDEX IF NOT EXISTS events_session_ts ON events(session_id, ts);
 CREATE INDEX IF NOT EXISTS events_event_ts ON events(event, ts);
@@ -255,7 +271,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 	host_ts INTEGER,
 	tz_name_ts INTEGER,
 	tz_offset_minutes_ts INTEGER,
-	ledger_offset INTEGER
+	ledger_offset INTEGER,
+	transcript_state TEXT,
+	transcript_state_count INTEGER,
+	transcript_state_first_ts INTEGER,
+	transcript_state_last_ts INTEGER,
+	attended INTEGER
 );
 CREATE TABLE IF NOT EXISTS command_parts (
 	tool_use_id TEXT NOT NULL,
@@ -275,7 +296,11 @@ CREATE TABLE IF NOT EXISTS faults (
 	session_id TEXT,
 	tool_use_id TEXT,
 	stage TEXT,
-	error TEXT
+	error TEXT,
+	op TEXT,
+	outcome TEXT,
+	cause TEXT,
+	agent_id TEXT
 );
 CREATE INDEX IF NOT EXISTS faults_session_stage ON faults(session_id, stage);
 CREATE INDEX IF NOT EXISTS faults_tool_use ON faults(tool_use_id);
@@ -289,7 +314,8 @@ CREATE TABLE IF NOT EXISTS compactions (
 	post_tokens INTEGER,
 	cumulative_dropped_tokens INTEGER,
 	duration_ms INTEGER,
-	seat_dir TEXT
+	seat_dir TEXT,
+	source TEXT
 );
 CREATE INDEX IF NOT EXISTS compactions_session_ts ON compactions(session_id, ts);
 CREATE TABLE IF NOT EXISTS session_costs (
@@ -350,6 +376,27 @@ CREATE TABLE IF NOT EXISTS meter_readings (
 	session_id TEXT
 );
 CREATE INDEX IF NOT EXISTS meter_readings_account_window ON meter_readings(account_uuid, meter, resets_at);
+CREATE TABLE IF NOT EXISTS unhooked_requests (
+	request_id TEXT PRIMARY KEY,
+	session_id TEXT,
+	ts INTEGER,
+	model TEXT,
+	input_tokens INTEGER,
+	cache_read_tokens INTEGER,
+	cache_creation_tokens INTEGER,
+	cache_creation_5m_tokens INTEGER,
+	cache_creation_1h_tokens INTEGER,
+	output_tokens INTEGER,
+	account_uuid TEXT,
+	home_dir TEXT,
+	api_request_id TEXT
+);
+CREATE INDEX IF NOT EXISTS unhooked_requests_api_request_id ON unhooked_requests(api_request_id);
+CREATE TABLE IF NOT EXISTS unhooked_files (
+	path TEXT PRIMARY KEY,
+	ts INTEGER,
+	size INTEGER
+);
 CREATE TABLE IF NOT EXISTS request_iterations (
 	request_id TEXT NOT NULL,
 	seq INTEGER NOT NULL,
@@ -364,6 +411,78 @@ CREATE TABLE IF NOT EXISTS request_iterations (
 	output_tokens INTEGER,
 	PRIMARY KEY (request_id, seq)
 );
+CREATE TABLE IF NOT EXISTS run_counts (
+	hour INTEGER NOT NULL,
+	op TEXT NOT NULL,
+	outcome TEXT NOT NULL,
+	cause TEXT NOT NULL,
+	n INTEGER NOT NULL,
+	ms_sum INTEGER NOT NULL,
+	ms_max INTEGER NOT NULL,
+	hold_ms_max INTEGER NOT NULL,
+	first_ts INTEGER NOT NULL,
+	last_ts INTEGER NOT NULL,
+	PRIMARY KEY (hour, op, outcome, cause)
+);
+CREATE TABLE IF NOT EXISTS missed_counters (
+	path TEXT PRIMARY KEY,
+	raised INTEGER NOT NULL,
+	read INTEGER NOT NULL,
+	unnamed INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ledger_files (
+	file_id INTEGER PRIMARY KEY,
+	path TEXT NOT NULL UNIQUE,
+	kind TEXT NOT NULL,
+	size INTEGER NOT NULL,
+	mtime INTEGER NOT NULL,
+	read_to INTEGER NOT NULL,
+	tail INTEGER NOT NULL,
+	calls INTEGER NOT NULL,
+	faults INTEGER NOT NULL,
+	partial INTEGER NOT NULL,
+	skipped_ts INTEGER NOT NULL,
+	hours TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ledger_calls (
+	request_id TEXT PRIMARY KEY,
+	file_id INTEGER NOT NULL,
+	line_start INTEGER NOT NULL,
+	state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ledger_holds (
+	request_id TEXT NOT NULL,
+	file_id INTEGER NOT NULL,
+	message_id TEXT NOT NULL,
+	PRIMARY KEY (request_id, file_id)
+);
+CREATE VIEW IF NOT EXISTS recording_loss AS -- version 2
+  WITH counted AS (
+    SELECT hour - hour % 86400000 AS day, op, outcome, cause, n, last_ts FROM run_counts WHERE op LIKE 'hook.%'
+    UNION ALL
+    SELECT ts - ts % 86400000, NULL, 'failed', ` + LossCause + `, 1, ts
+    FROM faults WHERE op IS NULL AND stage IN ('binary', 'terminated') AND ts IS NOT NULL
+  ),
+  days AS (
+    SELECT day, SUM(CASE WHEN op IS NOT NULL THEN n END) AS runs,
+      SUM(CASE WHEN outcome = 'failed' THEN n ELSE 0 END) AS failed,
+      SUM(CASE WHEN outcome = 'cut' THEN n ELSE 0 END) AS cut,
+      SUM(CASE WHEN outcome = 'lost' THEN n ELSE 0 END) AS lost,
+      0 AS chats, MAX(last_ts) AS last_ts
+    FROM counted GROUP BY day
+    UNION ALL
+    SELECT s.first_ts - s.first_ts % 86400000, NULL, 0, 0, 0, COUNT(*), NULL
+    FROM sessions s WHERE s.first_ts IS NOT NULL
+      AND EXISTS (SELECT 1 FROM requests r WHERE r.session_id = s.session_id AND r.pending = 1)
+      AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.session_id = s.session_id AND r.pending IS NOT 1)
+    GROUP BY 1
+  )
+  SELECT date(d.day / 1000, 'unixepoch') AS day, SUM(d.runs) AS runs, SUM(d.failed) AS failed, SUM(d.cut) AS cut,
+    SUM(d.lost) AS lost,
+    (SELECT c.cause FROM counted c WHERE c.day = d.day AND c.outcome IN ('failed', 'cut', 'lost')
+      GROUP BY c.cause ORDER BY SUM(c.n) DESC, c.cause LIMIT 1) AS cause,
+    SUM(d.chats) AS chats_without_cost, MAX(d.last_ts) AS last_ts
+  FROM days d GROUP BY d.day;
 CREATE VIEW IF NOT EXISTS request_cache AS -- version 2
   WITH party AS (
     SELECT r.request_id, r.session_id, r.agent_id, r.ts, r.model, r.cache_read_tokens,
@@ -443,7 +562,7 @@ func (s *Store) ViewVersions(ctx context.Context, name string) (stored, shipped 
 
 // OpenDB opens the store at path with the default wait (OpenDBWaiting).
 func OpenDB(ctx context.Context, path string) (*Store, error) {
-	return OpenDBWaiting(ctx, path, BusyTimeout)
+	return OpenDBWaiting(ctx, path, clock.Bound(BusyTimeout))
 }
 
 // OpenDBWaiting opens (creating it and its directory) the store at path: WAL,
@@ -461,10 +580,12 @@ func OpenDB(ctx context.Context, path string) (*Store, error) {
 // to add the tables, columns and indexes a store created before them lacks
 // (completeSchema); Store.SchemaComplete tells whether it found or added them.
 func OpenDBWaiting(ctx context.Context, path string, wait time.Duration) (*Store, error) {
-	deadline := clock.Real.Now().Add(wait)
+	started := clock.Real.Now()
+	deadline := started.Add(wait)
 	for {
 		store, err := openAndPrepare(ctx, path, wait)
 		if err == nil || !IsBusy(err) || clock.Real.Now().After(deadline) {
+			recordWait(ctx, "open", started, err)
 			return store, err
 		}
 		select {
@@ -473,6 +594,21 @@ func OpenDBWaiting(ctx context.Context, path string, wait time.Duration) (*Store
 		case <-clock.Real.After(openRetryDelay):
 		}
 	}
+}
+
+// recordWait writes the store-wait-end row of a wait for the store that took a
+// millisecond or more.
+func recordWait(ctx context.Context, step string, started time.Time, err error) {
+	waited := clock.Real.Now().Sub(started).Milliseconds()
+	if waited < 1 {
+		return
+	}
+	detail := pluginlog.Fields{pluginlog.FieldStep: step, pluginlog.FieldDurMS: waited}
+	if err != nil {
+		detail[pluginlog.FieldErrorType] = StoreFailureClass(err)
+	}
+	pluginlog.From(ctx).Record(pluginlog.Row{Level: "debug", Event: "store-wait-end", Msg: "waited for the store",
+		Where: "internal/callmeter/store.go#recordWait", Detail: detail})
 }
 
 // openRetryDelay spaces the retries of a busy open.
@@ -496,6 +632,10 @@ func openAndPrepare(ctx context.Context, path string, wait time.Duration) (*Stor
 	db, err := sqlitedb.OpenStore(ctx, path, wait)
 	if err != nil {
 		return nil, fmt.Errorf("open callmeter store: %w", err)
+	}
+	for _, tightenErr := range sqlitedb.Tighten(path) {
+		pluginlog.From(ctx).Failed(pluginlog.Row{Level: "warning", Event: "store-mode-failed", Msg: "the store stays readable by others",
+			Where: "internal/callmeter/store.go#openAndPrepare"}, tightenErr, nil)
 	}
 	incomplete, err := prepare(ctx, db, path)
 	if err != nil {
@@ -530,7 +670,19 @@ func prepare(ctx context.Context, db *sql.DB, path string) (incomplete, err erro
 		// before it lacks (best effort), so concurrent hooks never collide here
 		return completeSchema(ctx, db, path), nil
 	}
-	return nil, createSchema(ctx, db, path)
+	started := clock.Real.Now()
+	if err := createSchema(ctx, db, path); err != nil {
+		return nil, err
+	}
+	recordSchema(ctx, "create", started)
+	return nil, nil
+}
+
+// recordSchema writes the schema-end row of a store whose schema changed.
+func recordSchema(ctx context.Context, step string, started time.Time) {
+	pluginlog.From(ctx).Record(pluginlog.Row{Level: "info", Event: "schema-end", Msg: "the store's schema is complete",
+		Where:  "internal/callmeter/store.go#recordSchema",
+		Detail: pluginlog.Fields{pluginlog.FieldStep: step, pluginlog.FieldDurMS: clock.Real.Now().Sub(started).Milliseconds()}})
 }
 
 // completeSchema adds to a version-1 store whatever of schema it lacks, and
@@ -568,6 +720,8 @@ func completeSchema(ctx context.Context, db *sql.DB, path string) error {
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return fail("begin", err)
 	}
+	started := clock.Real.Now()
+	defer outcome.Locked()()
 	rollback := func(step string, err error) error {
 		if _, rollbackErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); rollbackErr != nil {
 			err = errors.Join(err, fmt.Errorf("roll back: %w", rollbackErr))
@@ -588,6 +742,7 @@ func completeSchema(ctx context.Context, db *sql.DB, path string) error {
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return rollback("commit", err)
 	}
+	recordSchema(ctx, "complete", started)
 	return nil
 }
 
@@ -720,6 +875,26 @@ func createSchema(ctx context.Context, db *sql.DB, path string) (err error) {
 	return nil
 }
 
+// OpenReadOnly is a handle that reads the store at path and can write nothing:
+// no creation, no migration, no lock a writer waits on. A missing store is an
+// error wrapping fs.ErrNotExist.
+func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("open callmeter store: %w", err)
+	}
+	db, err := sqlitedb.OpenReadWrite(path, clock.Bound(BusyTimeout))
+	if err != nil {
+		return nil, fmt.Errorf("open callmeter store: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, "PRAGMA query_only=ON"); err != nil {
+		return nil, errors.Join(fmt.Errorf("callmeter store %s: set query_only: %w", path, err), db.Close())
+	}
+	return &Store{db: db, path: path, complete: true}, nil
+}
+
+// Home is the directory the store lies in.
+func (s *Store) Home() string { return filepath.Dir(s.path) }
+
 // DB is the handle for read-only report queries.
 func (s *Store) DB() *sql.DB { return s.db }
 
@@ -738,28 +913,26 @@ type Fault struct {
 	ToolUseID string
 	Stage     string // one of the Stage* constants
 	Error     string
-	Once      bool // write the row only when the session holds no fault of this stage and error yet (Tx.AddFault)
+	Once      bool   // write the row only when the session holds no fault of this stage and error yet (Tx.AddFault)
+	AgentID   string // the sub-agent whose work it was
+	Op        string // the operation (outcome.Ops) that wrote the row
+	// Outcome and Cause are the run's own when the fault is what it lost; both
+	// empty when the run went on with less.
+	Outcome outcome.Word
+	Cause   outcome.Cause
 }
 
-// AddFault records f in its own transaction; an empty SessionID or ToolUseID
-// is stored as NULL.
+// AddFault records f in its own transaction; an empty id is stored as NULL.
 func (s *Store) AddFault(ctx context.Context, f Fault) error {
-	return s.AddFaultHeld(ctx, f, nil)
+	return s.Batch(ctx, func(tx *Tx) error { return tx.AddFault(ctx, f) })
 }
 
-// AddFaultHeld is AddFault with held called once its transaction holds the
-// store's write lock (BatchHeld).
-func (s *Store) AddFaultHeld(ctx context.Context, f Fault, held func()) error {
-	return s.BatchHeld(ctx, held, func(tx *Tx) error { return tx.AddFault(ctx, f) })
-}
-
-// AddFaultIfFree records f in its own transaction only when the store's write
-// lock is free at once. written is whether f committed, and stands whatever
-// err says: err after a commit is only the failure to restore the store's own
-// busy wait on its one connection, or to hand that connection back. Not
-// written with no err means another writer holds the lock, and nothing was
-// written.
-func (s *Store) AddFaultIfFree(ctx context.Context, f Fault) (written bool, err error) {
+// BatchIfFree is Batch only when the store's write lock is free at once.
+// written is whether it committed, and stands whatever err says: err after a
+// commit is only the failure to restore the store's own busy wait on its one
+// connection, or to hand that connection back. Not written with no err means
+// another writer holds the lock, and nothing was written.
+func (s *Store) BatchIfFree(ctx context.Context, fn func(*Tx) error) (written bool, err error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return false, fmt.Errorf("callmeter store %s: take its connection: %w", s.path, err)
@@ -781,7 +954,8 @@ func (s *Store) AddFaultIfFree(ctx context.Context, f Fault) (written bool, err 
 	if err != nil {
 		return false, fmt.Errorf("callmeter store %s: begin transaction: %w", s.path, err)
 	}
-	if err := (&Tx{tx: tx, path: s.path, complete: s.SchemaComplete()}).AddFault(ctx, f); err != nil {
+	defer outcome.Locked()()
+	if err := fn(&Tx{tx: tx, path: s.path, complete: s.SchemaComplete()}); err != nil {
 		return false, errors.Join(err, tx.Rollback())
 	}
 	if err := tx.Commit(); err != nil {
@@ -814,18 +988,23 @@ func (s *Store) shortenBusyWait(ctx context.Context, conn *sql.Conn, millis int6
 	}, nil
 }
 
-// AddFault records f as part of the transaction; an empty SessionID or
-// ToolUseID is stored as NULL.
+// AddFault records f as part of the transaction; an empty field but its stage
+// and error is stored as NULL. A store without the columns after error
+// (Store.SchemaComplete false) keeps the ones it has.
 func (t *Tx) AddFault(ctx context.Context, f Fault) error {
-	query := "INSERT INTO faults (ts, session_id, tool_use_id, stage, error) VALUES (?1, ?2, ?3, ?4, ?5)"
+	columns, values := "ts, session_id, tool_use_id, stage, error", "?1, ?2, ?3, ?4, ?5"
 	args := []any{f.TS, nullString(f.SessionID), nullString(f.ToolUseID), f.Stage, f.Error}
+	if t.complete {
+		columns, values = columns+", op, outcome, cause, agent_id", values+", ?6, ?7, ?8, ?9"
+		args = append(args, nullString(f.Op), nullString(string(f.Outcome)), nullString(string(f.Cause)), nullString(f.AgentID))
+	}
+	query := "INSERT INTO faults (" + columns + ") SELECT " + values
 	if f.Once {
 		// Decided under the write lock by the statement itself, through
 		// faults_session_stage, so two hooks of a session cannot both write it;
-		// the row may hold the text as Redact rewrote it (?6).
-		query = `INSERT INTO faults (ts, session_id, tool_use_id, stage, error) SELECT ?1, ?2, ?3, ?4, ?5
-			WHERE NOT EXISTS (SELECT 1 FROM faults WHERE session_id IS ?2 AND stage = ?4 AND error IN (?5, ?6))`
+		// the row may hold the text as Redact rewrote it.
 		args = append(args, sanitizeFault(f.Stage, f.Error))
+		query += fmt.Sprintf(" WHERE NOT EXISTS (SELECT 1 FROM faults WHERE session_id IS ?2 AND stage = ?4 AND error IN (?5, ?%d))", len(args))
 	}
 	if _, err := t.tx.ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("callmeter store %s: add %s fault for call %q: %w", t.path, f.Stage, f.ToolUseID, err)
@@ -849,7 +1028,10 @@ type pruneTable struct {
 const callsExpired = "COALESCE(ts, (SELECT r.ts FROM requests r WHERE r.request_id = calls.request_id)) < ?"
 
 // pruneTables lists, in prune order, each table with its predicates (see
-// pruneTable); any row with no timestamp has no age and stays.
+// pruneTable); any row with no timestamp has no age and stays. missed_counters
+// is not one of them: it says how far missed.count was read, and never ages;
+// nor are ledger_files, ledger_calls and ledger_holds, which say how far the
+// cost ledger and its transcripts were read, and go with their file.
 // request_iterations follows requests, its rows aging with their request, the
 // way command_parts ages with its call. command_parts goes last: its rows age
 // with their call. Phase 1 copies a part whose call
@@ -871,10 +1053,13 @@ var pruneTables = []pruneTable{
 	},
 	{name: "turns", verb: "IGNORE", key: []string{"event_id"}, expired: "ts < ?"},
 	{name: "meter_readings", verb: "IGNORE", key: []string{"reading_id"}, expired: "ts < ?"},
+	{name: "unhooked_requests", verb: "REPLACE", key: []string{"request_id"}, expired: "ts < ?"},
+	{name: "unhooked_files", verb: "REPLACE", key: []string{"path"}, expired: "ts < ?"},
 	{name: "events", verb: "IGNORE", key: []string{"event_id"}, expired: "ts < ?"},
 	// A recreated store can reuse fault_id; inArchive checks the entire copy
 	// before deletion, while phase 1 leaves the original archived fact intact.
 	{name: "faults", verb: "IGNORE", key: []string{"fault_id"}, expired: "ts < ?"},
+	{name: "run_counts", verb: "REPLACE", key: []string{"hour", "op", "outcome", "cause"}, expired: "hour < ?"},
 	{name: "agents", verb: "REPLACE", key: []string{"agent_id"}, expired: "COALESCE(stopped, started) < ?"},
 	{name: "agent_turns", verb: "IGNORE", key: []string{"agent_id", "seq"}, expired: "COALESCE(stopped, started) < ?"},
 	{name: "sessions", verb: "REPLACE", key: []string{"session_id"}, expired: "last_ts < ?"},
@@ -1049,10 +1234,14 @@ func deriveTables(ddl string, omit map[string]bool) map[string]archiveTable {
 // error it returns ends Prune before phase 2) or to act between the phases.
 var pruneAfterArchive func() error
 
+// pruneAfterChunk runs after each committed delete chunk: nil in production, a
+// test sets it to see the write lock free between chunks.
+var pruneAfterChunk func()
+
 // Prune removes every row older than before from the store and keeps its copy
 // in archive.db beside the store (see archiveTables): calls, requests, turns,
-// events, faults, compactions, stop_hooks, stop_hook_runs and turn_durations by
-// ts; session_costs by the ts of its snapshot; agents and agent_turns by
+// events, faults, compactions, stop_hooks, stop_hook_runs, turn_durations,
+// meter_readings, unhooked_requests and unhooked_files by ts; run_counts by its hour; session_costs by the ts of its snapshot; agents and agent_turns by
 // COALESCE(stopped, started); sessions by last_ts; every request_iterations
 // row whose request is gone, and then every command_parts row whose call is
 // gone. It returns how many store rows went.
@@ -1083,7 +1272,18 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (removed int64, err
 	if !pending {
 		return 0, nil
 	}
+	started := clock.Real.Now()
+	defer func() {
+		row := pluginlog.Row{Level: "info", Event: "prune-end", Msg: "old rows moved to the archive", Where: "internal/callmeter/store.go#Prune",
+			Detail: pluginlog.Fields{pluginlog.FieldRows: removed, pluginlog.FieldDurMS: clock.Real.Now().Sub(started).Milliseconds()}}
+		if err == nil { // else the caller says it
+			pluginlog.From(ctx).Record(row)
+		}
+	}()
 	archivePath := filepath.Join(filepath.Dir(s.path), ArchiveFile)
+	if err := sqlitedb.MakePrivate(archivePath); err != nil {
+		return 0, fmt.Errorf("callmeter store %s: archive: %w", s.path, err)
+	}
 	// ATTACH belongs to one connection and cannot run inside a transaction.
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -1118,6 +1318,9 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (removed int64, err
 func (s *Store) pruneTransaction(ctx context.Context, conn *sql.Conn, begin, phase string, fn func() error) error {
 	if _, err := conn.ExecContext(ctx, begin); err != nil {
 		return fmt.Errorf("callmeter store %s: begin prune %s: %w", s.path, phase, err)
+	}
+	if begin != "BEGIN" { // the archive's phase leaves the store's lock free
+		defer outcome.Locked()()
 	}
 	rollback := func(cause error) error {
 		if _, err := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); err != nil {
@@ -1231,11 +1434,14 @@ func (s *Store) deleteArchived(ctx context.Context, conn *sql.Conn, cutoff int64
 				return removed, err
 			}
 			removed += deleted
+			if pruneAfterChunk != nil {
+				pruneAfterChunk()
+			}
 			if deleted == 0 {
 				break
 			}
 			// Give a waiting hook a chance to acquire the lock before the next chunk.
-			if err := clock.Real.Sleep(ctx, time.Millisecond); err != nil {
+			if err := pauseClock.Sleep(ctx, WritePause); err != nil {
 				return removed, err
 			}
 		}
@@ -1265,6 +1471,40 @@ func pruneRowIDs(ctx context.Context, conn *sql.Conn, table, predicate string, c
 	return ids, nil
 }
 
+// refuseNewerArchive is an error for an archive written by a newer schema.
+func refuseNewerArchive(archivePath string, version int) error {
+	if version > SchemaVersion {
+		return fmt.Errorf(
+			"archive %s has schema version %d, newer than this callmeter's version %d: refusing to write it",
+			archivePath,
+			version,
+			SchemaVersion,
+		)
+	}
+	return nil
+}
+
+// OpenArchive is a handle that rewrites the archive at path in place: no
+// creation, no migration, no change of journal mode. An archive a newer schema
+// wrote is refused.
+func OpenArchive(ctx context.Context, path string) (*Store, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("open callmeter archive: %w", err)
+	}
+	db, err := sqlitedb.OpenImmediate(path, clock.Bound(BusyTimeout))
+	if err != nil {
+		return nil, fmt.Errorf("open callmeter archive: %w", err)
+	}
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return nil, errors.Join(fmt.Errorf("archive %s: read schema version: %w", path, err), db.Close())
+	}
+	if err := refuseNewerArchive(path, version); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	return &Store{db: db, path: path, complete: true}, nil
+}
+
 // prepareArchive creates the archive's tables on first use, adds to a table an
 // older archive wrote the kept columns it lacks, and stamps its version; an
 // archive written by a newer schema is refused, never written.
@@ -1273,13 +1513,8 @@ func prepareArchive(ctx context.Context, conn *sql.Conn, archivePath string) err
 	if err := conn.QueryRowContext(ctx, "PRAGMA archive.user_version").Scan(&version); err != nil {
 		return fmt.Errorf("archive %s: read schema version: %w", archivePath, err)
 	}
-	if version > SchemaVersion {
-		return fmt.Errorf(
-			"archive %s has schema version %d, newer than this callmeter's version %d: refusing to write it",
-			archivePath,
-			version,
-			SchemaVersion,
-		)
+	if err := refuseNewerArchive(archivePath, version); err != nil {
+		return err
 	}
 	for _, table := range pruneTables {
 		if _, err := conn.ExecContext(ctx, archiveTables[table.name].ddl); err != nil {

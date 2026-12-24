@@ -21,17 +21,22 @@ import (
 	"github.com/rezzminator/callmeter/internal/callmeter/report"
 	"github.com/rezzminator/callmeter/internal/clock"
 	"github.com/rezzminator/callmeter/internal/config"
-	"github.com/rezzminator/callmeter/internal/faultlog"
+	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
 // Usage is the report action's usage text.
-const Usage = `usage: callmeter report {files|writes|commands|context|sequences|faults|sessions|prompts|effort|tokens|agents|outcomes|coverage|events|compactions|cost|hooks|turns|resumes|waiting|cache|meter} [--since D] [--project P]
+const Usage = `usage: callmeter report {files|writes|commands|context|sequences|faults|sessions|prompts|effort|tokens|agents|outcomes|coverage|events|compactions|cost|hooks|turns|resumes|waiting|cache|meter|recording|weekly-limit} [--since D] [--project P]
                        [--agent-type T] [--session S] [--limit N] [--view V] [--json]
   --since D         a duration (7d, 24h) or a date (2026-09-01); default: the whole store, or with retention_days set in config.json its retention window, which also floors it
+  --op O            recording only: one operation, such as hook.Stop or report.cost
   --view V          cost only: chat (default), agent or call
-  --json            one JSON object on stdout instead of the text table`
+  --json            one JSON object on stdout instead of the text table
+  weekly-limit [HOST ...] [--from FILE] [--export]
+                    HOST: another machine to count, by its ssh name, beside those in config.json's hosts; --since defaults to 10 weeks
+  --from FILE       weekly-limit only: count another machine's saved export; repeatable
+  --export          weekly-limit only: print this machine's usage for another one's report instead of the table`
 
 type topicFunc func(context.Context, *callmeter.Store, report.Filter, report.NameOf) (*report.Table, error)
 
@@ -42,6 +47,23 @@ var topics = map[string]topicFunc{
 	"agents": report.Agents, "outcomes": report.Outcomes, "coverage": report.Coverage, "events": report.Events,
 	"compactions": report.Compactions, "cost": report.Cost, "hooks": report.Hooks, "turns": report.Turns,
 	"resumes": report.Resumes, "waiting": report.Waiting, "cache": report.Cache, "meter": report.Meter,
+	"recording": report.Recording,
+	weeklyTopic: report.WeeklyLimit,
+}
+
+// Topic is the topic args, starting with "report", ask for; "" when they name
+// none, or more than the topic takes.
+func Topic(args []string) string {
+	flags, _ := newFlags("callmeter report", io.Discard)
+	positional, _, ok := parseFlagsAnywhere(flags, args[1:])
+	if !ok || !knownTopic(positional) {
+		return ""
+	}
+	return positional[0]
+}
+
+func knownTopic(positional []string) bool {
+	return len(positional) > 0 && topics[positional[0]] != nil && (len(positional) == 1 || positional[0] == weeklyTopic)
 }
 
 // CLI is `callmeter {args}` for the report action: the reports over the call
@@ -50,12 +72,12 @@ var topics = map[string]topicFunc{
 // report error, 2 usage.
 func CLI(args []string, stdout, stderr io.Writer, getenv paths.Getenv) int {
 	if len(args) > 0 && args[0] == "report" {
-		return reportAction(context.Background(), args[1:], stdout, stderr, getenv)
+		return reportAction(pluginlog.With(context.Background(), pluginlog.Open("", getenv, stderr).Bind("")), args[1:], stdout, stderr, getenv)
 	}
 	if len(args) > 0 {
-		fmt.Fprintf(stderr, "callmeter: unknown action %q\n", args[0])
+		Say(stderr, "callmeter: unknown action %q", args[0])
 	}
-	fmt.Fprintln(stderr, Usage)
+	Say(stderr, "%v", Usage)
 	pluginLog(stderr, getenv, "info", "usage-refused", "internal/callmeter/command/command.go#CLI", "unknown or missing action")
 	return 2
 }
@@ -63,14 +85,15 @@ func CLI(args []string, stdout, stderr io.Writer, getenv paths.Getenv) int {
 type flagValues struct {
 	since, project, agentType, session string
 	limit                              int
-	view                               string
-	json                               bool
+	view, op                           string
+	json, export                       bool
+	from                               []string
 }
 
 func newFlags(name string, stderr io.Writer) (*flag.FlagSet, *flagValues) {
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	flags.Usage = func() { fmt.Fprintln(stderr, Usage) }
+	flags.Usage = func() { Say(stderr, "%v", Usage) }
 	values := &flagValues{}
 	flags.StringVar(&values.since, "since", "", "a duration (7d, 24h) or a date (2026-09-01)")
 	flags.StringVar(&values.project, "project", "", "calls whose cwd is this dir or under it")
@@ -78,7 +101,13 @@ func newFlags(name string, stderr io.Writer) (*flag.FlagSet, *flagValues) {
 	flags.StringVar(&values.session, "session", "", "calls in this session")
 	flags.IntVar(&values.limit, "limit", report.DefaultLimit, "rows per table")
 	flags.StringVar(&values.view, "view", "", "cost only: chat (default), agent or call")
+	flags.StringVar(&values.op, "op", "", "recording only: one operation")
 	flags.BoolVar(&values.json, "json", false, "one JSON object on stdout instead of the text table")
+	flags.BoolVar(&values.export, "export", false, "weekly-limit only: print this machine's usage for another one's report")
+	flags.Func("from", "weekly-limit only: count another machine's saved export; repeatable", func(path string) error {
+		values.from = append(values.from, path)
+		return nil
+	})
 	return flags, values
 }
 
@@ -113,6 +142,23 @@ func parseFlagsAnywhere(flags *flag.FlagSet, args []string) ([]string, int, bool
 // session it has just run; unset, recovery waits QuietAfter.
 const QuietAfterEnv = "CALLMETER_QUIET_AFTER"
 
+// recoverBudget and recoverLimit bound a report's settling of quiet chats,
+// which over a big store takes minutes: it starts no further chat after
+// recoverBudget, and cancels the one in hand at recoverLimit. A variable so a
+// test can spend it at once.
+var (
+	recoverBudget = 2 * time.Second
+	recoverLimit  = 8 * time.Second
+)
+
+// ledgerBudget and ledgerLimit bound a report's ingest of the cost ledger the
+// same way: the first one over a big ledger takes minutes, which the next
+// reports or `callmeter backfill` finish.
+var (
+	ledgerBudget = 2 * time.Second
+	ledgerLimit  = 8 * time.Second
+)
+
 // quietAfter is the quiet recovery waits for this run, from QuietAfterEnv;
 // false, after a line on stderr, when the value is not a duration of zero or
 // more.
@@ -123,7 +169,7 @@ func quietAfter(getenv paths.Getenv, stderr io.Writer) (time.Duration, bool) {
 	}
 	quiet, err := time.ParseDuration(value)
 	if err != nil || quiet < 0 {
-		fmt.Fprintf(stderr, "callmeter report: %s=%q is not a duration of zero or more, such as 1ms or 2h\n", QuietAfterEnv, value)
+		Say(stderr, "callmeter report: %s=%q is not a duration of zero or more, such as 1ms or 2h", QuietAfterEnv, value)
 		return 0, false
 	}
 	return quiet, true
@@ -143,14 +189,18 @@ func reportAction(
 		}
 		return code
 	}
-	var topic topicFunc
-	if len(positional) == 1 {
-		topic = topics[positional[0]]
-	}
-	if topic == nil {
-		fmt.Fprintf(stderr, "callmeter report: want one topic, got %q\n", positional)
+	if !knownTopic(positional) {
+		Say(stderr, "callmeter report: want one topic, got %q", positional)
 		flags.Usage()
 		pluginLog(stderr, getenv, "info", "usage-refused", "internal/callmeter/command/command.go#reportAction", "report requires one known topic")
+		return 2
+	}
+	topic := topics[positional[0]]
+	weekly := positional[0] == weeklyTopic
+	if err := weeklyFlags(weekly, positional[1:], values); err != nil {
+		Say(stderr, "callmeter report: %v", err)
+		flags.Usage()
+		pluginLog(stderr, getenv, "info", "usage-refused", "internal/callmeter/command/command.go#reportAction", "invalid weekly-limit flags or hosts")
 		return 2
 	}
 	now := clock.Real.Now()
@@ -168,38 +218,43 @@ func reportAction(
 	}
 	home, err := paths.Home(getenv)
 	if err != nil {
-		fmt.Fprintf(stderr, "callmeter: %v\n", err)
-		pluginLog(stderr, getenv, "error", "store-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+		sayFailed(stderr, getenv, "error", "store-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter")
 		return 1
 	}
 	cfg, envErr, err := config.Resolve(paths.Config(home), getenv)
 	if err != nil {
-		fmt.Fprintf(stderr, "callmeter: %v\n", err)
-		pluginLog(stderr, getenv, "error", "config-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+		sayFailed(stderr, getenv, "error", "config-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter")
 		return 1
 	}
 	if envErr != nil {
 		// A bad variable never stops the report: the default (keep every row) stands.
-		fmt.Fprintf(stderr, "callmeter: %v; using the default, keeping every row\n", envErr)
-		pluginLog(stderr, getenv, "error", "config-env-invalid", "internal/callmeter/command/command.go#reportAction", envErr.Error())
+		sayFailed(stderr, getenv, "error", "config-env-invalid", "internal/callmeter/command/command.go#reportAction", envErr, "callmeter")
 	}
 	before := filter.Since
 	filter.Since = windowSince(filter.Since, values.since, cfg.RetentionDays, now, stderr)
 	if !before.IsZero() && !before.Equal(filter.Since) {
 		pluginLog(stderr, getenv, "info", "retention-clamped", "internal/callmeter/command/command.go#windowSince", "report window clamped to configured retention")
 	}
+	if weekly {
+		filter.Since = weeklySince(filter.Since, now)
+	}
 	path := paths.Store(home)
 	// No plugin log directory: logging is off, so no missed.log can exist to count or ingest.
 	missed := paths.Missed(paths.LogDir(getenv))
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+	// Another machine's use is reported all the same: the open then makes the store.
+	others := weekly && !values.export && len(cfg.Hosts)+len(positional[1:])+len(values.from) > 0
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) && !others {
+		if values.export {
+			Say(stderr, "callmeter: no store at %s: nothing recorded yet", path)
+			return 1
+		}
 		// No store to ingest into: the lines still waiting in missed.log and its
 		// claims are lost events, counted read-only and named as a failure.
 		counts := map[string]int{}
 		var countErr error
 		if missed != "" {
 			if counts, countErr = callmeter.CountMissed(missed); countErr != nil {
-				fmt.Fprintf(stderr, "callmeter: count missed.log: %v\n", countErr)
-				pluginLog(stderr, getenv, "error", "missed-count-failed", "internal/callmeter/command/command.go#reportAction", countErr.Error())
+				sayFailed(stderr, getenv, "error", "missed-count-failed", "internal/callmeter/command/command.go#reportAction", countErr, "callmeter: count missed.log")
 			}
 		}
 		notes := missedNotes(counts)
@@ -207,22 +262,19 @@ func reportAction(
 			notes = append(notes, noteMissedUnreadable)
 		}
 		if err := printNoStore(stdout, values.json, positional[0], path, notes); err != nil {
-			fmt.Fprintf(stderr, "callmeter: report %s: %v\n", positional[0], err)
-			pluginLog(stderr, getenv, "error", "report-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+			sayFailed(stderr, getenv, "error", "report-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: report %s", positional[0])
 			return 1
 		}
-		return 0
+		return 1 // could not look
 	}
 	db, err := callmeter.OpenDB(ctx, path)
 	if err != nil {
-		fmt.Fprintf(stderr, "callmeter: cannot open store %s: %v\n", path, err)
-		pluginLog(stderr, getenv, "error", "store-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+		sayFailed(stderr, getenv, "error", "store-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: cannot open store %s", path)
 		return 1
 	}
 	defer func() {
 		if err := db.Close(); err != nil {
-			fmt.Fprintf(stderr, "callmeter: close store: %v\n", err)
-			pluginLog(stderr, getenv, "error", "store-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+			sayFailed(stderr, getenv, "error", "store-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: close store")
 			if exitCode == 0 {
 				exitCode = 1
 			}
@@ -235,56 +287,111 @@ func reportAction(
 	var upkeep []string
 	if missed != "" {
 		if _, err := db.IngestMissed(ctx, missed); err != nil {
-			fmt.Fprintf(stderr, "callmeter: ingest missed.log: %v\n", err)
-			pluginLog(stderr, getenv, "error", "missed-ingest-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+			sayFailed(stderr, getenv, "error", "missed-ingest-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: ingest missed.log")
 			upkeep = append(upkeep, noteMissedNotIngested)
 		}
 	}
 	if _, pruneNotes, err := report.PruneExpired(ctx, db, now); err != nil {
-		fmt.Fprintf(stderr, "callmeter: %v\n", err)
-		pluginLog(stderr, getenv, "warning", "prune-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+		sayFailed(stderr, getenv, "warning", "prune-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter")
 		upkeep = append(upkeep, notePruneFailed)
 	} else {
 		upkeep = append(upkeep, pruneNotes...)
 	}
-	// Sessions gone quiet are settled from their transcripts before the topic
+	// Chats gone quiet are settled from their transcripts before the topic
 	// reads the store: a call a killed session left in flight, a request no
-	// hook swept.
-	recovered, err := db.RecoverQuiet(ctx, now, quiet)
+	// hook swept. Only the chats the topic reads, and no longer than the bound.
+	recovered, err := db.RecoverScoped(ctx, now, quiet, callmeter.RecoverScope{
+		Session: filter.Session, Since: filter.Since, Budget: recoverBudget, Limit: recoverLimit,
+	})
 	if err != nil {
-		fmt.Fprintf(stderr, "callmeter: recover quiet sessions: %v\n", err)
-		pluginLog(stderr, getenv, "warning", "recover-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+		sayFailed(stderr, getenv, "warning", "recover-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: recover quiet sessions")
 		upkeep = append(upkeep, noteRecoverFailed)
+	}
+	if recovered.Left > 0 {
+		// The next report goes on from here; what is still pending is counted as a gap.
+		upkeep = append(upkeep, noteRecoverStopped)
 	}
 	recovery := recoveryNotes(recovered.Skipped)
 	for _, skipped := range recovered.Skipped {
-		fmt.Fprintf(stderr, "callmeter: recover quiet sessions: skipped: %v\n", skipped)
+		Say(stderr, "callmeter: recover quiet sessions: skipped: %v", skipped)
 		pluginLogRow(stderr, getenv, skippedRow(skipped))
 	}
-	if _, err := report.EnsureParsed(ctx, db, getenv("HOME"), nil); err != nil {
-		fmt.Fprintf(stderr, "callmeter: parse commands: %v\n", err)
-		pluginLog(stderr, getenv, "error", "parse-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+	// Parsing is slow over commands no report has read yet: a topic that reads
+	// none leaves them, and the others parse their own window and chat.
+	if slices.Contains(commandlessTopics, positional[0]) {
+	} else if _, err := report.EnsureParsedIn(ctx, db, getenv("HOME"), filter); err != nil {
+		sayFailed(stderr, getenv, "error", "parse-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: parse commands")
 		upkeep = append(upkeep, noteParseFailed)
 	}
 	// Calls no transcript records come in from the optional cost ledger, and every
-	// settled request gets its price, before the topic reads the store.
-	if _, _, err := db.PriceUnpriced(ctx); err != nil {
-		fmt.Fprintf(stderr, "callmeter: price requests: %v\n", err)
-		pluginLog(stderr, getenv, "error", "price-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
-		upkeep = append(upkeep, notePriceFailed)
+	// settled request gets its price, before a topic that prints requests reads the store.
+	var ledgerLeft string
+	if !slices.Contains(requestlessTopics, positional[0]) {
+		if _, _, err := db.PriceUnpriced(ctx); err != nil {
+			sayFailed(stderr, getenv, "error", "price-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: price requests")
+			upkeep = append(upkeep, notePriceFailed)
+		}
+		filter.Ledger = ingestLedger(ctx, db, getenv, now, stderr)
+		if ledgerLeft = notReadYet(filter.Ledger); ledgerLeft != "" {
+			upkeep = append(upkeep, noteLedgerStopped)
+		}
 	}
-	filter.Ledger = ingestLedger(ctx, db, getenv, now, stderr)
 	// An own seat that cannot be resolved stays empty: coverage names it in a note.
 	filter.OwnSeat, _ = paths.SeatDir(getenv)
-	table, err := topic(ctx, db, filter, names.nameOf)
+	if weekly {
+		usage, err := localUsage(ctx, db, cfg, filter.Since, getenv, stderr)
+		if err == nil {
+			for _, note := range upkeep {
+				usage.Gaps = append(usage.Gaps, report.Gap{Text: note, Low: slices.Contains(lowNotes, note)})
+			}
+			for _, note := range recovery {
+				usage.Gaps = append(usage.Gaps, report.Gap{Text: note, Low: true})
+			}
+			if values.export {
+				err = usage.Export(stdout)
+			}
+		}
+		if err != nil {
+			sayFailed(stderr, getenv, "error", "report-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: report %s", positional[0])
+			return 1
+		}
+		if values.export {
+			return 0
+		}
+		upkeep, recovery = nil, nil // named in the usage's gaps
+		filter.WeeklyLimit = gatherUsage(ctx, usage, append(cfg.Hosts, positional[1:]...), values.from, filter.Since, now, getenv, stderr)
+	}
+	err = nil // the upkeep's own failures are told above, and are notes of the table
+	var lookedAt string
+	var facts *report.Looked
+	var notLooked *report.NotLooked
+	if facts, err = report.Look(ctx, db, filter, now); errors.As(err, &notLooked) {
+		lookedAt, err = notLooked.Error(), nil
+	} else if err == nil {
+		lookedAt = facts.Line()
+	}
+	var table *report.Table
+	switch {
+	case err != nil:
+	case notLooked != nil && !others:
+		table = &report.Table{} // an empty answer would read as "nothing happened"
+	default:
+		// With another machine's use asked for, its numbers are shown under the
+		// line that says this one's could not be looked at.
+		table, err = topic(ctx, db, filter, names.nameOf)
+	}
 	if err == nil {
+		if recovered.Left > 0 {
+			lookedAt += fmt.Sprintf("; %d quiet chats not recovered yet", recovered.Left)
+		}
+		lookedAt += ledgerLeft
+		table.Looked, table.Facts = lookedAt, facts
 		table.Notes = append(table.Notes, report.InapplicableNotes(positional[0], filter)...)
 		table.Notes = append(table.Notes, recovery...)
 		table.Notes = append(table.Notes, upkeep...)
 		// The hint is only a hint: a store read failing here leaves the table whole.
-		if older, olderErr := olderRulesNotes(ctx, db); olderErr != nil {
-			fmt.Fprintf(stderr, "callmeter: count calls under older privacy rules: %v\n", olderErr)
-			pluginLog(stderr, getenv, "warning", "older-rules-failed", "internal/callmeter/command/command.go#reportAction", olderErr.Error())
+		if older, olderErr := report.OlderRulesNotes(home, now); olderErr != nil {
+			sayFailed(stderr, getenv, "warning", "older-rules-failed", "internal/callmeter/command/command.go#reportAction", olderErr, "callmeter: read the last privacy check")
 		} else {
 			table.Notes = append(table.Notes, older...)
 		}
@@ -297,16 +404,29 @@ func reportAction(
 		}
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "callmeter: report %s: %v\n", positional[0], err)
-		pluginLog(stderr, getenv, "error", "report-failed", "internal/callmeter/command/command.go#reportAction", err.Error())
+		sayFailed(stderr, getenv, "error", "report-failed", "internal/callmeter/command/command.go#reportAction", err, "callmeter: report %s", positional[0])
+		return 1
+	}
+	if notLooked != nil {
 		return 1
 	}
 	return 0
 }
 
-// olderRulesNotes is report.OlderRulesNotes; a variable so a test can make its
-// store read fail.
-var olderRulesNotes = report.OlderRulesNotes
+// commandlessTopics read no command_parts and no parse fault: their reports
+// parse nothing. A topic not named here has the commands parsed first.
+var commandlessTopics = []string{
+	"agents", "cache", "compactions", "cost", "coverage", "effort", "events", "hooks", "meter",
+	"outcomes", "prompts", "recording", "resumes", "sessions", "tokens", "turns", "waiting", weeklyTopic,
+}
+
+// requestlessTopics print no request and no price: their reports leave the
+// cost ledger and the unpriced requests alone. A topic not named here has the
+// ledger read and every settled request priced first.
+var requestlessTopics = []string{
+	"agents", "commands", "compactions", "coverage", "effort", "events", "faults", "files", "hooks",
+	"outcomes", "recording", "resumes", "sequences", "turns", "writes",
+}
 
 // The notes of a report whose upkeep step failed (reportAction): each says what
 // the topic's numbers may lack, the error itself on stderr and in the log.
@@ -314,6 +434,8 @@ const (
 	noteMissedUnreadable  = "missed.log could not be read: events it holds are not counted"
 	noteMissedNotIngested = "missed.log not ingested: unrecorded event counts may be low"
 	notePruneFailed       = "prune failed: rows past retention kept"
+	noteRecoverStopped    = "quiet chats not all recovered in the time given: run the topic again to settle more of them"
+	noteLedgerStopped     = "cost ledger not all read in the time given: calls it holds are missing from the costs; run the topic again to read more of it, or `callmeter backfill` for all of it"
 	noteRecoverFailed     = "quiet sessions not recovered: calls and requests they left open stay as their hooks wrote them"
 	noteParseFailed       = "commands not parsed: command, file and write counts may be low"
 	notePriceFailed       = "prices not refreshed: requests priced since the last report show no cost"
@@ -327,14 +449,38 @@ func ingestLedger(ctx context.Context, db *callmeter.Store, getenv paths.Getenv,
 	if dir == "" {
 		return &callmeter.LedgerSummary{} // no ledger is set
 	}
-	summary, err := db.IngestLedger(ctx, dir, now)
+	summary, err := db.IngestLedgerScoped(ctx, dir, now, callmeter.LedgerScope{Budget: ledgerBudget, Limit: ledgerLimit})
 	if err != nil {
-		fmt.Fprintf(stderr, "callmeter: cost ledger: %v\n", err)
-		pluginLog(stderr, getenv, "warning", "ledger-unreadable", "internal/callmeter/command/command.go#ingestLedger", err.Error())
+		sayFailed(stderr, getenv, "warning", "ledger-unreadable", "internal/callmeter/command/command.go#ingestLedger", err, "callmeter: cost ledger")
 		summary.Err = err.Error()
+	}
+	if summary.SkipCause != nil {
+		pluginlog.From(ctx).Failed(pluginlog.Row{Level: "warning", Event: "ledger-file-skipped", Where: "internal/callmeter/command/command.go#ingestLedger"}, summary.SkipCause, nil)
 	}
 	return &summary
 }
+
+// notReadYet names what the ingest's bound left, as the end of a report's
+// first line; "" for nothing.
+func notReadYet(l *callmeter.LedgerSummary) string {
+	var left []string
+	for _, part := range []struct {
+		n    int
+		what string
+	}{{l.FilesLeft, "files"}, {l.TranscriptsLeft, "transcripts"}, {l.CallsLeft, "calls"}} {
+		if part.n > 0 {
+			left = append(left, fmt.Sprintf("%d %s", part.n, part.what))
+		}
+	}
+	if len(left) == 0 {
+		return ""
+	}
+	return "; cost ledger: " + strings.Join(left, ", ") + " not read yet"
+}
+
+// lowNotes are the upkeep notes of a step whose failure can leave requests or
+// their dollars out of the store.
+var lowNotes = []string{noteMissedUnreadable, noteMissedNotIngested, noteRecoverStopped, noteRecoverFailed, noteLedgerStopped, notePriceFailed}
 
 // recoveryNotes summarizes skipped transcripts without exposing paths or OS
 // errors, counting a transcript skipped by more than one read once.
@@ -388,25 +534,14 @@ func missedNotes(counts map[string]int) []string {
 	return []string{fmt.Sprintf("%d events unrecorded: %s", total, strings.Join(parts, ", "))}
 }
 
-// printNoStore says no store file exists: a line on stdout, or with --json the
-// object whose `store` is "absent". With notes (events lost before any store
-// existed) the line names only the absence and each note follows it as a
-// `note:` line, never "nothing recorded yet".
+// printNoStore says no store file exists, so nothing could be looked at: that
+// line on stdout, each note (events lost before any store existed) under it,
+// or with --json the object whose `store` is "absent".
 func printNoStore(stdout io.Writer, asJSON bool, topic, path string, notes []string) error {
+	lookedAt := "could not look: no store at " + path
 	if !asJSON {
-		if len(notes) == 0 {
-			_, err := fmt.Fprintf(stdout, "callmeter: no store at %s: nothing recorded yet\n", path)
-			return err
-		}
-		if _, err := fmt.Fprintf(stdout, "callmeter: no store at %s\n", path); err != nil {
-			return err
-		}
-		for _, note := range notes {
-			if _, err := fmt.Fprintln(stdout, "note: "+note); err != nil {
-				return err
-			}
-		}
-		return nil
+		_, err := fmt.Fprintln(stdout, strings.Join(append([]string{lookedAt}, prefixed("note: ", notes)...), "\n"))
+		return err
 	}
 	encoder := json.NewEncoder(stdout)
 	encoder.SetEscapeHTML(false)
@@ -414,10 +549,39 @@ func printNoStore(stdout io.Writer, asJSON bool, topic, path string, notes []str
 		Topic   string     `json:"topic"`
 		Store   string     `json:"store"`
 		Path    string     `json:"path"`
+		Looked  string     `json:"looked_at"`
 		Columns []string   `json:"columns"`
 		Rows    [][]string `json:"rows"`
 		Notes   []string   `json:"notes"`
-	}{topic, "absent", path, []string{}, [][]string{}, notes})
+	}{topic, "absent", path, lookedAt, []string{}, [][]string{}, notes})
+}
+
+func prefixed(prefix string, lines []string) []string {
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		out[i] = prefix + line
+	}
+	return out
+}
+
+// weeklyFlags refuses the weekly-limit topic's own flags on another topic, a
+// word that is no host name, and an export of other machines' usage.
+func weeklyFlags(weekly bool, hosts []string, values *flagValues) error {
+	if !weekly {
+		if values.export || len(values.from) > 0 {
+			return errors.New("--export and --from belong to weekly-limit alone")
+		}
+		return nil
+	}
+	if values.export && (len(hosts) > 0 || len(values.from) > 0 || values.json) {
+		return errors.New("--export prints this machine's usage alone: give it no host, --from or --json")
+	}
+	for _, host := range hosts {
+		if err := config.ValidHost(host); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // buildFilter turns the flags into a report.Filter: --since a time or, unset,
@@ -426,23 +590,27 @@ func printNoStore(stdout io.Writer, asJSON bool, topic, path string, notes []str
 func buildFilter(values *flagValues, now time.Time, stderr io.Writer) (report.Filter, int, bool) {
 	since, err := report.ParseSince(values.since, now)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		Say(stderr, "%v", err)
 		return report.Filter{}, 2, false
 	}
 	project := values.project
 	if project != "" {
 		if project, err = filepath.Abs(project); err != nil {
-			fmt.Fprintf(stderr, "callmeter: --project %s: %v\n", values.project, err)
+			Say(stderr, "callmeter: --project %s: %v", values.project, err)
 			return report.Filter{}, 2, false
 		}
 	}
 	if values.view != "" && !slices.Contains(report.CostViews, values.view) {
-		fmt.Fprintf(stderr, "callmeter: --view %q is none of %s\n", values.view, strings.Join(report.CostViews, ", "))
+		Say(stderr, "callmeter: --view %q is none of %s", values.view, strings.Join(report.CostViews, ", "))
+		return report.Filter{}, 2, false
+	}
+	if _, known := outcome.Ops[values.op]; values.op != "" && !known {
+		Say(stderr, "callmeter: --op %q is no operation of callmeter, such as hook.Stop or report.cost", values.op)
 		return report.Filter{}, 2, false
 	}
 	return report.Filter{
 		Since: since, Project: project, AgentType: values.agentType, Session: values.session,
-		Limit: values.limit, CostView: values.view,
+		Limit: values.limit, CostView: values.view, Op: values.op,
 	}, 0, true
 }
 
@@ -471,21 +639,9 @@ func pluginLog(stderr io.Writer, getenv paths.Getenv, level, event, where, msg s
 	pluginLogRow(stderr, getenv, pluginlog.Row{Level: level, Event: event, Msg: msg, Where: where})
 }
 
-// logLabels is a detail of fixed-vocabulary labels, safe to log at error and
-// warning level: no producer text, no path.
-type logLabels map[string]string
-
+// pluginLogRow writes row; the log door redacts it (internal/pluginlog).
 func pluginLogRow(stderr io.Writer, getenv paths.Getenv, row pluginlog.Row) {
-	// Producer errors may quote rules, config or transcript contents. Keep the
-	// operation category and provenance here; the existing CLI diagnostic is unchanged.
-	// Only logLabels, fixed-vocabulary labels a producer built, pass as detail.
-	if row.Level == "error" || row.Level == "warning" {
-		row.Msg = strings.ReplaceAll(row.Event, "-", " ")
-		if _, labels := row.Detail.(logLabels); !labels {
-			row.Detail = nil
-		}
-	}
-	faultlog.Level(stderr, faultlog.ResolveSink(getenv), row)
+	pluginlog.Open("", getenv, stderr).Bind("").Record(row)
 }
 
 // skippedRow is the recover-skipped row of one skipped read. A read that lost
@@ -512,23 +668,23 @@ func skippedRow(err error) pluginlog.Row {
 // the stage of the read (SkippedRead.Stage) and a reason from a fixed
 // vocabulary. The path and the error text stay out, since the error may quote
 // transcript content (the plugin log strips them for the same reason).
-func skippedDetail(err error) logLabels {
-	detail := logLabels{"reason": "unreadable"}
+func skippedDetail(err error) pluginlog.Fields {
+	detail := pluginlog.Fields{pluginlog.FieldReason: "unreadable"}
 	var read *callmeter.SkippedRead
 	if errors.As(err, &read) && read.Stage != "" {
-		detail["stage"] = read.Stage
+		detail[pluginlog.FieldStage] = read.Stage
 	}
 	var syntax *json.SyntaxError
 	var typed *json.UnmarshalTypeError
 	switch {
 	case read != nil && read.Stage == callmeter.StageSanitizeInput:
-		detail["reason"] = "refused" // read in full; its input was not taken
+		detail[pluginlog.FieldReason] = "refused" // read in full; its input was not taken
 	case errors.Is(err, fs.ErrNotExist):
-		detail["reason"] = "not found"
+		detail[pluginlog.FieldReason] = "not found"
 	case errors.Is(err, fs.ErrPermission):
-		detail["reason"] = "permission denied"
+		detail[pluginlog.FieldReason] = "permission denied"
 	case errors.As(err, &syntax), errors.As(err, &typed):
-		detail["reason"] = "malformed"
+		detail[pluginlog.FieldReason] = "malformed"
 	}
 	return detail
 }

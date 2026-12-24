@@ -90,7 +90,7 @@ func TestFilesUnderHome(t *testing.T) {
 	}
 }
 
-// TestLogsLiveInThePluginLogDirectory: callmeter.log and missed.log sit in
+// TestLogsLiveInThePluginLogDirectory: missed.log sits in
 // $PLUGIN_LOG_DIR/callmeter, else $HOME/.local/state/callmeter/logs, never
 // under CALLMETER_HOME; with neither set there is no log file.
 func TestLogsLiveInThePluginLogDirectory(t *testing.T) {
@@ -106,12 +106,12 @@ func TestLogsLiveInThePluginLogDirectory(t *testing.T) {
 		if dir != tt.want {
 			t.Errorf("%s: LogDir = %q, want %q", name, dir, tt.want)
 		}
-		wantLog, wantMissed := "", ""
+		wantMissed := ""
 		if tt.want != "" {
-			wantLog, wantMissed = tt.want+"/callmeter.log", tt.want+"/missed.log"
+			wantMissed = tt.want + "/missed.log"
 		}
-		if Log(dir) != wantLog || Missed(dir) != wantMissed {
-			t.Errorf("%s: Log, Missed = %q, %q, want %q, %q", name, Log(dir), Missed(dir), wantLog, wantMissed)
+		if got := Missed(dir); got != wantMissed {
+			t.Errorf("%s: Missed = %q, want %q", name, got, wantMissed)
 		}
 	}
 }

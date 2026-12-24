@@ -1,4 +1,4 @@
-package main
+package reconcile
 
 import (
 	"bytes"
@@ -164,7 +164,7 @@ func newFixture(t *testing.T, extraMain, extraSQL []string) fixture {
 func (f fixture) run(t *testing.T, since string) (int, string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code := run([]string{
+	code := Audit([]string{
 		"--db", f.db, "--since", since, "--until", "2030-01-01T01:00:00Z",
 		"--projects", f.projects, "--allowlist", f.allow, "--scratch", filepath.Join(f.dir, "scratch"),
 	}, &out, &errOut)
@@ -184,6 +184,7 @@ func TestMatchingFixtureIsClean(t *testing.T) {
 		lines func(f fixture) []string // whole output lines that must print
 	}{
 		{name: "the fixture as written"},
+		{name: "a queued prompt recorded when it was typed", setup: func(t *testing.T, f *fixture) { queuedSetup(22, "", early(21.5, 0))(t, *f) }},
 		// A projects dir is a literal path: glob syntax in its name is neither a
 		// bad pattern nor a pattern matching some other name.
 		{name: "projects dir whose name is a bad glob pattern", setup: func(t *testing.T, f *fixture) { moveProjects(t, f, "pro[j") }},
@@ -284,7 +285,7 @@ func TestProjectsDefaultToEverySeatTheSnapshotRecords(t *testing.T) {
 			}
 		}
 		var out, errOut bytes.Buffer
-		code := run([]string{"--db", f.db, "--since", "2020-01-01T00:00:00Z", "--until", "2030-01-01T01:00:00Z",
+		code := Audit([]string{"--db", f.db, "--since", "2020-01-01T00:00:00Z", "--until", "2030-01-01T01:00:00Z",
 			"--allowlist", f.allow, "--scratch", filepath.Join(f.dir, "scratch")}, &out, &errOut)
 		if code == 2 || !strings.Contains(out.String(), tc.want) {
 			t.Errorf("%s: exit %d, want a run reporting %q:\n%s%s", tc.name, code, tc.want, out.String(), errOut.String())
@@ -375,7 +376,7 @@ func TestSeededMismatchIsCaught(t *testing.T) {
 			extraMain: []string{jsonLine(t, map[string]any{"type": "user", "timestamp": fxTS(22), "sessionId": fxSession, "entrypoint": "cli", "promptId": fxPrompt2, "message": map[string]any{"role": "user", "content": []any{1}}})},
 			lines: func(t *testing.T, f fixture) []string {
 				return []string{
-					"MISMATCH unreadable session=" + fxSession + " parse content blocks in " + resolved(t, f.main) + " line 7: json: cannot unmarshal number into .0 of type main.block",
+					"MISMATCH unreadable session=" + fxSession + " parse content blocks in " + resolved(t, f.main) + " line 7: json: cannot unmarshal number into .0 of type reconcile.block",
 					"MISMATCH event-prompt-missing session=" + fxSession + " ids=" + fxPrompt2 + " transcript_prompts=2",
 				}
 			}},
@@ -383,7 +384,7 @@ func TestSeededMismatchIsCaught(t *testing.T) {
 			extraMain: []string{assistantLine(t, 22, "msg_S1", 5, "tool_use", map[string]any{"type": "tool_use", "id": "toolu_S1", "name": "TaskStop", "input": "oops"})},
 			lines: func(t *testing.T, f fixture) []string {
 				return []string{
-					"MISMATCH unreadable session=" + fxSession + " transcript " + resolved(t, f.main) + " line 7: TaskStop toolu_S1 input: json: cannot unmarshal string into Go value of type main.taskStopInput",
+					"MISMATCH unreadable session=" + fxSession + " transcript " + resolved(t, f.main) + " line 7: TaskStop toolu_S1 input: json: cannot unmarshal string into Go value of type reconcile.taskStopInput",
 					"MISMATCH call-missing session=" + fxSession + " ids=toolu_S1 tool=TaskStop agent=- ts=2030-01-01T00:00:22Z at=2030-01-01T00:00:22Z",
 				}
 			}},
@@ -702,14 +703,60 @@ func TestLiveStoreRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("home: %v", err)
 	}
-	live := filepath.Join(home, ".local", "state", "callmeter")
-	if err := os.MkdirAll(live, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
+	root := t.TempDir()
+	named, state := filepath.Join(root, "named"), filepath.Join(root, "state")
+	today := filepath.Join(home, ".local", "state", "callmeter")
+	underState := filepath.Join(state, "callmeter")
+	snapshots := filepath.Join(root, "snapshot")
+	for _, dir := range []string{today, named, underState, snapshots} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
 	}
-	var out, errOut bytes.Buffer
-	code := run([]string{"--db", filepath.Join(live, "callmeter.db"), "--since", "2030-01-01T00:00:00Z"}, &out, &errOut)
-	if code != 2 || !strings.Contains(errOut.String(), "live store") {
-		t.Fatalf("exit %d, want 2 and a live-store refusal: %s", code, errOut.String())
+	// The store's file, linked into a directory that is not the store's.
+	symlinked, hardlinked := filepath.Join(root, "symlinked"), filepath.Join(root, "hardlinked")
+	stored := filepath.Join(named, "callmeter.db")
+	if err := os.WriteFile(stored, nil, 0o600); err != nil {
+		t.Fatalf("write the store: %v", err)
+	}
+	for dir, link := range map[string]func(string, string) error{symlinked: os.Symlink, hardlinked: os.Link} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := link(stored, filepath.Join(dir, "callmeter.db")); err != nil {
+			t.Fatalf("link the store: %v", err)
+		}
+	}
+	t.Chdir(root)
+	for _, c := range []struct {
+		name, callmeterHome, xdg, dir string
+		refused                       bool
+	}{
+		{"today's default", named, "", today, true},
+		{"a symlink to the store's file", named, "", symlinked, true},
+		{"a hard link to the store's file", named, "", hardlinked, true},
+		{"CALLMETER_HOME", named, "", named, true},
+		{"a relative CALLMETER_HOME", "named", "", named, true},
+		{"XDG_STATE_HOME", "", state, underState, true},
+		{"XDG_STATE_HOME under CALLMETER_HOME", named, state, underState, false},
+		{"a relative XDG_STATE_HOME", "", "state", underState, false},
+		{"a snapshot elsewhere", named, state, snapshots, false},
+		{"a CALLMETER_HOME that is not there", filepath.Join(root, "gone"), "", snapshots, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("CALLMETER_HOME", c.callmeterHome)
+			t.Setenv("XDG_STATE_HOME", c.xdg)
+			db := filepath.Join(c.dir, "callmeter.db")
+			var out, errOut bytes.Buffer
+			code := Audit([]string{"--db", db, "--since", "2030-01-01T00:00:00Z", "--scratch", ""}, &out, &errOut)
+			refusal := "reconcile: --db " + db + " is in the live store's directory: snapshot it first and pass the copy\n"
+			if c.refused && (code != 2 || errOut.String() != refusal) {
+				t.Fatalf("exit %d, want 2 and %q, got %q", code, refusal, errOut.String())
+			}
+			if !c.refused && strings.Contains(errOut.String(), "live store") {
+				t.Fatalf("exit %d, want no live-store refusal: %s", code, errOut.String())
+			}
+		})
 	}
 }
 
@@ -722,7 +769,7 @@ func TestWildcardIsRefused(t *testing.T) {
 			t.Fatalf("write allowlist: %v", err)
 		}
 		var out, errOut bytes.Buffer
-		code := run([]string{
+		code := Audit([]string{
 			"--db", f.db, "--since", "2030-01-01T00:00:00Z", "--until", "2030-01-01T01:00:00Z",
 			"--projects", f.projects, "--allowlist", f.allow,
 		}, &out, &errOut)

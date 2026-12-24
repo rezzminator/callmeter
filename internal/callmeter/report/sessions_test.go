@@ -321,3 +321,14 @@ func TestSessionsNotesCountTheWholeWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionsAveragesAttendedChatsApart(t *testing.T) {
+	store := openStore(t)
+	seedSessions(t, store)
+	exec(t, store, `UPDATE sessions SET attended = 1 WHERE session_id = 's1'`)
+	table, err := Sessions(context.Background(), store, Filter{}, chatOf)
+	if err != nil {
+		t.Fatalf("Sessions: %v", err)
+	}
+	hasNote(t, table, "per chat: 1 attended (2.0 calls, 1.0 sub-agents), 0 unattended (- calls, - sub-agents), 1 unknown (in neither average)")
+}

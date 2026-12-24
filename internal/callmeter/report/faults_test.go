@@ -111,11 +111,7 @@ func TestFaultsSessionChatNameFromSameStore(t *testing.T) {
 		defer close(done)
 		table, err = Faults(ctx, store, Filter{}, nameOf)
 	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Faults did not return: the name lookup waits on the open scan")
-	}
+	<-done
 	if err != nil {
 		t.Fatalf("Faults: %v", err)
 	}
@@ -183,7 +179,7 @@ func TestFaultsBinaryStageListedNotUnknown(t *testing.T) {
 		}
 		stageRows = append(stageRows, row[1]+"="+row[2])
 	}
-	want := []string{"payload=0", "store=0", "transcript=0", "parse=0", "binary=2", "terminated=0"}
+	want := []string{"payload=0", "store=0", "transcript=0", "parse=0", "binary=2", "terminated=0", "recovered=0"}
 	if strings.Join(stageRows, ",") != strings.Join(want, ",") {
 		t.Errorf("stage rows = %v, want %v", stageRows, want)
 	}
@@ -203,7 +199,7 @@ func TestFaultsStageListWithNoFaults(t *testing.T) {
 			stageRows = append(stageRows, row[1]+"="+row[2])
 		}
 	}
-	want := []string{"payload=0", "store=0", "transcript=0", "parse=0", "binary=0", "terminated=0"}
+	want := []string{"payload=0", "store=0", "transcript=0", "parse=0", "binary=0", "terminated=0", "recovered=0"}
 	if strings.Join(stageRows, ",") != strings.Join(want, ",") {
 		t.Errorf("stage rows = %v, want %v", stageRows, want)
 	}
@@ -229,7 +225,7 @@ func TestFaultsTerminatedStageListedNotUnknown(t *testing.T) {
 			stageRows = append(stageRows, row[1]+"="+row[2])
 		}
 	}
-	want := []string{"payload=0", "store=0", "transcript=0", "parse=0", "binary=0", "terminated=1"}
+	want := []string{"payload=0", "store=0", "transcript=0", "parse=0", "binary=0", "terminated=1", "recovered=0"}
 	if strings.Join(stageRows, ",") != strings.Join(want, ",") {
 		t.Errorf("stage rows = %v, want %v", stageRows, want)
 	}

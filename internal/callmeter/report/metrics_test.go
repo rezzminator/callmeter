@@ -2,6 +2,7 @@ package report
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -145,10 +146,12 @@ func TestChatNamesAreLookedUpAfterTheRowsAreRead(t *testing.T) {
 	exec(t, store, `INSERT INTO events (event_id, event, ts, session_id, detail) VALUES ('n', 'Notification', ?, 's1',
 		'{"notification_type":"idle_prompt"}')`, ms(time.Hour))
 	lookup := func(session string) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
+		// Rows still open hold the one connection, and this query would wait for good.
+		if held := store.DB().Stats().InUse; held != 0 {
+			return "", fmt.Errorf("%d store connections held during the chat name lookup", held)
+		}
 		var one int
-		if err := store.DB().QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil {
+		if err := store.DB().QueryRow("SELECT 1").Scan(&one); err != nil {
 			return "", err
 		}
 		return "chat-" + session, nil

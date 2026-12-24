@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -58,7 +59,12 @@ func tree(t *testing.T, committed, changelogHeading string) string {
 		if strings.HasSuffix(rel, ".sh") {
 			mode = 0o755
 		}
-		if err := os.WriteFile(p, []byte(body), mode); err != nil {
+		// No fork while the file is open for writing: a child would hold it, and
+		// executing the stub would fail with "text file busy".
+		syscall.ForkLock.RLock()
+		err := os.WriteFile(p, []byte(body), mode)
+		syscall.ForkLock.RUnlock()
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -69,7 +75,8 @@ func tree(t *testing.T, committed, changelogHeading string) string {
 // and stdout together.
 func run(t *testing.T, root string, args ...string) (int, string) {
 	t.Helper()
-	cmd := exec.Command(filepath.Join(root, "scripts", "release-check.sh"), args...)
+	// bash only reads the script; executing a just-written file can fail with "text file busy".
+	cmd := exec.Command("bash", append([]string{filepath.Join(root, "scripts", "release-check.sh")}, args...)...)
 	cmd.Env = append(os.Environ(), "FRESH_SUMS="+freshSums)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out

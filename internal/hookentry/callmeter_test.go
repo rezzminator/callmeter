@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -21,8 +22,9 @@ import (
 	"github.com/rezzminator/callmeter/internal/callmeter/cmdparse"
 	"github.com/rezzminator/callmeter/internal/callmeter/report"
 	"github.com/rezzminator/callmeter/internal/clock"
-	"github.com/rezzminator/callmeter/internal/faultlog"
+	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 	"github.com/rezzminator/callmeter/internal/sqlitedb"
 )
 
@@ -45,8 +47,7 @@ type callmeterLab struct {
 	home      string
 	proj      string
 	storePath string
-	logPath   string
-	missed    string // the wrapper's missed.log
+	logDir    string // the plugin log directory of a run fed in process
 	clock     *clock.Fake
 	store     *callmeter.Store
 	env       map[string]string // the hook's environment beyond the seat
@@ -69,8 +70,7 @@ func newCallmeterLab(t *testing.T) *callmeterLab {
 		home:      filepath.Join(root, "demo-home"),
 		proj:      filepath.Join(root, "demo-proj"),
 		storePath: filepath.Join(root, "state", "callmeter.db"),
-		logPath:   filepath.Join(root, "state", "callmeter.log"),
-		missed:    filepath.Join(root, "state", "missed.log"),
+		logDir:    filepath.Join(root, "state"),
 		clock:     clock.NewFake(time.Date(2026, 9, 23, 1, 30, 0, 0, time.UTC)),
 		ctx:       context.Background(),
 		env:       map[string]string{},
@@ -124,9 +124,8 @@ func (lab *callmeterLab) feed(payloads ...string) {
 	for _, payload := range payloads {
 		var stderr bytes.Buffer
 		if code := runCallmeter(
-			lab.ctx,
+			lab.logged(&stderr),
 			strings.NewReader(payload),
-			&stderr,
 			lab.files(),
 			lab.clock,
 			callmeterSeat{dir: lab.seatDir, configDir: &shared, accountFile: lab.accountFile},
@@ -149,9 +148,61 @@ func (lab *callmeterLab) signIn(account string) {
 	lab.accountFile = &path
 }
 
-// files are the lab's store, log and missed.log.
+// files are the lab's store, its directory and the plugin log directory.
 func (lab *callmeterLab) files() callmeterFiles {
-	return callmeterFiles{store: lab.storePath, log: lab.logPath, missed: lab.missed}
+	return callmeterFiles{store: lab.storePath, logs: lab.logDir, home: filepath.Dir(lab.storePath)}
+}
+
+func (lab *callmeterLab) missed() string { return paths.Missed(lab.logDir) }
+
+// logged is the lab's ctx with the plugin log an entry opens, screen its stderr.
+func (lab *callmeterLab) logged(screen io.Writer) context.Context {
+	return pluginlog.With(lab.ctx, pluginlog.New("callmeter", "", lab.logDir, screen, nil).Bind(""))
+}
+
+// counts is every counted run of the store, `{op} {outcome}/{cause} {n}` each.
+func (lab *callmeterLab) counts() string {
+	lab.t.Helper()
+	return fmt.Sprint(lab.row(`SELECT group_concat(said, ', ') AS said FROM (
+		SELECT op || ' ' || outcome || '/' || cause || ' ' || sum(n) AS said FROM run_counts GROUP BY op, outcome, cause ORDER BY said)`)["said"])
+}
+
+// missedPattern is the one missed.log line of this process for a lost event.
+func missedPattern(event, reason, session, agent, call string) *regexp.Regexp {
+	return regexp.MustCompile(`^\+\d+` + regexp.QuoteMeta(fmt.Sprintf("\t%s\t%s (pid %d)\t%s\t%s\t%s\n", event, reason, os.Getpid(), session, agent, call)) + `$`)
+}
+
+// levelRows reads the rows of one plugin log level file under dir, nil when the
+// file does not exist.
+func levelRows(t *testing.T, dir, file string) []map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, file))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read %s: %v", file, err)
+	}
+	var rows []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var row map[string]any
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatalf("%s row %q: %v", file, line, err)
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// rowsOf are the rows of file under dir that name event.
+func rowsOf(t *testing.T, dir, file, event string) (rows []map[string]any) {
+	t.Helper()
+	for _, row := range levelRows(t, dir, file) {
+		if row["event"] == event {
+			rows = append(rows, row)
+		}
+	}
+	return rows
 }
 
 func (lab *callmeterLab) transcript(session string) string {
@@ -462,8 +513,8 @@ func TestCallmeterBatchBeforePostToolUse(t *testing.T) {
 }
 
 // TestCallmeterHookRowsReachTheReports: the reports read only what the hook
-// stored. probe5 fed whole records its Bash calls; EnsureParsed parses every
-// one of them, and fixture.go's BASH BYTES is the delivered bytes of the two
+// stored. probe5 fed whole records its Bash calls; the hook parsed every one of
+// them as it wrote it, so EnsureParsed finds none left, and fixture.go's BASH BYTES is the delivered bytes of the two
 // calls that read it (each credits that one file, so its share is all of it).
 func TestCallmeterHookRowsReachTheReports(t *testing.T) {
 	lab := newCallmeterLab(t)
@@ -479,8 +530,8 @@ func TestCallmeterHookRowsReachTheReports(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureParsed: %v", err)
 	}
-	if summary.Parsed != bash || summary.SkippedRelative != 0 || summary.SkippedNoInput != 0 {
-		t.Fatalf("EnsureParsed = %+v, want all %d hook-recorded Bash calls parsed", summary, bash)
+	if summary.Parsed != 0 || summary.SkippedRelative != 0 || summary.SkippedNoInput != 0 {
+		t.Fatalf("EnsureParsed = %+v, want none of the %d hook-recorded Bash calls left to parse", summary, bash)
 	}
 	if unparsed := lab.count(`SELECT COUNT(*) FROM calls c WHERE c.tool = 'Bash' AND NOT EXISTS
 		(SELECT 1 FROM command_parts p WHERE p.tool_use_id = c.tool_use_id AND p.parser = ?)`, cmdparse.Version); unparsed != 0 {
@@ -532,7 +583,7 @@ func TestCallmeterGarbagePayload(t *testing.T) {
 			if n := lab.count("SELECT count(*) FROM calls"); n != 0 {
 				t.Errorf("calls = %d, want 0", n)
 			}
-			assertLogged(t, lab.logPath, callmeter.StagePayload)
+			assertLogged(t, lab.logDir, callmeter.StagePayload)
 		})
 	}
 }
@@ -660,30 +711,7 @@ func TestCallmeterUnreadableTranscript(t *testing.T) {
 	); n != 1 {
 		t.Errorf("transcript faults = %d, want 1", n)
 	}
-	assertLogged(t, lab.logPath, callmeter.StageTranscript)
-}
-
-func TestCallmeterStoreUnopenable(t *testing.T) {
-	lab := newCallmeterLab(t)
-	blocker := filepath.Join(lab.root, "blocker")
-	lab.write(blocker, []byte("a file where the store's directory should be"))
-	lab.storePath = filepath.Join(blocker, "callmeter.db")
-	var stderr bytes.Buffer
-	if code := runCallmeter(
-		lab.ctx,
-		strings.NewReader(lab.payloads("probe5.jsonl")[0]),
-		&stderr,
-		lab.files(),
-		lab.clock,
-		callmeterSeat{},
-		mapEnv(nil),
-	); code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
-	}
-	if !strings.Contains(stderr.String(), "toolu_01UGaJs715PJE1hKtJWM2ANC") {
-		t.Errorf("stderr = %q, want the failure naming the call", stderr.String())
-	}
-	assertLogged(t, lab.logPath, callmeter.StageStore)
+	assertLogged(t, lab.logDir, callmeter.StageTranscript)
 }
 
 // TestCallmeterEntryUsesHome: the store lands under CALLMETER_HOME, never
@@ -697,51 +725,42 @@ func TestCallmeterBatchWithoutCallsFault(t *testing.T) {
 	})
 }
 
-// TestRepanicKeepsTheSignalOffAnUnaccountedPanic: a panic before the run's
-// event is accounted for keeps the termination lock, so a signal landing while
-// it unwinds cannot add a `terminated` line beside the panic's own; an
-// accounted one carries AccountedPanic and lets the lock go.
-func TestRepanicKeepsTheSignalOffAnUnaccountedPanic(t *testing.T) {
-	for _, accounted := range []bool{false, true} {
-		state := &terminationState{accounted: accounted}
-		var recovered any
-		func() {
-			defer func() { recovered = recover() }()
-			state.repanic("boom")
-		}()
-		_, isAccounted := recovered.(AccountedPanic)
-		if isAccounted != accounted {
-			t.Errorf("accounted %v: panic = %T %v, want AccountedPanic %v", accounted, recovered, recovered, accounted)
-		}
-		free := state.mu.TryLock()
-		if free == !accounted {
-			t.Errorf("accounted %v: termination lock free = %v, want %v", accounted, free, accounted)
-		}
-	}
-}
+type panicReader struct{}
 
-func TestCallmeterPanicAfterTheEventCommitsIsAccounted(t *testing.T) {
-	lab := newCallmeterLab(t)
-	lab.storePath = paths.Store(lab.root)
-	previous := afterEventCommit
-	afterEventCommit = func() { panic("boom") }
-	t.Cleanup(func() { afterEventCommit = previous })
-	var recovered any
-	func() {
-		defer func() { recovered = recover() }()
-		var stderr bytes.Buffer
-		Callmeter(strings.NewReader(lab.rewrite(hookPayload(t, "SessionStart", nil))), &stderr,
-			mapEnv(map[string]string{paths.EnvHome: lab.root, "HOME": lab.home}))
-	}()
-	accounted, ok := recovered.(AccountedPanic)
-	if !ok || accounted.Value != "boom" {
-		t.Errorf("panic = %T %v, want AccountedPanic carrying boom", recovered, recovered)
-	}
-	if n := lab.count("SELECT count(*) FROM events WHERE event = 'SessionStart'"); n != 1 {
-		t.Errorf("committed events = %d, want 1", n)
-	}
-	if missed, err := os.ReadFile(paths.Missed(lab.logs())); !errors.Is(err, fs.ErrNotExist) && (err != nil || len(missed) != 0) {
-		t.Errorf("missed.log has %d bytes (%v), want no line", len(missed), err)
+func (panicReader) Read([]byte) (int, error) { panic("boom") }
+
+// TestCallmeterPanicIsCountedOnce: a panic before the event is stored is one
+// missed.log line, one after it none, and either is a hook-panic row.
+func TestCallmeterPanicIsCountedOnce(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
+			lab := newCallmeterLab(t)
+			lab.storePath = paths.Store(lab.root)
+			var input io.Reader = panicReader{}
+			want := missedPattern("unknown", outcome.PanicReason, "", "", "")
+			if committed {
+				previous := afterEventCommit
+				afterEventCommit = func() { panic("boom") }
+				t.Cleanup(func() { afterEventCommit = previous })
+				input, want = strings.NewReader(lab.rewrite(hookPayload(t, "SessionStart", nil))), regexp.MustCompile("^$")
+			}
+			var stderr bytes.Buffer
+			if code := Callmeter(input, &stderr, mapEnv(map[string]string{paths.EnvHome: lab.root, "HOME": lab.home})); code != 0 {
+				t.Errorf("exit code = %d, want 0", code)
+			}
+			missed, err := os.ReadFile(paths.Missed(lab.logs()))
+			if (err != nil && !errors.Is(err, fs.ErrNotExist)) || !want.Match(missed) {
+				t.Errorf("missed.log = %q (%v), want %s", missed, err, want)
+			}
+			if rows := rowsOf(t, lab.logs(), "errors.jsonl", "hook-panic"); len(rows) != 1 || rows[0]["msg"] != "hook panic: boom" {
+				t.Errorf("hook-panic rows = %v, want one saying boom", rows)
+			}
+			if committed {
+				if got, want := lab.counts(), "hook.SessionStart done/stored 1"; got != want {
+					t.Errorf("counts = %s, want %s", got, want)
+				}
+			}
+		})
 	}
 }
 
@@ -811,6 +830,7 @@ func TestCallmeterEntryHomeUnresolvableIsSaidOnStderr(t *testing.T) {
 		want := []string{
 			fields[0], payloadField(t, payload, "hook_event_name").(string),
 			fmt.Sprintf("store unavailable: no home (pid %d)", os.Getpid()), payloadField(t, payload, "session_id").(string),
+			"", payloadField(t, payload, "tool_use_id").(string),
 		}
 		if !slices.Equal(fields, want) {
 			t.Errorf("%s = %q, want %q", missed, fields, want)
@@ -820,9 +840,8 @@ func TestCallmeterEntryHomeUnresolvableIsSaidOnStderr(t *testing.T) {
 
 // TestCallmeterEntryStoreUnopenableIsSaid: CALLMETER_HOME and PLUGIN_LOG_DIR
 // are a regular file, so neither the store, the log nor missed.log can be
-// created: exit 0, a stderr line for the store error and one for the failed
-// missed.log append, each followed by its failed log append, plus one
-// plugin-log notice, no panic.
+// created: exit 0, one plugin-log notice, a stderr line for the store error and
+// one for the outcome that could not be written down.
 func TestCallmeterEntryStoreUnopenableIsSaid(t *testing.T) {
 	lab := newCallmeterLab(t)
 	blocker := filepath.Join(lab.root, "a-file")
@@ -835,31 +854,25 @@ func TestCallmeterEntryStoreUnopenableIsSaid(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
 	notices := 0
-	legacy := make([]string, 0, len(lines))
+	said := make([]string, 0, len(lines))
 	for _, line := range lines {
 		if strings.HasPrefix(line, "callmeter: plugin log "+logs+" failed: ") {
 			notices++
 			continue
 		}
-		legacy = append(legacy, line)
+		said = append(said, line)
 	}
 	if notices != 1 {
 		t.Errorf("plugin log notices=%d, want exactly one for this failing streak", notices)
 	}
-	lines = legacy
-	if len(lines) != 4 || !strings.HasPrefix(lines[0], "callmeter: store: ") ||
-		!strings.Contains(lines[0], "toolu_01UGaJs715PJE1hKtJWM2ANC") ||
-		!strings.HasPrefix(lines[1], "callmeter: log "+paths.Log(logs)) ||
-		!strings.HasPrefix(lines[2], "callmeter: "+callmeter.StageTerminated+": ") ||
-		!strings.Contains(lines[2], paths.Missed(logs)) ||
-		!strings.HasPrefix(lines[3], "callmeter: log "+paths.Log(logs)) {
-		t.Errorf("stderr = %q, want the store error and the failed missed.log append, each then the failed log append", stderr.String())
+	if len(said) != 2 || !strings.HasPrefix(said[0], "callmeter: store-failed: ") ||
+		!strings.HasPrefix(said[1], "callmeter: append-missed: ") {
+		t.Errorf("stderr = %q, want the store error and the outcome not written down", stderr.String())
 	}
 }
 
 // TestCallmeterEntryPayloadWithoutSessionIsLogged: a payload with no
-// session_id is a faults row (stage payload), a stderr line and a JSON line in
-// callmeter.log.
+// session_id is a faults row (stage payload) and an error row of the plugin log.
 func TestCallmeterEntryPayloadWithoutSessionIsLogged(t *testing.T) {
 	lab := newCallmeterLab(t)
 	var stderr bytes.Buffer
@@ -870,11 +883,9 @@ func TestCallmeterEntryPayloadWithoutSessionIsLogged(t *testing.T) {
 	}
 	lab.storePath = paths.Store(lab.root)
 	expect(t, "payload fault", lab.row("SELECT * FROM faults WHERE stage = ?", callmeter.StagePayload),
-		map[string]any{"tool_use_id": "toolu_orphan"})
-	if !strings.Contains(stderr.String(), "carries no session_id") {
-		t.Errorf("stderr = %q, want the missing session_id said", stderr.String())
-	}
-	assertLogged(t, paths.Log(lab.logs()), callmeter.StagePayload)
+		map[string]any{"tool_use_id": "toolu_orphan", "error": `"PostToolUse" payload carries no session_id`,
+			"op": "hook.PostToolUse", "outcome": "failed", "cause": "payload-unreadable"})
+	assertLogged(t, lab.logs(), callmeter.StagePayload)
 	if n := lab.count("SELECT count(*) FROM calls"); n != 0 {
 		t.Errorf("calls = %d, want 0", n)
 	}
@@ -893,7 +904,7 @@ func TestCallmeterEntryGarbageStdinIsAPayloadFault(t *testing.T) {
 	if n := lab.count("SELECT count(*) FROM faults WHERE stage = ?", callmeter.StagePayload); n != 1 {
 		t.Errorf("payload faults = %d, want 1", n)
 	}
-	assertLogged(t, paths.Log(lab.logs()), callmeter.StagePayload)
+	assertLogged(t, lab.logs(), callmeter.StagePayload)
 }
 
 // TestCallmeterEntrySeatUnresolvableStillRecords: with no HOME the seat cannot
@@ -908,33 +919,25 @@ func TestCallmeterEntrySeatUnresolvableStillRecords(t *testing.T) {
 	lab.storePath = paths.Store(lab.root)
 	expect(t, "Bash call", lab.call("toolu_014w33S7y4Hmv2iQj3NzzEWV"),
 		map[string]any{"tool": "Bash", "seat_dir": nil, "config_dir": nil})
-	if !strings.Contains(stderr.String(), "resolve seat dir") {
-		t.Errorf("stderr = %q, want the unresolved seat said", stderr.String())
-	}
-	assertLogged(t, paths.Log(filepath.Join(lab.root, "shared", "callmeter")), "seat")
+	assertPluginEvent(t, filepath.Join(lab.root, "shared", "callmeter"), "errors.jsonl", "error", "store-failed",
+		"internal/hookentry/callmeter.go#seat")
 }
 
-// assertLogged is one ERROR JSON line with step stage and a session field in
-// the log at logPath.
-func assertLogged(t *testing.T, logPath, stage string) {
+// assertLogged checks that a failure at stage is a row under dir: an error, or
+// a warning for a transcript.
+func assertLogged(t *testing.T, dir, stage string) {
 	t.Helper()
-	data, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read log %s: %v", logPath, err)
+	file := "errors.jsonl"
+	if stage == callmeter.StageTranscript {
+		file = "warnings.jsonl"
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("log line %q is not JSON: %v", line, err)
-		}
-		if record["step"] == stage && record["level"] == "error" {
-			if _, ok := record["session"]; !ok {
-				t.Errorf("log record %v carries no session", record)
-			}
+	rows := levelRows(t, dir, file)
+	for _, row := range rows {
+		if detail, _ := row["detail"].(map[string]any); detail["stage"] == stage {
 			return
 		}
 	}
-	t.Errorf("no error log record with step=%s in %s:\n%s", stage, logPath, data)
+	t.Errorf("no row of stage %s in %s under %s: %v", stage, file, dir, rows)
 }
 
 // Two async hooks of one tool call (its PostToolUse and the PostToolBatch)
@@ -1103,7 +1106,7 @@ func TestCallmeterSubagentStopFillsTotals(t *testing.T) {
 		if n := lab.count("SELECT count(*) FROM faults WHERE stage = ?", callmeter.StageTranscript); n != 1 {
 			t.Errorf("transcript faults = %d, want 1", n)
 		}
-		assertLogged(t, lab.logPath, callmeter.StageTranscript)
+		assertLogged(t, lab.logDir, callmeter.StageTranscript)
 	})
 }
 
@@ -1187,7 +1190,7 @@ func TestCallmeterSubagentMetaFillsParentAndType(t *testing.T) {
 				if n := lab.count("SELECT count(*) FROM faults WHERE stage = ?", callmeter.StageStore); n != 1 {
 					t.Errorf("store faults = %d, want 1", n)
 				}
-				assertLogged(t, lab.logPath, callmeter.StageStore)
+				assertLogged(t, lab.logDir, callmeter.StageStore)
 				return
 			}
 			expect(t, "agent", lab.row("SELECT * FROM agents WHERE agent_id = ?", cmSubagent), map[string]any{
@@ -1203,12 +1206,10 @@ func TestCallmeterSubagentMetaFillsParentAndType(t *testing.T) {
 			if n := lab.count("SELECT count(*) FROM faults"); n != 0 {
 				t.Errorf("faults = %d, want 0", n)
 			}
-			if data, err := os.ReadFile(lab.logPath); err == nil {
-				if len(data) != 0 {
-					t.Errorf("log bytes = %d, want 0", len(data))
+			for _, file := range []string{"errors.jsonl", "warnings.jsonl"} {
+				if rows := levelRows(t, lab.logDir, file); rows != nil {
+					t.Errorf("%s = %v, want no row", file, rows)
 				}
-			} else if !errors.Is(err, fs.ErrNotExist) {
-				t.Fatal(err)
 			}
 		})
 	}
@@ -1230,16 +1231,13 @@ func TestCallmeterSubagentStopWaitsForTheFinalMessage(t *testing.T) {
 	cut := bytes.Index(full, []byte(`"uuid":"s-a3"`))
 	cut = bytes.LastIndexByte(full[:cut], '\n') + 1
 	lab.write(agentTranscript, full[:cut])
-	flushed := make(chan struct{})
-	go func() {
-		defer close(flushed)
-		time.Sleep(150 * time.Millisecond)
+	// The final message is flushed once the hook waits for it.
+	stepSettle(t, func() {
 		if err := os.WriteFile(agentTranscript, full, 0o644); err != nil {
 			t.Errorf("flush the final message: %v", err)
 		}
-	}()
+	})
 	lab.feed(scripted[5], asyncAgentResult(t, scripted[9]), scripted[8])
-	<-flushed
 	expect(t, "agent", lab.row("SELECT * FROM agents WHERE agent_id = ?", cmSubagent), map[string]any{
 		"total_tokens": 18107, "tool_uses": 2,
 	})
@@ -1317,27 +1315,21 @@ func TestCallmeterSubagentStopWaitsForAWokenTurnsTextReply(t *testing.T) {
 	}
 	woken := append(append([]byte{}, full...), wakePrompt(promptID)...)
 	lab.write(agentTranscript, woken)
-	flushed := make(chan struct{})
-	go func() {
-		defer close(flushed)
-		time.Sleep(150 * time.Millisecond)
+	settle := stepSettle(t, func() {
 		if err := os.WriteFile(agentTranscript, append(woken, wakeReply...), 0o644); err != nil {
 			t.Errorf("flush the woken turn's reply: %v", err)
 		}
-	}()
+	})
 	lab.clock.Advance(20 * time.Minute)
-	began := time.Now()
 	lab.feed(scripted[8])
-	took := time.Since(began)
-	<-flushed
 	expect(t, "woken turn's reply", lab.row("SELECT * FROM requests WHERE request_id = 'msg_demo_S7'"), map[string]any{
 		"agent_id": cmSubagent, "output_tokens": 60, "stop_reason": "end_turn", "calls": 0, "pending": 0,
 	})
 	expect(t, "woken agent", lab.row("SELECT * FROM agents WHERE agent_id = ?", cmSubagent), map[string]any{
 		"total_tokens": 18107 + (2 + 7600 + 20 + 60), "tool_uses": 2,
 	})
-	if took >= agentSettle {
-		t.Errorf("SubagentStop took %v, want under agentSettle %v: it stops once the reply is on disk", took, agentSettle)
+	if settle.sleeps != 1 {
+		t.Errorf("SubagentStop waited %d times, want 1: it stops once the reply is on disk", settle.sleeps)
 	}
 }
 
@@ -1356,185 +1348,74 @@ func TestCallmeterStopWaitsForASecondTurnsTextReply(t *testing.T) {
 	lab.feedAt(before, hookPayload(t, eventStop, map[string]any{"transcript_path": main, "prompt_id": "prompt-turn-1"}))
 	turns := first + `{"type":"user","promptId":"prompt-turn-2","message":{"role":"user","content":"invented"}}` + "\n"
 	lab.write(main, []byte(turns))
-	flushed := make(chan struct{})
-	go func() {
-		defer close(flushed)
-		time.Sleep(150 * time.Millisecond)
+	settle := stepSettle(t, func() {
 		if err := os.WriteFile(main, []byte(turns+
 			sweepEntry("msg_turntwo0001", "05", `"end_turn"`, 44, `{"type":"text","text":"invented"}`)), 0o644); err != nil {
 			t.Errorf("flush the second turn's reply: %v", err)
 		}
-	}()
-	began := time.Now()
+	})
 	lab.feedAt(before+60000, hookPayload(t, eventStop, map[string]any{"transcript_path": main, "prompt_id": "prompt-turn-2"}))
-	took := time.Since(began)
-	<-flushed
 	expect(t, "second turn's reply", lab.row("SELECT * FROM requests WHERE request_id = 'msg_turntwo0001'"), map[string]any{
 		"output_tokens": 44, "stop_reason": "end_turn", "prompt_id": "prompt-turn-2", "agent_id": "<nil>", "pending": 0,
 	})
-	if took >= agentSettle {
-		t.Errorf("Stop took %v, want under agentSettle %v: it stops once the reply is on disk", took, agentSettle)
+	if settle.sleeps != 1 {
+		t.Errorf("Stop waited %d times, want 1: it stops once the reply is on disk", settle.sleeps)
 	}
 }
 
-// A PostToolBatch carries no top-level tool_use_id: a store it cannot open
-// still names every call whose record is lost.
-func TestCallmeterStoreUnopenablePayloadIDs(t *testing.T) {
-	for _, id := range []string{"", cmEchoCall} {
-		t.Run("id="+id, func(t *testing.T) {
+// A store that cannot be opened is one loss, named by its call: the payload's
+// own, or a batch's first.
+func TestCallmeterStoreUnopenableNamesTheCall(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fields map[string]any
+		call   string
+	}{
+		"batch":               {nil, cmBatchLead},
+		"empty batch":         {map[string]any{"tool_calls": []any{}}, ""},
+		"top-level call wins": {map[string]any{"tool_use_id": cmEchoCall}, cmEchoCall},
+	} {
+		t.Run(name, func(t *testing.T) {
 			lab := newCallmeterLab(t)
 			blocker := filepath.Join(lab.root, "blocker")
-			lab.write(blocker, []byte("blocked"))
-			// Derived from probe5.jsonl's batch, either empty or with a
-			// top-level tool_use_id that takes precedence over the batch ids.
-			fields := map[string]any{"tool_use_id": id}
-			if id == "" {
-				fields["tool_calls"] = []any{}
+			lab.write(blocker, []byte("a file where the store's directory should be"))
+			lab.storePath = filepath.Join(blocker, "callmeter.db")
+			lab.feed(withFields(t, lab.payloads("probe5.jsonl")[3], tc.fields))
+			rows := rowsOf(t, lab.logDir, "errors.jsonl", "store-failed")
+			if len(rows) != 1 || rows[0]["session"] != cmSessionB {
+				t.Fatalf("store-failed rows = %v, want one naming the session", rows)
 			}
-			payload := withFields(t, lab.payloads("probe5.jsonl")[3], fields)
-			var stderr bytes.Buffer
-			if code := runCallmeter(lab.ctx, strings.NewReader(payload), &stderr,
-				callmeterFiles{store: filepath.Join(blocker, "callmeter.db"), log: lab.logPath, missed: lab.missed},
-				lab.clock, callmeterSeat{}, mapEnv(nil)); code != 0 {
-				t.Fatalf("exit code = %d, want 0", code)
+			if call, _ := rows[0]["detail"].(map[string]any)["call"].(string); call != tc.call {
+				t.Errorf("row names call %q, want %q", call, tc.call)
 			}
-			if n := strings.Count(stderr.String(), "\n"); n != 1 {
-				t.Errorf("fault lines = %d, want 1", n)
+			missed, err := os.ReadFile(lab.missed())
+			want := missedPattern("PostToolBatch", outcome.StoreUnavailableReason+callmeter.StoreClassOpen, cmSessionB, "", tc.call)
+			if err != nil || !want.Match(missed) {
+				t.Errorf("missed.log = %q (%v), want %s", missed, err, want)
 			}
-			if id != "" && !strings.Contains(stderr.String(), id) {
-				t.Error("fault does not name the top-level tool_use_id")
-			}
-			assertLogged(t, lab.logPath, callmeter.StageStore)
 		})
 	}
 }
 
-func TestCallmeterStoreUnopenableNamesBatchCalls(t *testing.T) {
-	lab := newCallmeterLab(t)
-	blocker := filepath.Join(lab.root, "blocker")
-	lab.write(blocker, []byte("a file where the store's directory should be"))
-	var stderr bytes.Buffer
-	batch := lab.payloads("probe5.jsonl")[3]
-	storePath := filepath.Join(blocker, "callmeter.db")
-	if code := runCallmeter(
-		lab.ctx,
-		strings.NewReader(batch),
-		&stderr,
-		callmeterFiles{store: storePath, log: lab.logPath, missed: lab.missed},
-		lab.clock,
-		callmeterSeat{},
-		mapEnv(nil),
-	); code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
-	}
-	ids := []string{cmBatchLead, "toolu_014w33S7y4Hmv2iQj3NzzEWV", "toolu_01LV57SCFxiU1LaMWZm3ixg6"}
-	log, err := os.ReadFile(lab.logPath)
-	if err != nil {
-		t.Fatalf("read failure log: %v", err)
-	}
-	for name, output := range map[string]string{"stderr": stderr.String(), "log": string(log)} {
-		lines := strings.Split(strings.TrimSpace(output), "\n")
-		if len(lines) != len(ids) {
-			t.Errorf("%s has %d fault lines, want %d", name, len(lines), len(ids))
-		}
-		for _, id := range ids {
-			n := 0
-			for _, line := range lines {
-				if !strings.Contains(line, id) {
-					continue
-				}
-				n++
-				for _, other := range ids {
-					if other != id && strings.Contains(line, other) {
-						t.Errorf("%s fault for %s also names %s", name, id, other)
-					}
-				}
-			}
-			if n != 1 {
-				t.Errorf("%s has %d faults for %s, want 1", name, n, id)
-			}
-		}
-	}
-	missed, err := os.ReadFile(lab.missed)
-	if err != nil {
-		t.Fatalf("read missed.log: %v", err)
-	}
-	want := regexp.MustCompile(`^\d+\tPostToolBatch\tstore unavailable: \w+` + regexp.QuoteMeta(fmt.Sprintf(" (pid %d)", os.Getpid())) + `\t` + cmSessionB + `\n$`)
-	if !want.Match(missed) {
-		t.Error("missed.log does not hold exactly one classified line for the batch")
-	}
-	assertLogged(t, lab.logPath, callmeter.StageStore)
-}
-
-func TestCallmeterStoreCloseFailureNamesBatchCalls(t *testing.T) {
+// TestCallmeterStoreCloseFailureLeavesTheRunCounted: a store that fails to
+// close after the commit is one error row; the event stands, no line is left.
+func TestCallmeterStoreCloseFailureLeavesTheRunCounted(t *testing.T) {
 	lab := newCallmeterLab(t)
 	previous := closeStore
 	closeStore = func(store *callmeter.Store) error {
 		return errors.Join(store.Close(), errors.New("close failed"))
 	}
 	t.Cleanup(func() { closeStore = previous })
-	var stderr bytes.Buffer
-	batch := lab.payloads("probe5.jsonl")[3]
-	if code := runCallmeter(lab.ctx, strings.NewReader(batch), &stderr,
-		lab.files(), lab.clock, callmeterSeat{}, mapEnv(nil)); code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
+	lab.feed(lab.payloads("probe5.jsonl")[3])
+	if rows := rowsOf(t, lab.logDir, "errors.jsonl", "store-failed"); len(rows) != 1 || rows[0]["msg"] != "store failed: close failed" {
+		t.Errorf("store-failed rows = %v, want the one close failure", rows)
 	}
-	ids := []string{cmBatchLead, "toolu_014w33S7y4Hmv2iQj3NzzEWV", "toolu_01LV57SCFxiU1LaMWZm3ixg6"}
-	logged, err := os.ReadFile(lab.logPath)
-	if err != nil {
-		t.Fatal(err)
+	if missed, err := os.ReadFile(lab.missed()); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missed.log = %q (%v), want none for a stored batch", missed, err)
 	}
-	for name, output := range map[string]string{"stderr": stderr.String(), "log": string(logged)} {
-		var failures []string
-		for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
-			if strings.Contains(line, "close failed") {
-				failures = append(failures, line)
-			}
-		}
-		if len(failures) != len(ids) {
-			t.Errorf("%s has %d close failures, want %d", name, len(failures), len(ids))
-		}
-		for _, id := range ids {
-			n := 0
-			for _, line := range failures {
-				if !strings.Contains(line, id) {
-					continue
-				}
-				n++
-				for _, other := range ids {
-					if other != id && strings.Contains(line, other) {
-						t.Errorf("%s close failure for %s also names %s", name, id, other)
-					}
-				}
-				if name == "stderr" {
-					want := fmt.Sprintf("callmeter: store: session %q call %q: close failed", cmSessionB, id)
-					if line != want {
-						t.Errorf("stderr close failure for %s differs from its complete line", id)
-					}
-				} else {
-					var record map[string]string
-					if err := json.Unmarshal([]byte(line), &record); err != nil {
-						t.Fatal(err)
-					}
-					if record["step"] != callmeter.StageStore || record["session"] != cmSessionB ||
-						record["target"] != id || record["err"] != "close failed" {
-						t.Errorf("log close failure does not name session and call %s exactly", id)
-					}
-				}
-			}
-			if n != 1 {
-				t.Errorf("%s has %d close failures for %s, want 1", name, n, id)
-			}
-		}
+	if got, want := lab.counts(), "hook.PostToolBatch done/stored 1"; got != want {
+		t.Errorf("counts = %s, want %s", got, want)
 	}
-	missed, err := os.ReadFile(lab.missed)
-	if !errors.Is(err, fs.ErrNotExist) && (err != nil || len(missed) != 0) {
-		t.Errorf("accounted batch left %d missed bytes (%v)", len(missed), err)
-	}
-	if n := lab.count("SELECT COUNT(*) FROM calls"); n != 3 {
-		t.Errorf("committed calls = %d, want 3", n)
-	}
-	for id, delivered := range map[string]int{ids[0]: 17, ids[1]: 19, ids[2]: 17} {
+	for id, delivered := range map[string]int{cmBatchLead: 17, "toolu_014w33S7y4Hmv2iQj3NzzEWV": 19, "toolu_01LV57SCFxiU1LaMWZm3ixg6": 17} {
 		expect(t, "committed batch call "+id, lab.call(id),
 			map[string]any{"session_id": cmSessionB, "bytes_delivered": delivered})
 	}
@@ -1592,7 +1473,7 @@ func TestCallmeterBashCwdIsTheDirectoryBeforeTheCommand(t *testing.T) {
 // fires SubagentStop for its own internal agents with no agent_type, no
 // SubagentStart and no transcript on disk (16 in the first minutes of a busy
 // chat). Such a stop is no sub-agent to meter: no row, no fault. A typed agent
-// whose transcript is missing stays a fault.
+// whose transcript is missing beside its chat's is a fault.
 func TestCallmeterUntypedAgentWithoutTranscriptIsNotRecorded(t *testing.T) {
 	stop := func(agentID, agentType string) string {
 		m := map[string]any{
@@ -1610,7 +1491,8 @@ func TestCallmeterUntypedAgentWithoutTranscriptIsNotRecorded(t *testing.T) {
 		return string(encoded)
 	}
 	lab := newCallmeterLab(t)
-	lab.feed(stop("ainternal0000001", ""), stop("atyped0000000001", "general-purpose"))
+	lab.write(lab.transcript(cmSessionA), nil)
+	lab.feed(lab.rewrite(stop("ainternal0000001", "")), lab.rewrite(stop("atyped0000000001", "general-purpose")))
 	if n := lab.count("SELECT count(*) FROM agents WHERE agent_id = 'ainternal0000001'"); n != 0 {
 		t.Errorf("untyped transcript-less agent rows = %d, want 0", n)
 	}
@@ -1797,6 +1679,7 @@ func TestCallmeterSessionEdgeResolvesAnAbandonedAgentsPending(t *testing.T) {
 				return string(encoded)
 			}
 			lab.write(agent, []byte(""))
+			lab.write(transcript, nil)
 			lab.feed(batch("aabandoned000001", "toolu_abandoned1"))
 			lab.feed(batch("amissing00000001", "toolu_missing001"))
 			if n := lab.count("SELECT count(*) FROM requests WHERE pending = 1"); n != 2 {
@@ -1852,6 +1735,7 @@ func TestCallmeterBatchUntypedAgentWithoutTranscriptIsNotRecorded(t *testing.T) 
 		}
 		return string(encoded)
 	}
+	lab.write(lab.transcript(cmSessionA), nil)
 	lab.feed(batch("ainternal0000001", "", "toolu_untyped001"))
 	if n := lab.count("SELECT count(*) FROM faults"); n != 0 {
 		t.Errorf("faults for the untyped agent's batch = %d, want 0", n)
@@ -2324,6 +2208,20 @@ func TestCallmeterTier1OnCalls(t *testing.T) {
 		)
 		expect(t, "not interrupted", lab.call("toolu_no"), map[string]any{"is_interrupt": 0})
 		expect(t, "interrupted", lab.call("toolu_yes"), map[string]any{"is_interrupt": 1})
+		lab.feed(
+			toolPayload(t, "PostToolUseFailure", "toolu_rej", "Bash", echo, map[string]any{
+				"error": "The user doesn't want to proceed with this tool use.", "is_interrupt": false,
+			}),
+			toolPayload(t, "PostToolUseFailure", "toolu_mcp", "mcp__demo__run", map[string]any{}, map[string]any{"error": "invented failure"}),
+			toolPayload(t, "PostToolUseFailure", "toolu_limit", "Agent", map[string]any{}, map[string]any{
+				"error": "Concurrent subagent limit reached. Do the work yourself instead of spawning another agent.",
+			}),
+			toolPayload(t, "PostToolUseFailure", "toolu_bash", "Bash", echo, map[string]any{"error": "Concurrent subagent limit reached"}),
+		)
+		expect(t, "rejected by the user", lab.call("toolu_rej"), map[string]any{"is_interrupt": 1, "error": "rejected or interrupted by the user"})
+		expect(t, "mcp", lab.call("toolu_mcp"), map[string]any{"error": "MCP tool error", "is_interrupt": 0})
+		expect(t, "agent limit", lab.call("toolu_limit"), map[string]any{"error": "refused: agent limit"})
+		expect(t, "a shell's own output", lab.call("toolu_bash"), map[string]any{"error": "error text not stored"})
 	})
 	t.Run("pre fields", func(t *testing.T) {
 		pre := toolPayload(t, "PreToolUse", "toolu_t1", "Bash", echo, map[string]any{"prompt_id": "p-pre", "permission_mode": "plan"})
@@ -2447,7 +2345,7 @@ func TestCallmeterConcurrentStopsKeepTheLatest(t *testing.T) {
 				go func() {
 					defer wg.Done()
 					<-gate
-					codes[i] = runCallmeter(lab.ctx, strings.NewReader(payload), &stderrs[i], lab.files(),
+					codes[i] = runCallmeter(lab.logged(&stderrs[i]), strings.NewReader(payload), lab.files(),
 						clock.NewFake(time.UnixMilli(run.ts)), callmeterSeat{configDir: &shared}, mapEnv(lab.env))
 				}()
 			}
@@ -2574,6 +2472,7 @@ func TestCallmeterPreToolUseOfUntypedAgentWithoutTranscriptIsNotRecorded(t *test
 func TestCallmeterBatchMarksDeniedAndRejectedCalls(t *testing.T) {
 	lab := newCallmeterLab(t)
 	responses := []struct{ id, text, outcome string }{
+		{"toolu_agentlimit", "<tool_use_error>New agents cannot be started here.</tool_use_error>", "refused: agent limit"},
 		{"toolu_hookdeny01", "PreToolUse:Bash hook error: invented reason", callmeter.OutcomeDeniedByHook},
 		{"toolu_permdeny01", "Claude requested permissions to write to /tmp/demo-proj/out.txt, but you haven't granted it yet.",
 			callmeter.OutcomeDeniedByPermission},
@@ -2583,7 +2482,11 @@ func TestCallmeterBatchMarksDeniedAndRejectedCalls(t *testing.T) {
 	}
 	var calls []map[string]any
 	for _, r := range responses {
-		calls = append(calls, map[string]any{"tool_use_id": r.id, "tool_name": "Bash", "tool_response": r.text})
+		tool := "Bash"
+		if r.id == "toolu_agentlimit" {
+			tool = "Agent"
+		}
+		calls = append(calls, map[string]any{"tool_use_id": r.id, "tool_name": tool, "tool_response": r.text})
 	}
 	encoded, err := json.Marshal(map[string]any{
 		"session_id": cmSessionA, "hook_event_name": "PostToolBatch",
@@ -2597,6 +2500,9 @@ func TestCallmeterBatchMarksDeniedAndRejectedCalls(t *testing.T) {
 		want := map[string]any{"bytes_delivered": len(r.text), "bytes_real": len(r.text), "failed": 1, "error": r.outcome}
 		if r.outcome == "" {
 			want["bytes_real"], want["failed"], want["error"] = "<nil>", "<nil>", "<nil>"
+		}
+		if r.outcome == callmeter.OutcomeRejectedByUser {
+			want["is_interrupt"] = 1
 		}
 		expect(t, r.id, lab.call(r.id), want)
 	}
@@ -2931,6 +2837,168 @@ func TestCallmeterSessionEdgeSweepsEveryRequest(t *testing.T) {
 	}
 }
 
+// TestCallmeterSweepHoldsTheStoreInShortBatches: a sweep of many requests
+// commits them ten at a time and leaves the store to the other writers between
+// two batches, and a later sweep of the same transcript writes only what
+// changed since. A SessionEnd whose budget runs out between two batches keeps
+// the ones it committed and says it stopped.
+func TestCallmeterSweepHoldsTheStoreInShortBatches(t *testing.T) {
+	const before = 1790125140000 // 2026-09-23T00:59:00Z, before the transcript's entries
+	setup := func(t *testing.T) (lab *callmeterLab, main, transcript string) {
+		lab = newCallmeterLab(t)
+		main = lab.transcript(cmSessionA)
+		for i := range 21 {
+			transcript += sweepEntry(fmt.Sprintf("msg_batch_%02d", i), fmt.Sprintf("%02d", i), `"end_turn"`, 5, `{"type":"text","text":"ok"}`)
+		}
+		lab.write(main, []byte(transcript))
+		lab.feedAt(before, hookPayload(t, callmeter.EventSessionStart, map[string]any{"source": "startup", "transcript_path": main}))
+		return lab, main, transcript
+	}
+	t.Run(eventStop, func(t *testing.T) {
+		lab, main, transcript := setup(t)
+		var stored []int // the requests another writer finds at each pause
+		settle := stepSettle(t, func() {
+			if _, err := lab.db().DB().ExecContext(lab.ctx, "UPDATE sessions SET session_id = session_id"); err != nil {
+				t.Errorf("another writer between two batches: %v", err)
+			}
+			stored = append(stored, lab.count("SELECT count(*) FROM requests"))
+		})
+		stop := hookPayload(t, eventStop, map[string]any{"transcript_path": main})
+		lab.feedAt(before+1000, stop)
+		if want := []int{10, 20}; !slices.Equal(stored, want) {
+			t.Errorf("requests stored at each pause = %v, want %v", stored, want)
+		}
+		if want := 200 * time.Millisecond; settle.slept != want {
+			t.Errorf("paused %v, want %v", settle.slept, want)
+		}
+		if n := lab.count("SELECT count(*) FROM requests"); n != 21 {
+			t.Errorf("requests after the sweep = %d, want 21", n)
+		}
+		for _, statement := range []string{
+			"CREATE TABLE written (id TEXT)",
+			"CREATE TRIGGER written_insert AFTER INSERT ON requests BEGIN INSERT INTO written VALUES (new.request_id); END",
+			"CREATE TRIGGER written_update AFTER UPDATE ON requests BEGIN INSERT INTO written VALUES (new.request_id); END",
+		} {
+			if _, err := lab.db().DB().ExecContext(lab.ctx, statement); err != nil {
+				t.Fatalf("%s: %v", statement, err)
+			}
+		}
+		lab.feedAt(before+90000, stop)
+		if n := lab.count("SELECT count(*) FROM written"); n != 0 {
+			t.Errorf("a sweep with nothing new wrote %d requests rows, want 0", n)
+		}
+		lab.write(main, []byte(strings.Replace(transcript, `"output_tokens":5}`, `"output_tokens":6}`, 1)+
+			sweepEntry("msg_batch_new", "30", `"end_turn"`, 7, `{"type":"text","text":"ok"}`)))
+		lab.feedAt(before+100000, stop)
+		expect(t, "requests written", lab.row("SELECT group_concat(id, ' ') AS ids FROM (SELECT DISTINCT id FROM written ORDER BY id)"),
+			map[string]any{"ids": "msg_batch_00 msg_batch_new"})
+		expect(t, "corrected request", lab.row("SELECT output_tokens FROM requests WHERE request_id = 'msg_batch_00'"),
+			map[string]any{"output_tokens": 6})
+		if n := lab.count("SELECT count(*) FROM events WHERE event = 'Stop'"); n != 3 {
+			t.Errorf("Stop events = %d, want 3", n)
+		}
+		if got, want := lab.counts(), "hook.SessionStart done/stored 1, hook.Stop done/stored 3"; got != want {
+			t.Errorf("runs counted = %s, want %s", got, want)
+		}
+	})
+	t.Run("a sweep cut between two batches", func(t *testing.T) {
+		lab, main, _ := setup(t)
+		var counted []string // the runs counted at each pause
+		stepSettle(t, func() {
+			counted = append(counted, lab.counts())
+			if _, err := lab.db().DB().ExecContext(lab.ctx,
+				"CREATE TRIGGER IF NOT EXISTS cut BEFORE INSERT ON requests BEGIN SELECT RAISE(ABORT, 'cut'); END"); err != nil {
+				t.Errorf("cut the sweep: %v", err)
+			}
+		})
+		lab.feedAt(before+1000, hookPayload(t, eventStop, map[string]any{"transcript_path": main}))
+		if want := []string{"hook.SessionStart done/stored 1"}; !slices.Equal(counted, want) {
+			t.Errorf("runs counted at each pause = %q, want %q", counted, want)
+		}
+		if got, want := lab.counts(), "hook.SessionStart done/stored 1, hook.Stop failed/store-io 1"; got != want {
+			t.Errorf("runs counted = %s, want %s", got, want)
+		}
+	})
+	t.Run("a sub-agent's sweep cut is not settled", func(t *testing.T) {
+		lab, main, transcript := setup(t)
+		lab.write(callmeter.SubagentTranscriptPath(main, "a1"), []byte(strings.ReplaceAll(transcript, "msg_batch_", "msg_agent_")))
+		lab.feedAt(before+500, hookPayload(t, "SubagentStart", map[string]any{"transcript_path": main, "agent_id": "a1", "agent_type": "Explore"}))
+		stepSettle(t, func() {
+			if _, err := lab.db().DB().ExecContext(lab.ctx,
+				"CREATE TRIGGER IF NOT EXISTS cut BEFORE INSERT ON requests BEGIN SELECT RAISE(ABORT, 'cut'); END"); err != nil {
+				t.Errorf("cut the sweep: %v", err)
+			}
+		})
+		lab.feedAt(before+1000, hookPayload(t, "SubagentStop", map[string]any{"transcript_path": main, "agent_id": "a1", "agent_type": "Explore",
+			"agent_transcript_path": callmeter.SubagentTranscriptPath(main, "a1")}))
+		if n := lab.count("SELECT count(*) FROM requests"); n != 10 {
+			t.Fatalf("requests stored before the cut = %d, want 10", n)
+		}
+		if n := lab.count("SELECT count(*) FROM agents WHERE agent_id = 'a1' AND stopped IS NOT NULL"); n != 0 {
+			t.Errorf("agents marked stopped by a cut sweep = %d, want 0", n)
+		}
+	})
+	t.Run("a stop older than one still sweeping leaves the totals", func(t *testing.T) {
+		lab, main, transcript := setup(t)
+		agent := callmeter.SubagentTranscriptPath(main, "a1")
+		lab.write(agent, []byte(strings.ReplaceAll(transcript, "msg_batch_", "msg_agent_")))
+		lab.feedAt(before+500, hookPayload(t, "SubagentStart", map[string]any{"transcript_path": main, "agent_id": "a1", "agent_type": "Explore"}))
+		// The later stop's event is stored, its agents row not yet.
+		if _, err := lab.db().DB().ExecContext(lab.ctx, "INSERT INTO events (event_id, event, session_id, agent_id, ts) VALUES ('later', 'SubagentStop', ?, 'a1', ?)",
+			cmSessionA, before+100000); err != nil {
+			t.Fatalf("store the later stop: %v", err)
+		}
+		stepSettle(t, func() {})
+		lab.feedAt(before+90000, hookPayload(t, "SubagentStop", map[string]any{"transcript_path": main, "agent_id": "a1", "agent_type": "Explore",
+			"agent_transcript_path": agent}))
+		expect(t, "totals and stop", lab.row("SELECT total_tokens, stopped FROM agents WHERE agent_id = 'a1'"),
+			map[string]any{"total_tokens": nil, "stopped": before + 90000})
+	})
+	t.Run("a withdrawn prompt is dropped once", func(t *testing.T) {
+		lab, main, transcript := setup(t)
+		const words = "rename the widget"
+		for _, at := range []int64{before + 1000, before + 2500} {
+			lab.feedAt(at, hookPayload(t, "UserPromptSubmit", map[string]any{"transcript_path": main, "prompt": words}))
+		}
+		record := func(operation string, ms int64) string {
+			return fmt.Sprintf(`{"type":"queue-operation","operation":%q,"timestamp":%q,"content":%q}`+"\n", operation,
+				time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z"), words)
+		}
+		lab.write(main, []byte(record("enqueue", before+1000)+record("popAll", before+3000)+transcript))
+		stepSettle(t, func() {})
+		if n := lab.count("SELECT count(*) FROM events WHERE event = 'UserPromptSubmit'"); n != 2 {
+			t.Fatalf("prompts before the queue is read = %d, want 2", n)
+		}
+		lab.feedAt(before+5000, hookPayload(t, eventStop, map[string]any{"transcript_path": main}))
+		if n := lab.count("SELECT count(*) FROM events WHERE event = 'UserPromptSubmit'"); n != 1 {
+			t.Errorf("prompts after a sweep of three batches = %d, want the one not withdrawn", n)
+		}
+	})
+	t.Run(callmeter.EventSessionEnd, func(t *testing.T) {
+		lab, main, _ := setup(t)
+		budget := clock.NewFake(time.Now())
+		saved := budgetClock
+		budgetClock = budget
+		t.Cleanup(func() { budgetClock = saved })
+		stepSettle(t, func() { budget.Advance(clock.Bound(sessionEndBudget)) })
+		lab.feedAt(before+1000, hookPayload(t, callmeter.EventSessionEnd, map[string]any{"reason": "other", "transcript_path": main}))
+		if n := lab.count("SELECT count(*) FROM requests"); n != 10 {
+			t.Errorf("requests stored by the budget's end = %d, want 10", n)
+		}
+		// The rest of the sweep, every sub-agent on disk and the main transcript's turn-end read (recoverTurnEnd).
+		agents, err := filepath.Glob(filepath.Join(filepath.Dir(callmeter.SubagentTranscriptPath(main, "any")), "agent-*.jsonl"))
+		if err != nil {
+			t.Fatalf("list sub-agent transcripts: %v", err)
+		}
+		expect(t, "fault", lab.row("SELECT error FROM faults"), map[string]any{
+			"error": (&sessionEndBudgetSpent{budget: sessionEndBudget, skipped: 2 + len(agents)}).Error(),
+		})
+		if got, want := lab.counts(), "hook.SessionEnd cut/budget-spent 1, hook.SessionStart done/stored 1"; got != want {
+			t.Errorf("runs counted = %s, want %s", got, want)
+		}
+	})
+}
+
 // TestCallmeterForkSweepLeavesItsParentsRequest: a forked session's
 // transcript opens with a copy of its parent's history under the same message
 // ids, and Claude Code wrote one copied message with all-zero usage. The
@@ -3076,7 +3144,7 @@ func TestCallmeterSessionEndBudgetSpentIsNotAWarning(t *testing.T) {
 	sessionEndBudget = 0
 	t.Cleanup(func() { sessionEndBudget = saved })
 	lab := newCallmeterLab(t)
-	lab.logPath = paths.Log(lab.logs())
+	lab.logDir = lab.logs()
 	main := lab.transcript(cmSessionA)
 	lab.write(main, []byte(sweepEntry("msg_mainreply01", "01", `"end_turn"`, 5, `{"type":"text","text":"ok"}`)))
 	lab.feed(hookPayload(t, callmeter.EventSessionEnd, map[string]any{"reason": "other", "transcript_path": main}))
@@ -3086,6 +3154,9 @@ func TestCallmeterSessionEndBudgetSpentIsNotAWarning(t *testing.T) {
 	}
 	assertPluginEvent(t, lab.logs(), "info.jsonl", "info", "session-end-budget-spent",
 		"internal/hookentry/callmeter.go#sessionEndBudget")
+	if got, want := lab.counts(), "hook.SessionEnd cut/budget-spent 1"; got != want {
+		t.Errorf("counts = %s, want %s", got, want)
+	}
 	if raw, err := os.ReadFile(filepath.Join(lab.logs(), "warnings.jsonl")); err == nil {
 		t.Errorf("warnings.jsonl holds rows, want none:\n%s", raw)
 	}
@@ -3141,21 +3212,8 @@ func TestCallmeterSessionEndWaitsForAnInFlightCallsResult(t *testing.T) {
 	}
 	t.Run("result lands after SessionEnd starts", func(t *testing.T) {
 		lab, main := setup(t)
-		appended := make(chan error, 1)
-		go func() {
-			time.Sleep(100 * time.Millisecond)
-			file, err := os.OpenFile(main, os.O_APPEND|os.O_WRONLY, 0o644)
-			if err != nil {
-				appended <- err
-				return
-			}
-			_, err = file.WriteString(toolResultLine(id, "Exit code 137"))
-			appended <- errors.Join(err, file.Close())
-		}()
+		landResult(t, main, id)
 		lab.feed(end(t, main))
-		if err := <-appended; err != nil {
-			t.Fatalf("append the tool_result: %v", err)
-		}
 		expect(t, "call", lab.call(id), map[string]any{"failed": 1, "bytes_delivered": len("Exit code 137"), "error": "Exit code 137"})
 		if n := lab.count("SELECT count(*) FROM faults WHERE tool_use_id = ?", id); n != 0 {
 			t.Errorf("faults naming the call = %d, want 0: its result was found", n)
@@ -3177,21 +3235,8 @@ func TestCallmeterSessionEndWaitsForAnInFlightCallsResult(t *testing.T) {
 		if err := errors.Join(err, torn.Close()); err != nil {
 			t.Fatalf("append the bad line: %v", err)
 		}
-		appended := make(chan error, 1)
-		go func() {
-			time.Sleep(100 * time.Millisecond)
-			file, err := os.OpenFile(main, os.O_APPEND|os.O_WRONLY, 0o644)
-			if err != nil {
-				appended <- err
-				return
-			}
-			_, err = file.WriteString(toolResultLine(id, "Exit code 137"))
-			appended <- errors.Join(err, file.Close())
-		}()
+		landResult(t, main, id)
 		lab.feed(end(t, main))
-		if err := <-appended; err != nil {
-			t.Fatalf("append the tool_result: %v", err)
-		}
 		expect(t, "call", lab.call(id), map[string]any{"failed": 1, "bytes_delivered": len("Exit code 137"), "error": "Exit code 137"})
 		want := fmt.Sprintf("1 undecodable transcript line(s) skipped, the first: transcript %s at byte %d: "+
 			"decode transcript line: unexpected end of JSON input", main, info.Size())
@@ -3202,11 +3247,10 @@ func TestCallmeterSessionEndWaitsForAnInFlightCallsResult(t *testing.T) {
 	})
 	t.Run("result never lands", func(t *testing.T) {
 		lab, main := setup(t)
-		began := time.Now()
+		settle := stepSettle(t, nil)
 		lab.feed(end(t, main))
-		took := time.Since(began)
-		if took < unfinishedSettle || took >= sessionEndBudget {
-			t.Errorf("SessionEnd took %v, want from unfinishedSettle %v to under sessionEndBudget %v", took, unfinishedSettle, sessionEndBudget)
+		if settle.slept != unfinishedSettle {
+			t.Errorf("SessionEnd waited %v, want unfinishedSettle %v", settle.slept, unfinishedSettle)
 		}
 		expect(t, "call", lab.call(id), map[string]any{"failed": "<nil>", "bytes_delivered": "<nil>", "error": "<nil>"})
 		fault := lab.row("SELECT * FROM faults WHERE tool_use_id = ?", id)
@@ -3217,13 +3261,37 @@ func TestCallmeterSessionEndWaitsForAnInFlightCallsResult(t *testing.T) {
 	})
 	t.Run("Stop leaves a running call alone", func(t *testing.T) {
 		lab, main := setup(t)
-		began := time.Now()
+		settle := stepSettle(t, nil)
 		lab.feed(hookPayload(t, eventStop, map[string]any{"transcript_path": main}))
-		if took := time.Since(began); took >= unfinishedSettle {
-			t.Errorf("Stop took %v, want no wait: a background call may still be running", took)
+		if settle.sleeps != 0 {
+			t.Errorf("Stop waited %v, want no wait: a background call may still be running", settle.slept)
 		}
 		if n := lab.count("SELECT count(*) FROM faults WHERE tool_use_id = ?", id); n != 0 {
 			t.Errorf("faults naming the call = %d, want 0 at Stop", n)
+		}
+	})
+}
+
+// landResult appends id's tool_result to the transcript once the hook waits
+// for it, as Claude Code flushes a killed call's result after SessionEnd starts.
+func landResult(t *testing.T, transcript, id string) {
+	t.Helper()
+	var once sync.Once
+	settle := stepSettle(t, func() {
+		once.Do(func() {
+			file, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o644)
+			if err == nil {
+				_, err = file.WriteString(toolResultLine(id, "Exit code 137"))
+				err = errors.Join(err, file.Close())
+			}
+			if err != nil {
+				t.Errorf("append the tool_result: %v", err)
+			}
+		})
+	})
+	t.Cleanup(func() {
+		if settle.sleeps == 0 {
+			t.Error("the hook never waited for the call's result")
 		}
 	})
 }
@@ -3545,13 +3613,16 @@ func TestCallmeterStoreUnavailableLeavesAMissedLine(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			lab := newCallmeterLab(t)
 			c.refuse(lab)
-			lab.feed(hookPayload(t, c.event, nil))
-			missed, err := os.ReadFile(lab.missed)
+			payload := hookPayload(t, c.event, nil)
+			lab.feed(payload)
+			missed, err := os.ReadFile(lab.missed())
 			if err != nil {
 				t.Fatalf("read missed.log: %v", err)
 			}
-			reason := fmt.Sprintf("%s%s (pid %d)", callmeter.StoreUnavailableReason, c.class, os.Getpid())
-			want := regexp.MustCompile(`^\d+\t` + c.event + `\t` + regexp.QuoteMeta(reason) + `\t` + cmSessionA + `\n$`)
+			reason := outcome.StoreUnavailableReason + c.class
+			call, _ := payloadField(t, payload, "tool_use_id").(string)
+			want := missedPattern(c.event, reason, cmSessionA, "", call)
+			reason += fmt.Sprintf(" (pid %d)", os.Getpid())
 			if !want.Match(missed) {
 				t.Fatalf("missed.log = %q, want one line matching %s", missed, want)
 			}
@@ -3652,53 +3723,6 @@ func TestCallmeterNoRealOutputToolsStoreNullBytesReal(t *testing.T) {
 				t.Fatalf("malformed response payload faults = %d, want %d: %s", n, c.faults, lab.faultsText())
 			}
 		})
-	}
-}
-
-// TestAppendMissedNamesItsWriter copies AppendMissed's tab-separated timestamp,
-// event, reason and optional session fields; only the reason gains the pid.
-func TestAppendMissedNamesItsWriter(t *testing.T) {
-	for _, session := range []string{"", "sess_1.b-2"} {
-		for _, reason := range []string{callmeter.TerminatedReason + "SIGTERM", callmeter.TerminatedByStoreBusy, callmeter.StoreUnavailableReason + callmeter.StoreClassOpen, callmeter.PanicReason} {
-			t.Run(session+"/"+reason, func(t *testing.T) {
-				path := filepath.Join(t.TempDir(), "state", "missed.log")
-				now := time.Unix(1790000001, 0)
-				if err := AppendMissed(path, "SessionEnd", session, reason, now); err != nil {
-					t.Fatal(err)
-				}
-				got, err := os.ReadFile(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				want := fmt.Sprintf("%d\tSessionEnd\t%s (pid %d)", now.Unix(), reason, os.Getpid())
-				if session != "" {
-					want += "\t" + session
-				}
-				want += "\n"
-				if string(got) != want {
-					t.Errorf("missed line = %q, want %q", got, want)
-				}
-			})
-		}
-	}
-}
-
-// TestAppendMissedIsPrivateAndNeedsAPath: missed.log sits in the plugin log
-// directory, created 0700, the file 0600; an unresolved path is refused.
-func TestAppendMissedIsPrivateAndNeedsAPath(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "logs")
-	path := filepath.Join(dir, "missed.log")
-	if err := AppendMissed(path, "Stop", "", callmeter.PanicReason, time.Unix(1790000001, 0)); err != nil {
-		t.Fatal(err)
-	}
-	for target, want := range map[string]fs.FileMode{dir: 0o700, path: 0o600} {
-		info, err := os.Stat(target)
-		if err != nil || info.Mode().Perm() != want {
-			t.Errorf("%s mode = %v (%v), want %o", target, info, err, want)
-		}
-	}
-	if err := AppendMissed("", "Stop", "", callmeter.PanicReason, time.Unix(1790000001, 0)); err == nil {
-		t.Error(`AppendMissed("") = nil, want a refusal`)
 	}
 }
 
@@ -3890,9 +3914,8 @@ func TestCallmeterALedgerErrorIsOneFaultPerSession(t *testing.T) {
 	if n := lab.ledgerFaults(cmSessionA); n != 1 {
 		t.Errorf("ledger faults of session A after three settling hooks hitting one error = %d, want 1", n)
 	}
-	if logged, err := os.ReadFile(lab.logPath); err != nil || strings.Count(string(logged), "cost ledger:") < 3 {
-		t.Errorf("callmeter.log holds %d cost-ledger lines (read error %v), want each of the three occurrences logged",
-			strings.Count(string(logged), "cost ledger:"), err)
+	if rows := rowsOf(t, lab.logDir, "errors.jsonl", "payload-unparsable"); len(rows) != 3 {
+		t.Errorf("cost-ledger rows = %v, want each of the three occurrences logged", rows)
 	}
 
 	lab.env[paths.EnvCostLedgerDir] = notDirs[1]
@@ -3951,8 +3974,16 @@ func TestCallmeterSessionEndIngestStaysInsideItsBudget(t *testing.T) {
 	})
 
 	t.Run("a budget that runs out during the ingest", func(t *testing.T) {
-		sessionEndBudget = 600 * time.Millisecond
+		sessionEndBudget = time.Hour
 		lab, main, file := setup(t)
+		// The budget is spent when the test says, not when the clock does.
+		expired := &expirableContext{done: make(chan struct{})}
+		orig := budgetContext
+		t.Cleanup(func() { budgetContext = orig })
+		budgetContext = func(ctx context.Context, _ time.Time) (context.Context, context.CancelFunc) {
+			expired.Context = ctx
+			return expired, func() {}
+		}
 		// The ingest's write stalls in a trigger past the deadline.
 		if _, err := lab.db().DB().ExecContext(lab.ctx, "CREATE TRIGGER stall_ledger_offset AFTER UPDATE OF ledger_offset ON sessions BEGIN "+
 			"SELECT callmeter_test_stall(); END"); err != nil {
@@ -3961,20 +3992,23 @@ func TestCallmeterSessionEndIngestStaysInsideItsBudget(t *testing.T) {
 		stall := &batchStall{entered: make(chan struct{}), release: make(chan struct{})}
 		currentStall.Store(stall)
 		t.Cleanup(func() { currentStall.Store(nil) })
-		entered := make(chan bool, 1)
+		entered := make(chan struct{})
+		fed := make(chan struct{})
 		go func() {
+			defer close(stall.release)
 			select {
 			case <-stall.entered:
-				entered <- true
-				time.Sleep(sessionEndBudget + 100*time.Millisecond)
-			case <-time.After(10 * time.Second):
-				entered <- false
+				close(expired.done)
+				close(entered)
+			case <-fed:
 			}
-			close(stall.release)
 		}()
 		lab.feedAt(at, hookPayload(t, "SessionEnd", map[string]any{"transcript_path": main, "reason": "other"}))
-		if !<-entered {
-			t.Fatal("the ingest never reached its write: the SessionEnd budget was spent before it")
+		close(fed)
+		select {
+		case <-entered:
+		default:
+			t.Fatal("the ingest never reached its write")
 		}
 		if got := offset(lab); got != "<nil>" {
 			t.Errorf("ledger_offset = %s after an ingest that ran out of budget, want it unmoved", got)
@@ -3985,12 +4019,9 @@ func TestCallmeterSessionEndIngestStaysInsideItsBudget(t *testing.T) {
 		if n := lab.ledgerFaults(cmSessionA); n != 0 {
 			t.Errorf("ledger faults = %d, want none: a budget spent is logged, not a ledger error", n)
 		}
-		if logged, err := os.ReadFile(lab.logPath); err != nil || !strings.Contains(string(logged), "budget spent during the ingest") {
-			t.Errorf("callmeter.log lacks the budget expiry (read error %v)", err)
-		}
 		// Its bytes wait for the next hook: an info row, never an error.
-		assertPluginEvent(t, filepath.Dir(lab.logPath), "info.jsonl", "info", "session-end-budget-spent", "internal/hookentry/callmeter.go#ingestLedger")
-		if raw, err := os.ReadFile(filepath.Join(filepath.Dir(lab.logPath), "errors.jsonl")); err == nil {
+		assertPluginEvent(t, lab.logDir, "info.jsonl", "info", "session-end-budget-spent", "internal/hookentry/callmeter.go#ingestLedger")
+		if raw, err := os.ReadFile(filepath.Join(lab.logDir, "errors.jsonl")); err == nil {
 			t.Errorf("errors.jsonl holds rows, want none:\n%s", raw)
 		}
 
@@ -4030,15 +4061,15 @@ func TestCallmeterPluginLogRows(t *testing.T) {
 			}
 			assertPluginEvent(t, dir, "errors.jsonl", "error", "payload-unparsable", "internal/hookentry/callmeter.go#payload")
 			lab.env = env
-			lab.logPath = paths.Log(dir)
-			// A transcript Claude Code never wrote is a faults row and no
-			// plugin log row: every later hook of the session meets it again.
+			lab.logDir = dir
+			// A transcript Claude Code never wrote is a state of the chat, no
+			// fault and no plugin log row.
 			if err := os.Remove(lab.transcript(cmSessionB)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				t.Fatal(err)
 			}
 			lab.feed(lab.payloads("probe5.jsonl")[3])
-			if n := lab.count("SELECT count(*) FROM faults WHERE stage = ? AND instr(error, 'no such file') > 0", callmeter.StageTranscript); n == 0 {
-				t.Fatalf("no transcript fault for the absent transcript: %v", lab.row("SELECT stage, error FROM faults"))
+			if n := lab.count("SELECT count(*) FROM sessions WHERE transcript_state = ?", callmeter.TranscriptStateAbsent); n != 1 {
+				t.Fatalf("chats without a transcript = %d, want 1", n)
 			}
 			if raw, err := os.ReadFile(filepath.Join(dir, "warnings.jsonl")); err == nil {
 				t.Fatalf("warnings.jsonl after an absent transcript = %s, want no row", raw)
@@ -4079,7 +4110,7 @@ func assertPluginEvent(t *testing.T, dir, file, level, event, where string) {
 	}
 }
 
-// TestCallmeterEntryLogsLiveInThePluginLogDirectory: callmeter.log, the level
+// TestCallmeterEntryLogsLiveInThePluginLogDirectory: the level
 // rows and the missed.log ingest sit in the plugin log directory,
 // $PLUGIN_LOG_DIR/callmeter, else $HOME/.local/state/callmeter/logs, never
 // under CALLMETER_HOME, which places only the store.
@@ -4101,12 +4132,9 @@ func TestCallmeterEntryLogsLiveInThePluginLogDirectory(t *testing.T) {
 			if code := Callmeter(strings.NewReader("\x00\xffnot json at all"), &stderr, mapEnv(env)); code != 0 {
 				t.Fatalf("exit code = %d, want 0", code)
 			}
-			assertLogged(t, filepath.Join(dir, "callmeter.log"), callmeter.StagePayload)
 			assertPluginEvent(t, dir, "errors.jsonl", "error", "payload-unparsable", "internal/hookentry/callmeter.go#payload")
-			for _, stale := range []string{filepath.Join(lab.root, "callmeter.log"), filepath.Join(lab.root, "logs")} {
-				if _, err := os.Stat(stale); !errors.Is(err, fs.ErrNotExist) {
-					t.Errorf("%s exists (stat %v), want nothing logged under CALLMETER_HOME", stale, err)
-				}
+			if _, err := os.Stat(filepath.Join(lab.root, "logs")); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("logs under CALLMETER_HOME: stat %v, want nothing logged there", err)
 			}
 			lab.storePath = paths.Store(lab.root)
 			if n := lab.count("SELECT count(*) FROM faults WHERE stage = ?", callmeter.StageBinary); n != 1 {
@@ -4151,9 +4179,9 @@ func TestCallmeterLedgerIngestOnABusyStoreIsAWarningNotAnUnparsablePayload(t *te
 		}
 	}()
 
-	levels := filepath.Join(lab.root, "levels")
+	levels := lab.logDir
 	run := &callmeterRun{
-		ctx: lab.ctx, stderr: &bytes.Buffer{}, sink: faultlog.Sink{Log: lab.logPath, Levels: levels},
+		ctx:    lab.logged(io.Discard),
 		getenv: func(key string) string { return lab.env[key] }, now: 1790125140000, store: store,
 	}
 	run.payload.HookEventName, run.payload.SessionID = eventStop, cmSessionA
@@ -4169,7 +4197,7 @@ func TestCallmeterLedgerIngestOnABusyStoreIsAWarningNotAnUnparsablePayload(t *te
 	if err := json.Unmarshal(bytes.TrimSpace(raw), &row); err != nil {
 		t.Fatal(err)
 	}
-	want := "cost ledger: the store was busy during the ingest, its bytes wait for the next hook: callmeter store " + lab.storePath +
+	want := "the store was busy during the ingest, its bytes wait for the next hook: cost ledger: callmeter store " + lab.storePath +
 		": begin transaction: database is locked (5) (SQLITE_BUSY)"
 	if msg, _ := row["msg"].(string); msg != want {
 		t.Errorf("msg = %q, want %q", msg, want)
@@ -4217,5 +4245,51 @@ func TestCallmeterDropsAPromptTheUserPulledBackFromTheQueue(t *testing.T) {
 				t.Errorf("prompt rows in %s = %q, want %q", main, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestCallmeterAbsentTranscriptIsOneState: however many hooks meet a chat's
+// missing transcript, it is one state with their number and times, no fault
+// and no error or warning row.
+func TestCallmeterAbsentTranscriptIsOneState(t *testing.T) {
+	const at, hooks = 1790125140000, 50
+	lab := newCallmeterLab(t)
+	for i := range hooks {
+		lab.feedAt(at+int64(i)*1000, batchPayload(t, filepath.Join(lab.root, "never-written.jsonl"), fmt.Sprintf("toolu_absent_%d", i)))
+	}
+	expect(t, "chat", lab.row("SELECT * FROM sessions"), map[string]any{
+		"transcript_state": callmeter.TranscriptStateAbsent, "transcript_state_count": hooks,
+		"transcript_state_first_ts": int64(at), "transcript_state_last_ts": int64(at + (hooks-1)*1000),
+	})
+	if n := lab.count("SELECT count(*) FROM faults"); n != 0 {
+		t.Errorf("faults = %d, want 0: %s", n, lab.faultsText())
+	}
+	if got, want := lab.counts(), "hook.PostToolBatch done/without-transcript 50"; got != want {
+		t.Errorf("counts = %s, want %s", got, want)
+	}
+	for _, file := range []string{"errors.jsonl", "warnings.jsonl"} {
+		if rows := levelRows(t, lab.logDir, file); rows != nil {
+			t.Errorf("%s = %v, want no row", file, rows)
+		}
+	}
+	if rows := rowsOf(t, lab.logDir, "debug.jsonl", "hook-end"); len(rows) != hooks {
+		t.Errorf("hook-end rows = %d, want %d", len(rows), hooks)
+	}
+}
+
+// expirableContext is SessionEnd's budget context ending when done closes.
+type expirableContext struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *expirableContext) Done() <-chan struct{} { return c.done }
+
+func (c *expirableContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return c.Context.Err()
 	}
 }

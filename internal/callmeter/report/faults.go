@@ -13,7 +13,7 @@ import (
 // stages are every fault stage, always listed so a zero is visible.
 var stages = []string{
 	callmeter.StagePayload, callmeter.StageStore, callmeter.StageTranscript,
-	callmeter.StageParse, callmeter.StageBinary, callmeter.StageTerminated,
+	callmeter.StageParse, callmeter.StageBinary, callmeter.StageTerminated, callmeter.StageRecovered,
 }
 
 // Faults counts faults by stage and command parts by parse status, then lists
@@ -222,10 +222,14 @@ func refusalsOf(ctx context.Context, store *callmeter.Store, f Filter) ([]refusa
 	}
 	// The store holds one connection: transcripts are read after the scan closes.
 	var unchecked *uncheckedRefusals
+	finder := &callmeter.TranscriptFinder{}
 	for _, turn := range open {
-		turn.transcript = callmeter.ResolveTranscript(turn.transcript, turn.seatDir, turn.session)
+		transcript, findErr := finder.Resolve(turn.transcript, turn.seatDir, turn.session)
+		turn.transcript = transcript
 		kind, err := "", errors.New("no transcript path recorded for session "+turn.session)
-		if turn.transcript != "" {
+		if findErr != nil {
+			err = findErr
+		} else if turn.transcript != "" {
 			kind, err = callmeter.TranscriptAPIError(turn.transcript)
 		}
 		// A read past a bad line that still names the last good message's error

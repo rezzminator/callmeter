@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
@@ -54,9 +55,11 @@ func row(ts, level, event, msg string) string {
 }
 
 func (lab *doctorLab) run() []string {
-	env := map[string]string{"PLUGIN_LOG_DIR": filepath.Dir(lab.logs) + "/", "CALLMETER_HOME": lab.home}
+	env := map[string]string{"PLUGIN_LOG_DIR": filepath.Dir(lab.logs) + "/", "CALLMETER_HOME": lab.home,
+		"HOME": filepath.Join(filepath.Dir(lab.logs), "user")}
 	var out []string
-	for _, line := range Run(Env{Getenv: func(k string) string { return env[k] }, Now: now, Since: since, Version: "0.6.0", Root: lab.root}) {
+	for _, line := range Run(Env{Getenv: func(k string) string { return env[k] }, Now: now, Since: since, Version: "0.6.0", Root: lab.root,
+		Free: func(string) (int64, error) { return 100e9, nil }}) {
 		out = append(out, line.String())
 	}
 	return out
@@ -204,6 +207,13 @@ func TestRunPrintsEveryCheck(t *testing.T) {
 				want = append(want, r.Replace(line))
 			}
 			got := lab.run()
+			// The watch's lines follow; checks_test.go holds them.
+			for i, line := range got {
+				if strings.Contains(line, " default-logs: ") {
+					got = got[:i]
+					break
+				}
+			}
 			if strings.Join(got, "\n") != strings.Join(want, "\n") {
 				t.Errorf("lines:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
@@ -230,6 +240,19 @@ func TestCLIRefusesBadUsage(t *testing.T) {
 		code := CLI(tc.args, &stdout, &stderr, func(string) string { return "" }, now, "0.6.0")
 		if code != 2 || stdout.Len() != 0 || stderr.String() != tc.stderr {
 			t.Errorf("%s: exit %d stdout %q stderr %q, want 2, nothing, %q", tc.name, code, stdout.String(), stderr.String(), tc.stderr)
+		}
+	}
+}
+
+// Every operation's panic row reads as a callmeter bug, never a bare WARN.
+func TestEveryOperationsPanicEventFails(t *testing.T) {
+	if len(outcome.Ops) == 0 {
+		t.Fatal("outcome.Ops is empty")
+	}
+	for op := range outcome.Ops {
+		family, _, _ := strings.Cut(op, ".")
+		if got := events[family+"-panic"]; got.status != Fail || got.fix == "" {
+			t.Errorf("events[%q] = %+v, want FAIL with a fix", family+"-panic", got)
 		}
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -728,7 +727,7 @@ func TestUnfinishedCallsSkipsALandedEdit(t *testing.T) {
 // all-zero usage. The fork's sweep (SettleRequest, Overwrite) must leave the
 // parent's row as it stands, whether the copy is older than the fork's first
 // run (the UPDATE) or not (the upsert); so must a sub-agent's sweep over a
-// main-chat row. The owner's own sweep still overwrites.
+// main-chat row. The owner's own later read (more output) still overwrites.
 func TestSettleRequestLeavesAnotherOwnersRow(t *testing.T) {
 	ctx := context.Background()
 	parent := func() Request {
@@ -746,6 +745,8 @@ func TestSettleRequestLeavesAnotherOwnersRow(t *testing.T) {
 			ContextTokens: Ptr(int64(0)), OutputTokens: Ptr(int64(0)),
 		}
 	}
+	owned := zeroed("sess-a", nil)
+	owned.OutputTokens = Ptr(int64(584))
 	for _, tc := range []struct {
 		name  string
 		sweep Request
@@ -755,8 +756,8 @@ func TestSettleRequestLeavesAnotherOwnersRow(t *testing.T) {
 		{"fork older than its first run", zeroed("sess-b", nil), 200, 583},
 		{"fork at or after its first run", zeroed("sess-b", nil), 50, 583},
 		{"sub-agent over a main-chat row", zeroed("sess-a", Ptr("agent-1")), 200, 583},
-		{"owner older than its first run", zeroed("sess-a", nil), 200, 0},
-		{"owner at or after its first run", zeroed("sess-a", nil), 50, 0},
+		{"owner older than its first run", owned, 200, 584},
+		{"owner at or after its first run", owned, 50, 584},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := openTestStore(t)
@@ -773,143 +774,12 @@ func TestSettleRequestLeavesAnotherOwnersRow(t *testing.T) {
 				t.Errorf("msg_m output %v session %v agent %v, want %d sess-a <nil>",
 					got["output_tokens"], got["session_id"], got["agent_id"], tc.want)
 			}
-			if tc.want != 0 && (got["input_tokens"] != int64(2) || got["cache_read_tokens"] != int64(331235) ||
+			if tc.want == 583 && (got["input_tokens"] != int64(2) || got["cache_read_tokens"] != int64(331235) ||
 				got["cache_creation_tokens"] != int64(344)) {
 				t.Errorf("msg_m tokens %v/%v/%v, want 2/331235/344 unchanged",
 					got["input_tokens"], got["cache_read_tokens"], got["cache_creation_tokens"])
 			}
 		})
-	}
-}
-
-// TestSettleSweepLeavesTheStoreToConcurrentHooks reproduces the Stop hook's
-// request sweep over a store of many calls: one transaction settles every
-// transcript request (SettleRequest, each recounting its calls), while async
-// hooks of other chats write. Without an index on calls(request_id) each
-// recount scans calls, the sweep holds the write lock past the writers' wait,
-// and they drop their events busy.
-//
-// The writers wait BusyTimeout, the wait the hooks had when the unindexed
-// sweep cost them their events; a recorded async hook now waits longer still.
-// The hold is CPU-bound, so host load stretches both sides alike: indexed it is
-// about 0.4 s on an idle host, a twelfth of the wait, and unindexed about 40 s,
-// eight waits, so the scan fails at any load and the index passes on a host
-// slowed twelvefold.
-func TestSettleSweepLeavesTheStoreToConcurrentHooks(t *testing.T) {
-	const (
-		requests      = 800
-		callsPerReq   = 1
-		storedCalls   = 60000 // calls rows of the session, most of them no request's
-		writers       = 8
-		writerWait    = BusyTimeout
-		session       = "sess-sweep"
-		since         = int64(1000)
-		sweepSettleTS = int64(2000)
-	)
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "state", "callmeter.db")
-	store := openStoreAt(t, path)
-
-	// Seed in one transaction: storedCalls calls of the session, none pointing
-	// at a request yet; the first callsPerReq of each request's are its own.
-	seed, err := store.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatalf("begin seed: %v", err)
-	}
-	insert, err := seed.PrepareContext(ctx, "INSERT INTO calls (tool_use_id, session_id, ts, tool, source) VALUES (?, ?, ?, 'Bash', ?)")
-	if err != nil {
-		t.Fatalf("prepare seed: %v", err)
-	}
-	callIDs := make([][]string, requests)
-	for n := 0; n < storedCalls; n++ {
-		id := fmt.Sprintf("toolu_%d", n)
-		if r := n / callsPerReq; r < requests {
-			callIDs[r] = append(callIDs[r], id)
-		}
-		if _, err := insert.ExecContext(ctx, id, session, sweepSettleTS, SourceHook); err != nil {
-			t.Fatalf("seed call %s: %v", id, err)
-		}
-	}
-	if err := insert.Close(); err != nil {
-		t.Fatalf("close seed statement: %v", err)
-	}
-	if err := seed.Commit(); err != nil {
-		t.Fatalf("commit seed: %v", err)
-	}
-
-	handles := make([]*Store, writers)
-	for i := range handles {
-		handle, err := OpenDBWaiting(ctx, path, writerWait)
-		if err != nil {
-			t.Fatalf("open writer %d: %v", i, err)
-		}
-		handles[i] = handle
-	}
-
-	start := make(chan struct{})
-	waits := make([]time.Duration, writers)
-	errs := make([]error, writers)
-	var group sync.WaitGroup
-	for i := range handles {
-		group.Add(1)
-		go func() {
-			defer group.Done()
-			<-start
-			begun := time.Now()
-			errs[i] = handles[i].UpsertCall(ctx, Call{
-				ToolUseID: fmt.Sprintf("toolu_writer_%d", i),
-				SessionID: Ptr("sess-other"),
-				TS:        Ptr(sweepSettleTS),
-				Tool:      Ptr("Read"),
-				Source:    Ptr(SourceHook),
-			}, Overwrite)
-			waits[i] = time.Since(begun)
-		}()
-	}
-
-	var heldAt time.Time
-	sweepErr := store.BatchHeld(ctx, func() {
-		heldAt = time.Now()
-		close(start)
-	}, func(tx *Tx) error {
-		for r := 0; r < requests; r++ {
-			err := tx.SettleRequest(ctx, Request{
-				RequestID: fmt.Sprintf("msg_%d", r),
-				SessionID: Ptr(session),
-				Pending:   Ptr(false),
-				Source:    Ptr(SourceHook),
-				TS:        Ptr(sweepSettleTS),
-			}, callIDs[r], since)
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	hold := time.Since(heldAt)
-	group.Wait()
-	for i, handle := range handles {
-		if err := handle.Close(); err != nil {
-			t.Errorf("close writer %d: %v", i, err)
-		}
-	}
-
-	t.Logf("the sweep held the write lock %v (writers wait %v)", hold, writerWait)
-	if sweepErr != nil {
-		t.Fatalf("the sweep: %v", sweepErr)
-	}
-	for i, err := range errs {
-		t.Logf("writer %d waited %v", i, waits[i])
-		switch {
-		case err == nil:
-		case IsBusy(err):
-			t.Errorf("writer %d dropped its event, SQLITE_BUSY after %v: %v", i, waits[i], err)
-		default:
-			t.Errorf("writer %d: %v", i, err)
-		}
-	}
-	if got := row(t, store, "requests", "request_id = ?", "msg_0"); got == nil || got["calls"] != int64(callsPerReq) {
-		t.Errorf("request msg_0 = %v, want %d calls", got, callsPerReq)
 	}
 }
 
@@ -983,7 +853,7 @@ func TestPutMarksWritesTheRowsOnce(t *testing.T) {
 		"compactions": {
 			"entry_id": "4c8d0498-fbb2-45a0-b6ac-7279953c4fd7", "session_id": "sess-demo", "agent_id": nil, "ts": int64(1791113158553),
 			"trigger": "auto", "pre_tokens": int64(333677), "post_tokens": int64(18677), "cumulative_dropped_tokens": int64(315000),
-			"duration_ms": int64(72119), "seat_dir": "/tmp/demo-home/.claude",
+			"duration_ms": int64(72119), "source": nil, "seat_dir": "/tmp/demo-home/.claude",
 		},
 		"stop_hooks": {
 			"entry_id": "8b7a2d0e-b849-4d10-a191-b1cd766d87f3", "session_id": "sess-demo", "agent_id": nil, "prompt_id": marksPrompt1,
@@ -1246,6 +1116,40 @@ func fallbackIteration() Iteration {
 // overwrites a stored iteration; recovery only fills.
 func TestRequestIterationsFollowTheirRequest(t *testing.T) {
 	ctx := context.Background()
+	t.Run("an incomplete store settles the account", func(t *testing.T) {
+		store := openTestStore(t)
+		store.complete = false
+		if err := store.Batch(ctx, func(tx *Tx) error {
+			return tx.SettleRequest(ctx, Request{RequestID: "msg_1", SessionID: Ptr("sess-1"), AccountUUID: Ptr("acct-1")}, nil, 0)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := keys(t, store.DB(), "SELECT account_uuid FROM requests"); got != "acct-1" {
+			t.Errorf("account = %q, want acct-1", got)
+		}
+	})
+	t.Run("an older read never replaces a newer usage", func(t *testing.T) {
+		for _, since := range []int64{0, 20} { // the upsert, and the update of a stored request older than since
+			store := openTestStore(t)
+			for _, step := range []struct {
+				read, want int64
+			}{{8, 8}, {643, 643}, {8, 643}, {643, 643}, {644, 644}} {
+				first := count(t, store, "requests") == 0
+				if err := store.Batch(ctx, func(tx *Tx) error {
+					r := Request{RequestID: "msg_1", SessionID: Ptr("sess-1"), TS: Ptr(int64(10)), OutputTokens: Ptr(step.read)}
+					if first {
+						return tx.UpsertRequest(ctx, r, Overwrite)
+					}
+					return tx.SettleRequest(ctx, r, nil, since)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if got := keys(t, store.DB(), "SELECT output_tokens FROM requests"); got != fmt.Sprint(step.want) {
+					t.Errorf("since %d, after a read of %d: output_tokens = %s, want %d", since, step.read, got, step.want)
+				}
+			}
+		}
+	})
 	stored := fallbackIteration()
 	stored.OutputTokens, stored.Model = Ptr(int64(99)), ""
 	want := map[string]any{
@@ -1737,6 +1641,9 @@ func TestPreviousRequestLookupIsIndexed(t *testing.T) {
 		{previousRequestSQL, "requests_session_agent_ts", []any{"s", nil, 1, "r"}},
 		{requestCallsSQL, "calls_request", []any{"r"}},
 		{clearParseFaultsSQL, "faults_tool_use", []any{"toolu_1", StageParse}},
+		// The Stop hook's sweep recounts every request in one transaction: a
+		// scan of calls there holds the write lock past every writer's wait.
+		{recountCallsSQL, "calls_request", []any{"r", "r"}},
 	} {
 		plan := planDetails(queryPlan(t, store, c.query, c.args...))
 		if p := strings.Join(plan, "; "); !strings.Contains(p, c.index) || strings.Contains(p, "SCAN") {

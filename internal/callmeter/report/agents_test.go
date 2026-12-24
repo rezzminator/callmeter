@@ -40,6 +40,20 @@ func TestAgentsListsOneRowPerTurnWithAnOpenTurnDashed(t *testing.T) {
 	)
 }
 
+func TestAgentsCountsVerdictsPerType(t *testing.T) {
+	store := openStore(t)
+	seedAgentTurns(t, store)
+	exec(t, store, `INSERT INTO agents (agent_id, session_id, agent_type, stopped, verdict) VALUES
+		('a1', 's1', 'Explore', ?1, 'PASS'), ('a2', 's2', 'Explore', ?1, 'PASS'), ('a3', 's2', 'Explore', ?1, 'FAIL'),
+		('a4', 's2', 'general-purpose', ?1, 'unstated'), ('a5', 's2', 'general-purpose', ?1, NULL)`, ms(time.Hour))
+	table, err := Agents(context.Background(), store, Filter{}, chatOf)
+	if err != nil {
+		t.Fatalf("Agents: %v", err)
+	}
+	hasNote(t, table, "last word of Explore runs: PASS 2, FAIL 1")
+	hasNote(t, table, "last word of general-purpose runs: unstated 1")
+}
+
 func TestAgentsFiltersNarrowAndLimitCaps(t *testing.T) {
 	store := openStore(t)
 	seedAgentTurns(t, store)

@@ -16,22 +16,14 @@ import (
 
 // FuzzHookPayload: whatever bytes arrive on stdin, the hook exits 0, writes
 // nothing to stdout and never panics. Seeded with every captured payload line.
-// The SubagentStop settle wait is zeroed for the target's run: it tests input
-// handling, not timing, and a real settle per input would starve the engine.
+// The settle waits run on the package's step clock (TestMain), so no input
+// waits in real time.
 // Coverage minimization is switched off too: the engine hands every input that
 // found new coverage to one worker to shrink for up to -fuzzminimizetime (60 s),
 // each attempt a full hook run over a payload of up to tens of KB, and those
 // attempts are not counted as execs, so a few such inputs held at once leave
 // every worker minimizing and the run reporting 0 execs/s.
 func FuzzHookPayload(f *testing.F) {
-	settle := agentSettle
-	f.Cleanup(func() {
-		if agentSettle != settle {
-			f.Errorf("agentSettle is %v after the fuzz target, want it restored to %v", agentSettle, settle)
-		}
-	})
-	f.Cleanup(func() { agentSettle = settle })
-	agentSettle = 0
 	minimizationOff(f)
 	fixtures := []string{"verify"}
 	for _, session := range gymSessions {
@@ -65,9 +57,9 @@ func FuzzHookPayload(f *testing.F) {
 	unsettled := unsettledSubagentStop(f, probeLines, unsettledTranscript)
 	f.Add(unsettled)
 	files := callmeterFiles{
-		store:  filepath.Join(root, "callmeter.db"),
-		log:    filepath.Join(root, "callmeter.log"),
-		missed: filepath.Join(root, "missed.log"),
+		store: filepath.Join(root, "callmeter.db"),
+		logs:  root,
+		home:  root,
 	}
 	timing := clock.NewFake(time.Date(2026, 9, 23, 1, 30, 0, 0, time.UTC))
 	f.Fuzz(func(t *testing.T, payload []byte) {
@@ -77,14 +69,9 @@ func FuzzHookPayload(f *testing.F) {
 		}
 		saved := os.Stdout
 		os.Stdout = stdout
-		var stderr bytes.Buffer
-		began := time.Now()
-		code := runCallmeter(context.Background(), bytes.NewReader(payload), &stderr, files, timing,
+		code := runCallmeter(context.Background(), bytes.NewReader(payload), files, timing,
 			callmeterSeat{}, mapEnv(map[string]string{}))
 		os.Stdout = saved
-		if took := time.Since(began); bytes.Equal(payload, unsettled) && took >= settle {
-			t.Errorf("a SubagentStop with no final message took %v, want no settle wait (%v)", took, settle)
-		}
 		info, statErr := stdout.Stat()
 		if err := stdout.Close(); err != nil {
 			t.Errorf("close the stdout capture: %v", err)
@@ -93,7 +80,7 @@ func FuzzHookPayload(f *testing.F) {
 			t.Fatalf("stat the stdout capture: %v", statErr)
 		}
 		if code != 0 {
-			t.Errorf("exit code %d, want 0 for any payload; stderr %q", code, stderr.String())
+			t.Errorf("exit code %d, want 0 for any payload", code)
 		}
 		if info.Size() != 0 {
 			t.Errorf("the hook wrote %d bytes to stdout, want none", info.Size())

@@ -414,6 +414,10 @@ func TestSanitizeInputCutsURLQueryAndFragment(t *testing.T) {
 // absent when nothing was cut; a stored input sanitized again comes back the
 // same bytes.
 func TestSanitizeInputCutsCommandContent(t *testing.T) {
+	// Invented and assembled here, so no secret scanner reads one in the source.
+	key := "sk-" + strings.Repeat("Zq7x", 4) // exactly 16 characters after the prefix
+	ghKey := "gh" + "p_" + strings.Repeat("Zq7x", 5)
+	words := "invented-words-in-a-row-here"
 	cases := []struct {
 		name, command, want string
 		bytes, heredoc      int // operand_bytes and heredoc_bytes, 0 for absent
@@ -421,6 +425,19 @@ func TestSanitizeInputCutsCommandContent(t *testing.T) {
 		{"commit -m", `git commit -m "MSG-private"`, `git commit -m '[cut]'`, 13, 0},
 		{"a heredoc body and an echo to a file", "cat > f <<'EOF'\nTXT-private\nEOF\necho TXT-private >> f", "cat > f <<'EOF'\nEOF\necho '[cut]' >> f", 11, 12},
 		{"a command with no content stays as it arrived", `echo hi | grep h`, `echo hi | grep h`, 0, 0},
+		{"a key that is the command", key, `'[cut]'`, 0, 0},
+		{"a key after a space, the next line's too", "run " + key + "\n" + ghKey, "run '[cut]'\n'[cut]'", 0, 0},
+		{"a single-quoted key", "export K='" + key + "'", `export K='[cut]'`, 0, 0},
+		{"a double-quoted key", `export K="` + key + `"`, `export K='[cut]'`, 0, 0},
+		{"a key after =", "K=" + key + " run", `K='[cut]' run`, 0, 0},
+		{"a key after :", "curl -H Authorization:" + key, `curl -H Authorization:'[cut]'`, 0, 0},
+		{"a key inside a quoted header", "curl -H 'Authorization: Bearer " + key + "' x", `curl -H 'Authorization: Bearer '[cut]'' x`, 0, 0},
+		{"a key after an escaped quote", `echo "a \"` + key + `"`, `echo "a \"'[cut]'"`, 0, 0},
+		{"15 characters after the prefix", "run " + key[:len(key)-1], "run " + key[:len(key)-1], 0, 0},
+		{"a hyphenated word holding the prefix", "cat task-" + words, "cat task-" + words, 0, 0},
+		{"a GitHub token in a URL path", "curl https://host/" + "gh" + "p_" + strings.Repeat("Zq7x", 9), "curl https://host/'[cut]'", 0, 0},
+		{"a path holding the prefix", "cat /tmp/demo-proj/sk-" + words, "cat /tmp/demo-proj/sk-" + words, 0, 0},
+		{"the prefix after a dot or an underscore", "cat a.sk-" + words + " a_sk-" + words, "cat a.sk-" + words + " a_sk-" + words, 0, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -467,5 +484,11 @@ func TestSanitizeInputCutsCommandContent(t *testing.T) {
 				t.Fatalf("sanitized again:\n%s\nwant\n%s", again, got)
 			}
 		})
+	}
+	for _, field := range []string{"file_path", "pattern"} {
+		raw := `{"` + field + `":"` + key + `"}`
+		if got, err := SanitizeInput("Grep", json.RawMessage(raw)); err != nil || got != raw {
+			t.Errorf("SanitizeInput of a %s = %q, %v; want it left alone", field, got, err)
+		}
 	}
 }

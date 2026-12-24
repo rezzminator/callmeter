@@ -12,15 +12,67 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/rezzminator/callmeter/internal/clock"
+	"github.com/rezzminator/callmeter/internal/outcome"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
 // ResolveTranscript keeps an existing stored path, otherwise finding the first
 // sorted session transcript under the stored projects root, then the seat's.
 // An unfound path is returned unchanged so callers retain their read errors.
-func ResolveTranscript(stored, seatDir, sessionID string) string {
+func ResolveTranscript(stored, seatDir, sessionID string) (string, error) {
+	return resolveTranscript(stored, seatDir, sessionID, globTranscript)
+}
+
+// TranscriptFinder is ResolveTranscript for many sessions in one pass: it lists
+// each projects root once, where a search per session lists every project
+// directory again for each. It holds what the roots held at their first search.
+type TranscriptFinder struct{ roots map[string]map[string]string }
+
+// Resolve is ResolveTranscript.
+func (t *TranscriptFinder) Resolve(stored, seatDir, sessionID string) (string, error) {
+	return resolveTranscript(stored, seatDir, sessionID, t.find)
+}
+
+// find is the first sorted transcript of sessionID under root, "" for none.
+func (t *TranscriptFinder) find(root, sessionID string) (string, error) {
+	if strings.ContainsAny(sessionID, `*?[\/`) {
+		return globTranscript(root, sessionID) // a pattern, which an index cannot answer
+	}
+	index, ok := t.roots[root]
+	if !ok {
+		matches, err := filepath.Glob(filepath.Join(root, "*", "*.jsonl"))
+		if err != nil {
+			return "", err
+		}
+		index = map[string]string{}
+		for _, match := range matches {
+			if _, taken := index[filepath.Base(match)]; !taken {
+				index[filepath.Base(match)] = match
+			}
+		}
+		if t.roots == nil {
+			t.roots = map[string]map[string]string{}
+		}
+		t.roots[root] = index
+	}
+	return index[sessionID+".jsonl"], nil
+}
+
+// globTranscript is the first sorted transcript of sessionID under root.
+func globTranscript(root, sessionID string) (string, error) {
+	matches, err := filepath.Glob(filepath.Join(root, "*", sessionID+".jsonl"))
+	if err != nil || len(matches) == 0 {
+		return "", err
+	}
+	return matches[0], nil
+}
+
+func resolveTranscript(stored, seatDir, sessionID string, find func(root, sessionID string) (string, error)) (string, error) {
 	if stored != "" {
 		if _, err := os.Stat(stored); err == nil {
-			return stored
+			return stored, nil
 		}
 	}
 	var roots []string
@@ -31,12 +83,15 @@ func ResolveTranscript(stored, seatDir, sessionID string) string {
 		roots = append(roots, filepath.Join(seatDir, "projects"))
 	}
 	for _, root := range roots {
-		matches, _ := filepath.Glob(filepath.Join(root, "*", sessionID+".jsonl"))
-		if len(matches) != 0 {
-			return matches[0]
+		match, err := find(root, sessionID)
+		if err != nil {
+			return stored, fmt.Errorf("search the transcript of session %s under %s: %w", sessionID, root, err)
+		}
+		if match != "" {
+			return match, nil
 		}
 	}
-	return stored
+	return stored, nil
 }
 
 // QuietAfter is how long a session must have gone with no hook and no
@@ -71,6 +126,12 @@ type RecoverSummary struct {
 	// Parents counts agent rows given their parent Agent call or type from
 	// the sub-agent's meta file, in every session, quiet or not.
 	Parents int
+	// Unknowable counts the pending requests of chats whose transcript is gone,
+	// marked as ones whose tokens can never be known (MarkUnknowable).
+	Unknowable int
+	// Left counts the quiet chats in scope the time bound left for a later run
+	// (RecoverScope).
+	Left int
 	// Skipped holds the per-session transcript errors, each a *SkippedRead
 	// naming the session and the path; the rest of the pass went on. One
 	// transcript read more than once can be skipped more than once.
@@ -262,6 +323,12 @@ func stopReplyUnfilled(t, session string) string {
 	if session != "" {
 		scope = "r.session_id = " + session + " AND "
 	}
+	return stopReplyUnfilledAmong(t, scope)
+}
+
+// stopReplyUnfilledAmong is stopReplyUnfilled with the final replies read under
+// scope, a condition on the requests r ending in AND, or "".
+func stopReplyUnfilledAmong(t, scope string) string {
 	return fmt.Sprintf(`(%[1]s.event = '%[2]s' AND COALESCE(%[1]s.agent_id, '') = '' AND %[1]s.prompt_id IS NOT NULL
 		AND COALESCE(%[1]s.last_assistant_message_bytes, 0) > 0
 		AND (%[1]s.session_id, %[1]s.prompt_id) NOT IN (SELECT r.session_id, r.prompt_id FROM requests r WHERE %[5]s
@@ -420,6 +487,7 @@ type quietSession struct {
 	transcript string
 	seatDir    *string
 	configDir  *string
+	lostCalls  bool // the recovery's RecoverScope.LostCalls
 }
 
 // pendingRead is one chat's or sub-agent's pending requests with the requests
@@ -491,24 +559,90 @@ type requestWrite struct {
 // that could not be read in full, is never marked.
 //
 // The store holds one connection, so the candidates are read and closed before
-// any transcript is read, and each session's reads precede its one write.
+// any transcript is read, and each session's reads precede its writes: one
+// transaction, or for a long chat several (settleAhead), so no hook waits on
+// the whole of it.
 func (s *Store) RecoverQuiet(ctx context.Context, now time.Time, quiet time.Duration) (RecoverSummary, error) {
+	return s.RecoverScoped(ctx, now, quiet, RecoverScope{})
+}
+
+// RecoverScope narrows one recovery to the chats a reader needs and bounds its
+// time. The zero value is every quiet chat, however long it takes.
+type RecoverScope struct {
+	Session string    // that chat alone; "" every chat
+	Since   time.Time // chats with a hook at or after it; zero every chat
+	// Budget is how long after the first chat no further one is started, and
+	// Limit when the one in hand is cancelled; 0 is unbounded. The chats left,
+	// newest first, are counted in RecoverSummary.Left.
+	Budget, Limit time.Duration
+	// Chats is how many chats one recovery changes, 0 for all; the others are
+	// counted in RecoverSummary.Left.
+	Chats int
+	// LostCalls takes in the quiet chats that hold a request that called a tool
+	// and no call of it: every hook of the call was lost. Such a chat is read by
+	// every such recovery while its transcript holds no call either. It also
+	// pauses WritePause after each chat it changed.
+	LostCalls bool
+}
+
+// RecoverScoped is RecoverQuiet within scope.
+func (s *Store) RecoverScoped(ctx context.Context, now time.Time, quiet time.Duration, scope RecoverScope) (RecoverSummary, error) {
+	started := clock.Real.Now()
+	summary, err := s.recoverQuiet(ctx, now, quiet, scope)
+	row := pluginlog.Row{Level: "info", Event: "recover-end", Msg: "quiet chats settled from their transcripts", Where: "internal/callmeter/recover.go#RecoverQuiet",
+		Detail: pluginlog.Fields{pluginlog.FieldChats: summary.Sessions, pluginlog.FieldDurMS: clock.Real.Now().Sub(started).Milliseconds(),
+			pluginlog.FieldLeft: summary.Left, pluginlog.FieldRows: summary.Calls + summary.Requests + summary.Rebuilt + summary.TurnEnds + summary.AgentStops + summary.Parents + summary.Unknowable}}
+	if err == nil { // else the caller says it
+		pluginlog.From(ctx).Record(row)
+	}
+	return summary, err
+}
+
+func (s *Store) recoverQuiet(ctx context.Context, now time.Time, quiet time.Duration, scope RecoverScope) (RecoverSummary, error) {
 	var summary RecoverSummary
-	if err := s.fillAgentMeta(ctx, &summary); err != nil {
+	if err := s.fillAgentMeta(ctx, scope, &summary); err != nil {
 		return summary, err
 	}
 	cutoff := now.Add(-quiet)
-	candidates, err := s.quietCandidates(ctx, cutoff.UnixMilli())
+	candidates, err := s.quietCandidates(ctx, cutoff.UnixMilli(), scope)
 	if err != nil {
 		return summary, err
 	}
-	for _, session := range candidates {
+	bounded, cancel := ctx, context.CancelFunc(func() {})
+	if scope.Limit > 0 {
+		bounded, cancel = context.WithTimeout(ctx, scope.Limit)
+	}
+	defer cancel()
+	started := clock.Real.Now()
+	for i, session := range candidates {
 		if err := ctx.Err(); err != nil {
 			return summary, fmt.Errorf("callmeter store %s: recover quiet sessions: %w", s.path, err)
 		}
-		if err := s.recoverSession(ctx, session, now, cutoff, &summary); err != nil {
+		if scope.Chats > 0 && summary.Sessions >= scope.Chats {
+			summary.Left = len(candidates) - i
+			break
+		}
+		if i > 0 && scope.Budget > 0 && clock.Real.Now().Sub(started) >= scope.Budget {
+			summary.Left = len(candidates) - i
+			break
+		}
+		skipped, written := len(summary.Skipped), summary.Sessions
+		session.lostCalls = scope.LostCalls
+		err := s.recoverSession(bounded, session, now, cutoff, &summary)
+		if bounded.Err() != nil && ctx.Err() == nil {
+			// Cut at the limit: this chat is left too, and what it failed on was the cut.
+			summary.Skipped, summary.Left = summary.Skipped[:skipped], len(candidates)-i
+			break
+		}
+		if err != nil {
 			// One session's failure costs that session alone.
 			summary.Skipped = append(summary.Skipped, &SkippedRead{Session: session.id, Path: session.transcript, Stage: "recover session", Err: err})
+		}
+		// A backfill writes chat after chat: the hooks get the store between two.
+		if scope.LostCalls && summary.Sessions > written && i+1 < len(candidates) {
+			if err := pauseClock.Sleep(ctx, WritePause); err != nil {
+				return summary, fmt.Errorf("callmeter store %s: pause between two quiet sessions: %w", s.path, err)
+			}
 		}
 	}
 	return summary, nil
@@ -543,8 +677,9 @@ func subagentPaths(mainTranscript string, agentIDs []string) []string {
 // query: agent_turns has no index on session_id, so a per-session EXISTS over
 // it reads the whole table once for every session in the store, and a Stop's
 // final reply is found by one pass over requests (stopReplyUnfilled).
-func (s *Store) quietCandidates(ctx context.Context, beforeMS int64) ([]quietSession, error) {
-	rows, err := s.db.QueryContext(ctx, quietCandidatesSQL, beforeMS)
+func (s *Store) quietCandidates(ctx context.Context, beforeMS int64, scope RecoverScope) ([]quietSession, error) {
+	query, args := quietCandidatesQuery(s.complete, beforeMS, scope)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("callmeter store %s: list quiet sessions: %w", s.path, err)
 	}
@@ -570,19 +705,143 @@ func (s *Store) quietCandidates(ctx context.Context, beforeMS int64) ([]quietSes
 	return sessions, nil
 }
 
-// quietCandidatesSQL is quietCandidates' query, ?1 its beforeMS.
-var quietCandidatesSQL = `SELECT s.session_id, s.transcript_path, s.seat_dir, s.config_dir FROM sessions s
-		WHERE (COALESCE(s.transcript_path, '') <> '' OR COALESCE(s.seat_dir, '') <> '')
+// quietCandidatesQuery is quietCandidatesSQL for scope over a store whose schema
+// is complete or not, with its arguments.
+func quietCandidatesQuery(complete bool, beforeMS int64, scope RecoverScope) (string, []any) {
+	in, args := scope.chats("?2")
+	query := quietCandidatesSQL(in, scope.LostCalls)
+	if !complete { // no such column yet
+		query = strings.Replace(query, knowable, "", 1)
+	}
+	return query, append([]any{beforeMS}, args...)
+}
+
+// recoverBatch is how many rows one transaction of a chat's recovery settles
+// ahead of its last: a request is a dozen statements, up to 20 ms on a loaded
+// machine, and a recovery cut at its time limit keeps the batches committed.
+// A transaction takes no more of them once ShortWrite is up.
+const recoverBatch = 50
+
+// errLastReason rolls a batch of settleAhead back: it would leave the chat no
+// candidate.
+var errLastReason = errors.New("nothing else would have the chat read again")
+
+// settleAhead runs the steps of the quiet chat session, up to recoverBatch to
+// a transaction with after at its end, pausing WritePause between two so hooks
+// get the store, and returns the steps left for the chat's last transaction. A
+// recovery cut here is finished by a later one only while the chat is still a
+// candidate, so a batch that would end that is rolled back and halved; a step
+// that would end it alone is held for the last transaction.
+func (s *Store) settleAhead(ctx context.Context, session quietSession, cutoffMS int64, steps []func(*Tx) error, after func(*Tx) error) ([]func(*Tx) error, error) {
+	query, args := stillCandidateQuery(s.complete, cutoffMS, session)
+	var held []func(*Tx) error
+	size, refused := recoverBatch, 0 // refused: steps held in a row, recoverBatch of them ends the search
+	for len(steps) > 0 && len(steps)+len(held) > recoverBatch && refused < recoverBatch {
+		batch := steps[:min(size, len(steps))]
+		err := s.Batch(ctx, func(tx *Tx) error {
+			started := clock.Real.Now()
+			for i, step := range batch {
+				if i > 0 && clock.Real.Now().Sub(started) >= ShortWrite {
+					batch = batch[:i]
+					break
+				}
+				if err := step(tx); err != nil {
+					return err
+				}
+			}
+			if err := after(tx); err != nil {
+				return err
+			}
+			var candidate bool
+			if err := tx.tx.QueryRowContext(ctx, "SELECT EXISTS ("+query+")", args...).Scan(&candidate); err != nil {
+				return fmt.Errorf("callmeter store %s: read whether session %q is settled: %w", s.path, session.id, err)
+			}
+			if !candidate {
+				return errLastReason
+			}
+			return nil
+		})
+		if errors.Is(err, errLastReason) {
+			if len(batch) > 1 {
+				size = len(batch) / 2
+			} else {
+				held, steps = append(held, batch[0]), steps[1:]
+				refused++
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		steps = steps[len(batch):]
+		size, refused = min(size*2, recoverBatch), 0
+		if err := pauseClock.Sleep(ctx, WritePause); err != nil {
+			return nil, fmt.Errorf("callmeter store %s: pause the recovery of session %q: %w", s.path, session.id, err)
+		}
+	}
+	return append(held, steps...), nil
+}
+
+// stillCandidateQuery is quietCandidatesQuery for one session, run after each of
+// its batches: agent_turns has no session index, so its terms reach the turns
+// through the agents the session's events name.
+func stillCandidateQuery(complete bool, beforeMS int64, session quietSession) (string, []any) {
+	query, args := quietCandidatesQuery(complete, beforeMS, RecoverScope{Session: session.id, LostCalls: session.lostCalls})
+	return strings.ReplaceAll(query, "FROM agent_turns t WHERE ", `FROM agent_turns t WHERE t.agent_id IN
+		(SELECT e.agent_id FROM events e WHERE e.session_id = ?2 AND e.agent_id IS NOT NULL) AND `), args
+}
+
+// knowable is the SQL condition that the pending request r may still get its
+// tokens.
+const knowable = " AND r.unknowable IS NULL"
+
+// chats is the SQL condition that the session id column it is given names a
+// chat of the scope, with the one argument it takes as the parameter param; nil
+// and none for every chat.
+func (scope RecoverScope) chats(param string) (func(string) string, []any) {
+	switch {
+	case scope.Session != "":
+		return func(column string) string { return column + " = " + param }, []any{scope.Session}
+	case !scope.Since.IsZero():
+		return func(column string) string {
+			return column + " IN (SELECT w.session_id FROM sessions w WHERE w.last_ts >= " + param + ")"
+		}, []any{scope.Since.UnixMilli()}
+	}
+	return nil, nil
+}
+
+// quietCandidatesSQL is quietCandidates' query, ?1 its beforeMS, narrowed to
+// the chats in names (RecoverScope.chats), newest first when narrowed;
+// lostCalls is RecoverScope.LostCalls.
+func quietCandidatesSQL(in func(string) string, lostCalls bool) string {
+	only := func(column string) string {
+		if in == nil {
+			return ""
+		}
+		return in(column) + " AND "
+	}
+	lost := ""
+	if lostCalls {
+		lost = `
+			OR s.session_id IN (SELECT r.session_id FROM requests r WHERE ` + only("r.session_id") + `r.stop_reason = '` + toolUse + `' AND r.calls = 0 AND r.pending IS NOT 1)`
+	}
+	order, replies := "s.session_id", ""
+	if in != nil {
+		order, replies = "s.last_ts DESC, s.session_id", in("r.session_id")+" AND "
+	}
+	return `SELECT s.session_id, s.transcript_path, s.seat_dir, s.config_dir FROM sessions s
+		WHERE ` + only("s.session_id") + `(COALESCE(s.transcript_path, '') <> '' OR COALESCE(s.seat_dir, '') <> '')
 		AND COALESCE(s.last_ts, 0) < ?1
 		AND (EXISTS (SELECT 1 FROM calls c WHERE c.session_id = s.session_id AND ` + callOpen("c") + ` AND ` + callUnmarked("c") + `)
-			OR EXISTS (SELECT 1 FROM requests r WHERE r.session_id = s.session_id AND r.pending = 1)
-			OR s.session_id IN (SELECT t.session_id FROM agent_turns t WHERE ` + agentTurnUnfilled("t") + `)
-			OR s.session_id IN (SELECT t.session_id FROM turns t WHERE ` + stopReplyUnfilled("t", "") + `)
-			OR s.session_id IN (SELECT t.session_id FROM agent_turns t WHERE ` + agentStopUnmarked("t") + `)
+			OR EXISTS (SELECT 1 FROM requests r INDEXED BY requests_session_agent_pending WHERE r.session_id = s.session_id AND r.pending = 1` + knowable + `)
+			OR s.session_id IN (SELECT t.session_id FROM agent_turns t WHERE ` + only("t.session_id") + agentTurnUnfilled("t") + `)
+			OR s.session_id IN (SELECT t.session_id FROM turns t WHERE ` + only("t.session_id") + stopReplyUnfilledAmong("t", replies) + `)
+			OR s.session_id IN (SELECT t.session_id FROM agent_turns t WHERE ` + only("t.session_id") + agentStopUnmarked("t") + `)
 			OR ` + turnEndUnmarked("s.session_id") + `
 			OR ` + endMissing("s.session_id") + `
-			OR ` + endLost("s.session_id") + `)
-		ORDER BY s.session_id`
+			OR ` + endLost("s.session_id") + lost + `)
+		ORDER BY ` + order
+}
 
 // recoverSession reads one candidate's transcripts and writes what they settle,
 // adding to summary. A transcript read that fails is a Skipped entry and the
@@ -594,7 +853,12 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 	if session.seatDir != nil {
 		seatDir = *session.seatDir
 	}
-	session.transcript = ResolveTranscript(session.transcript, seatDir, session.id)
+	found, findErr := ResolveTranscript(session.transcript, seatDir, session.id)
+	if findErr != nil {
+		summary.Skipped = append(summary.Skipped, &SkippedRead{Session: session.id, Path: found, Err: findErr})
+		return nil
+	}
+	session.transcript = found
 	if session.transcript == "" {
 		return nil // no transcript named and none found under the seat: nothing to read
 	}
@@ -617,9 +881,12 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 		info, err := os.Stat(file)
 		if errors.Is(err, fs.ErrNotExist) {
 			if i == 0 {
-				// No transcript: its batch or stop already recorded that. The
-				// session is quiet by its hooks alone, and its end still settles.
-				return s.markEnd(ctx, session.id, summary)
+				// No transcript: the session is quiet by its hooks alone; its end
+				// still settles, and what only the transcript could tell never will.
+				if err := s.markEnd(ctx, session.id, summary); err != nil {
+					return err
+				}
+				return s.markAbsent(ctx, session.id, now, summary)
 			}
 			files, agents = append(files, file), append(agents, agentID)
 			continue
@@ -754,6 +1021,24 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 	var markReads []markWrite // the marks of each transcript read, before filtering
 	var markWrites []markWrite
 	if haveSince {
+		type fileRead struct {
+			TranscriptRead
+			err error
+		}
+		reads := eachParallel(files, func(file string) fileRead {
+			read, err := ReadTranscript(file, "")
+			return fileRead{read, err}
+		})
+		var useIDs []string
+		for _, read := range reads {
+			for _, request := range read.Requests {
+				useIDs = append(useIDs, request.ToolUseIDs...)
+			}
+		}
+		noRequest, err := s.unnamedCalls(ctx, useIDs)
+		if err != nil {
+			return err
+		}
 		for i, file := range files {
 			agentID := agents[i]
 			if agentID != "" {
@@ -763,7 +1048,7 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 				}
 				metas[agentID] = subagentMeta{agentType: agentType, parent: parent}
 			}
-			read, err := ReadTranscript(file, "")
+			read, err := reads[i].TranscriptRead, reads[i].err
 			if errors.Is(err, fs.ErrNotExist) {
 				complete = false
 				continue
@@ -813,7 +1098,8 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 				}
 				ApplyUsage(&request, read.RequestUsage)
 				built[read.MessageID] = requestWrite{request: request, ids: read.ToolUseIDs}
-				fills, err := s.requestFills(ctx, request, read.ToolUseIDs, since)
+				unnamed := slices.DeleteFunc(slices.Clone(read.ToolUseIDs), func(id string) bool { return !noRequest[id] })
+				fills, err := s.requestUnsettled(ctx, s.db, request, unnamed, since, FillEmpty)
 				if err != nil {
 					return err
 				}
@@ -899,6 +1185,81 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 		len(markCalls) == 0 && len(rebuilt) == 0 && len(parents) == 0 && len(markTurns) == 0 && len(settleStops) == 0 && len(markWrites) == 0 {
 		return nil
 	}
+	// What the transcripts settle row by row, in the order it must land: a
+	// request counts and points the calls stored before it.
+	var steps []func(*Tx) error
+	recovered := 0 // the requests a committed step stored or changed
+	for _, read := range pendingReads {
+		for _, request := range read.pending {
+			_, resolves := resolvedBy(request, read.found)
+			steps = append(steps, func(tx *Tx) error {
+				if resolves {
+					var waiting bool
+					if err := tx.tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM requests WHERE request_id = ? AND pending = 1)",
+						request.RequestID).Scan(&waiting); err != nil {
+						return fmt.Errorf("callmeter store %s: read pending request %q: %w", s.path, request.RequestID, err)
+					}
+					if waiting {
+						tx.OnCommit(func() { recovered++ })
+					}
+				}
+				return tx.ResolvePendingFrom(ctx, []PendingRequest{request}, read.found, SourceTranscript)
+			})
+		}
+	}
+	for _, call := range rebuilt {
+		steps = append(steps, func(tx *Tx) error {
+			if err := tx.UpsertCall(ctx, call, FillEmpty); err != nil {
+				return err
+			}
+			lost := Fault{Op: "hook.PostToolUse", SessionID: session.id, ToolUseID: call.ToolUseID}
+			if call.AgentID != nil {
+				lost.AgentID = *call.AgentID
+			}
+			if call.TS != nil {
+				lost.TS = *call.TS
+			}
+			// Counted in this batch: its request may be stored already and
+			// written no more.
+			if call.RequestID != nil {
+				if err := tx.RecountRequest(ctx, *call.RequestID); err != nil {
+					return err
+				}
+			}
+			return tx.addRecovered(ctx, lost, now)
+		})
+	}
+	for _, call := range settled {
+		steps = append(steps, func(tx *Tx) error { return tx.UpsertCall(ctx, call, FillEmpty) })
+	}
+	for _, write := range writes {
+		steps = append(steps, func(tx *Tx) error {
+			mainRequest = mainRequest || write.request.AgentID == nil
+			// Read under the lock: a hook may have stored it since it was read.
+			changes := slices.ContainsFunc(rebuilt, func(c Call) bool {
+				return c.RequestID != nil && *c.RequestID == write.request.RequestID
+			})
+			if !changes {
+				var err error
+				if changes, err = s.requestUnsettled(ctx, tx.tx, write.request, write.ids, since, FillEmpty); err != nil {
+					return err
+				}
+			}
+			if changes {
+				tx.OnCommit(func() { recovered++ })
+			}
+			return tx.RecoverRequest(ctx, write.request, write.ids, since)
+		})
+	}
+	refreshModel := func(tx *Tx) error {
+		if !mainRequest {
+			return nil
+		}
+		return tx.RefreshSessionModel(ctx, session.id)
+	}
+	if steps, err = s.settleAhead(ctx, session, cutoff.UnixMilli(), steps, refreshModel); err != nil {
+		return err
+	}
 	rebuiltEnd, marked, lost, unfillable, agentStops := false, false, false, 0, 0
 	err = s.Batch(ctx, func(tx *Tx) error {
 		// A write first, so the reads below run under the lock: a deferred
@@ -907,31 +1268,13 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 		if _, err := tx.tx.ExecContext(ctx, `UPDATE sessions SET session_id = session_id WHERE session_id = ?`, session.id); err != nil {
 			return fmt.Errorf("callmeter store %s: lock session %q: %w", s.path, session.id, err)
 		}
-		for _, read := range pendingReads {
-			if err := tx.ResolvePendingFrom(ctx, read.pending, read.found, SourceTranscript); err != nil {
+		for _, step := range steps {
+			if err := step(tx); err != nil {
 				return err
 			}
 		}
-		for _, call := range rebuilt {
-			if err := tx.UpsertCall(ctx, call, FillEmpty); err != nil {
-				return err
-			}
-		}
-		for _, call := range settled {
-			if err := tx.UpsertCall(ctx, call, FillEmpty); err != nil {
-				return err
-			}
-		}
-		for _, write := range writes {
-			if err := tx.RecoverRequest(ctx, write.request, write.ids, since); err != nil {
-				return err
-			}
-			mainRequest = mainRequest || write.request.AgentID == nil
-		}
-		if mainRequest {
-			if err := tx.RefreshSessionModel(ctx, session.id); err != nil {
-				return err
-			}
+		if err := refreshModel(tx); err != nil {
+			return err
 		}
 		for _, write := range markWrites {
 			if err := tx.PutMarks(ctx, session.id, write.agentID, seatDir, now.UnixMilli(), write.marks); err != nil {
@@ -951,6 +1294,9 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 			}
 			if inserted {
 				agentStops++
+				if err := tx.addRecovered(ctx, Fault{Op: "hook." + EventSubagentStop, SessionID: session.id, AgentID: stop.AgentID, TS: stop.TS}, now); err != nil {
+					return err
+				}
 			}
 		}
 		if end.Event != "" {
@@ -959,6 +1305,11 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 				ErrorType: presentString(end.ErrorType), SeatDir: session.seatDir})
 			if err != nil {
 				return err
+			}
+			if rebuiltEnd {
+				if err := tx.addRecovered(ctx, Fault{Op: "hook." + end.Event, SessionID: session.id, TS: end.TS}, now); err != nil {
+					return err
+				}
 			}
 		}
 		var err error
@@ -992,7 +1343,7 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 	if err != nil {
 		return err
 	}
-	if resolvedCount == 0 && len(settled) == 0 && len(writes) == 0 && !rebuiltEnd && !marked && !lost && unfillable == 0 &&
+	if recovered == 0 && len(settled) == 0 && !rebuiltEnd && !marked && !lost && unfillable == 0 &&
 		len(rebuilt) == 0 && len(parents) == 0 && agentStops == 0 && len(markWrites) == 0 {
 		return nil
 	}
@@ -1011,8 +1362,67 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 	summary.Sessions++
 	summary.Unfillable += unfillable
 	summary.Calls += len(settled)
-	summary.Requests += resolvedCount + len(writes)
+	summary.Requests += recovered
 	return nil
+}
+
+// recoveredFault is the error of a loss recovery found in a transcript and
+// filled in from it.
+const recoveredFault = "its hook left nothing; rebuilt from the transcript"
+
+// addRecovered counts a hook run a transcript shows and no hook left a trace
+// of, lost has its op, ids and time (now when the transcript gave none):
+// nothing when a fault says already how that very run ended.
+func (t *Tx) addRecovered(ctx context.Context, lost Fault, now time.Time) error {
+	if !t.complete {
+		return nil
+	}
+	if lost.TS == 0 {
+		lost.TS = now.UnixMilli()
+	}
+	query, args := "SELECT EXISTS (SELECT 1 FROM faults WHERE tool_use_id = ? AND outcome IS NOT NULL)", []any{lost.ToolUseID}
+	if lost.ToolUseID == "" {
+		// A line of missed.log is stamped in whole seconds, before the end it lost.
+		query = "SELECT EXISTS (SELECT 1 FROM faults WHERE session_id = ? AND op = ? AND agent_id IS ? AND outcome IS NOT NULL AND ts >= ?)"
+		args = []any{lost.SessionID, lost.Op, nullString(lost.AgentID), lost.TS - time.Second.Milliseconds()}
+	}
+	var told bool
+	if err := t.tx.QueryRowContext(ctx, query, args...).Scan(&told); err != nil {
+		return fmt.Errorf("callmeter store %s: look for the lost %s of session %q: %w", t.path, lost.Op, lost.SessionID, err)
+	}
+	if told {
+		return nil
+	}
+	lost.Stage, lost.Error, lost.Outcome, lost.Cause = StageRecovered, recoveredFault, outcome.Lost, outcome.Recovered
+	_, err := t.addMissedLine(ctx, missedLine{fault: lost})
+	return err
+}
+
+// markAbsent records that the quiet chat sessionID has no transcript and marks
+// its pending requests unknowable; a chat it already said so of is left alone.
+func (s *Store) markAbsent(ctx context.Context, sessionID string, now time.Time, summary *RecoverSummary) error {
+	if !s.complete {
+		return nil
+	}
+	var known, pending bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sessions WHERE session_id = ?1 AND transcript_state = ?2),
+		EXISTS (SELECT 1 FROM requests r WHERE r.session_id = ?1 AND r.pending = 1`+knowable+`)`,
+		sessionID, TranscriptStateAbsent).Scan(&known, &pending); err != nil {
+		return fmt.Errorf("callmeter store %s: read the transcript state of session %q: %w", s.path, sessionID, err)
+	}
+	if known && !pending {
+		return nil
+	}
+	return s.Batch(ctx, func(tx *Tx) error {
+		if !known {
+			if err := tx.ObserveTranscript(ctx, sessionID, TranscriptStateAbsent, now.UnixMilli()); err != nil {
+				return err
+			}
+		}
+		n, err := tx.MarkUnknowable(ctx, sessionID, true)
+		tx.OnCommit(func() { summary.Unknowable += int(n) })
+		return err
+	})
 }
 
 // markWrite is the marks one transcript holds that the store lacks, with the
@@ -1055,11 +1465,13 @@ func (s *Store) marksToWrite(ctx context.Context, sessionID string, since int64,
 				return nil, fmt.Errorf("callmeter store %s: read session cost of %q: %w", s.path, sessionID, err)
 			}
 			c := marks.Cost
+			// PutMarks keeps a stored cost of a longer wall time over this one.
+			kept := wall.Valid && c.WallMS != nil && *c.WallMS < wall.Int64
 			same := err == nil &&
 				cost.Valid == (c.CostUSD != nil) && (c.CostUSD == nil || cost.Float64 == *c.CostUSD) &&
 				wall.Valid == (c.WallMS != nil) && (c.WallMS == nil || wall.Int64 == *c.WallMS) &&
 				api.Valid == (c.APIMS != nil) && (c.APIMS == nil || api.Int64 == *c.APIMS)
-			if same {
+			if same || kept {
 				marks.Cost = nil
 			}
 		} else {
@@ -1276,25 +1688,29 @@ func knownTS(ts int64) *int64 {
 // for their sessions to go quiet; the session's transcript is found as
 // recoverSession finds it (ResolveTranscript). A meta file that cannot be
 // read, other than one not written yet, is a Skipped entry.
-func (s *Store) fillAgentMeta(ctx context.Context, summary *RecoverSummary) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.agent_id, s.session_id, COALESCE(s.transcript_path, ''), s.seat_dir
+func (s *Store) fillAgentMeta(ctx context.Context, scope RecoverScope, summary *RecoverSummary) error {
+	narrow := ""
+	in, args := scope.chats("?1")
+	if in != nil {
+		narrow = " AND " + in("s.session_id")
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT a.agent_id, s.session_id, COALESCE(s.transcript_path, ''), s.seat_dir, a.parent_tool_use_id IS NULL, a.agent_type IS NULL
 		FROM agents a JOIN sessions s ON s.session_id = a.session_id
 		WHERE (a.parent_tool_use_id IS NULL OR a.agent_type IS NULL)
-		AND (COALESCE(s.transcript_path, '') <> '' OR COALESCE(s.seat_dir, '') <> '')
-		ORDER BY a.agent_id`)
+		AND (COALESCE(s.transcript_path, '') <> '' OR COALESCE(s.seat_dir, '') <> '')`+narrow+`
+		ORDER BY a.agent_id`, args...)
 	if err != nil {
 		return fmt.Errorf("callmeter store %s: list agents missing meta: %w", s.path, err)
 	}
-	var candidates []struct {
+	type unlinked struct {
 		id, sessionID, transcript string
 		seat                      sql.NullString
+		noParent, noType          bool
 	}
+	var candidates []unlinked
 	for rows.Next() {
-		var candidate struct {
-			id, sessionID, transcript string
-			seat                      sql.NullString
-		}
-		if err := rows.Scan(&candidate.id, &candidate.sessionID, &candidate.transcript, &candidate.seat); err != nil {
+		var candidate unlinked
+		if err := rows.Scan(&candidate.id, &candidate.sessionID, &candidate.transcript, &candidate.seat, &candidate.noParent, &candidate.noType); err != nil {
 			return errors.Join(fmt.Errorf("callmeter store %s: scan an agent missing meta: %w", s.path, err), rows.Close())
 		}
 		candidates = append(candidates, candidate)
@@ -1304,7 +1720,13 @@ func (s *Store) fillAgentMeta(ctx context.Context, summary *RecoverSummary) erro
 	}
 	var fills []Agent
 	for _, candidate := range candidates {
-		transcript := ResolveTranscript(candidate.transcript, candidate.seat.String, candidate.sessionID)
+		transcript, findErr := ResolveTranscript(candidate.transcript, candidate.seat.String, candidate.sessionID)
+		if findErr != nil {
+			pluginlog.From(ctx).Failed(pluginlog.Row{Level: "warning", Event: "transcript-search-failed", Where: "internal/callmeter/recover.go#fillAgentMeta"}, findErr, nil)
+			summary.Skipped = append(summary.Skipped, &SkippedRead{Session: candidate.sessionID,
+				Path: candidate.transcript, Stage: "find transcript", Err: findErr})
+			continue
+		}
 		if transcript == "" {
 			continue // no transcript named and none found under the seat
 		}
@@ -1313,21 +1735,12 @@ func (s *Store) fillAgentMeta(ctx context.Context, summary *RecoverSummary) erro
 			summary.Skipped = append(summary.Skipped, &SkippedRead{Session: candidate.sessionID,
 				Path: SubagentTranscriptPath(transcript, candidate.id), Stage: "read sub-agent metadata", Err: err})
 		}
-		if err != nil || (parent == "" && agentType == "") {
-			continue
+		if fill, ok := metaFill(candidate.id, candidate.noParent, candidate.noType, parent, agentType); err == nil && ok {
+			fills = append(fills, fill)
 		}
-		fills = append(fills, Agent{AgentID: candidate.id, ParentToolUseID: presentString(parent), AgentType: presentString(agentType)})
 	}
-	if len(fills) == 0 {
-		return nil
-	}
-	if err := s.Batch(ctx, func(tx *Tx) error {
-		for _, fill := range fills {
-			if err := tx.UpsertAgent(ctx, fill, FillEmpty); err != nil {
-				return err
-			}
-		}
-		return nil
+	if _, _, err := WriteBatches(ctx, s.spacedBatch(), fills, func(tx *Tx, fill Agent) (int64, int64, error) {
+		return 1, 0, tx.UpsertAgent(ctx, fill, FillEmpty)
 	}); err != nil {
 		return err
 	}
@@ -1335,22 +1748,30 @@ func (s *Store) fillAgentMeta(ctx context.Context, summary *RecoverSummary) erro
 	return nil
 }
 
+// metaFill is what an agent's meta file adds to its row; false when it names
+// nothing the row lacks, which would be written again at every pass.
+func metaFill(id string, noParent, noType bool, parent, agentType string) (Agent, bool) {
+	fill := Agent{AgentID: id, ParentToolUseID: presentString(parent), AgentType: presentString(agentType)}
+	return fill, noParent && parent != "" || noType && agentType != ""
+}
+
 // agentParents is the fill of each agent row of the session that has no parent
 // Agent call or no type, from its meta file (metas), the way the Agent call's
 // own PostToolUse would have set them.
 func (s *Store) agentParents(ctx context.Context, sessionID string, metas map[string]subagentMeta) ([]Agent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT agent_id FROM agents WHERE session_id = ?1 AND (parent_tool_use_id IS NULL OR agent_type IS NULL) ORDER BY agent_id`, sessionID)
+	rows, err := s.db.QueryContext(ctx, `SELECT agent_id, parent_tool_use_id IS NULL, agent_type IS NULL FROM agents WHERE session_id = ?1 AND (parent_tool_use_id IS NULL OR agent_type IS NULL) ORDER BY agent_id`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("callmeter store %s: list the unlinked agents of session %q: %w", s.path, sessionID, err)
 	}
 	var agents []Agent
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var noParent, noType bool
+		if err := rows.Scan(&id, &noParent, &noType); err != nil {
 			return nil, errors.Join(fmt.Errorf("callmeter store %s: scan an unlinked agent of session %q: %w", s.path, sessionID, err), rows.Close())
 		}
-		if meta := metas[id]; meta.parent != "" || meta.agentType != "" {
-			agents = append(agents, Agent{AgentID: id, ParentToolUseID: presentString(meta.parent), AgentType: presentString(meta.agentType)})
+		if fill, ok := metaFill(id, noParent, noType, metas[id].parent, metas[id].agentType); ok {
+			agents = append(agents, fill)
 		}
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
@@ -1596,41 +2017,77 @@ func (s *Store) lostTurnEnd(ctx context.Context, sessionID, transcript string, s
 	return end, true, nil
 }
 
-// requestFills reports whether RecoverRequest of r would change the store: the
-// row is absent and not older than since, or of an unknown time the window
-// cannot judge (so it would be written), a column r
-// provides is NULL in the stored row, an iteration r carries has no
-// request_iterations row (on a store that has the table), or a call of
-// toolUseIDs names no request.
-// It reads outside the write transaction, so a fully settled request costs the
-// report no write at all.
-func (s *Store) requestFills(ctx context.Context, r Request, toolUseIDs []string, since int64) (bool, error) {
-	columns := r.columns()
-	names := make([]string, len(columns))
-	values := make([]any, len(columns))
-	targets := make([]any, len(columns))
-	for i, c := range columns {
-		names[i] = c.name
-		targets[i] = &values[i]
+// RequestUnsettled reports whether Tx.SettleRequest of r would change the
+// store, read outside the write transaction: a Stop sweeps every request of its
+// transcript, nearly all of them settled by the Stop before.
+func (s *Store) RequestUnsettled(ctx context.Context, r Request, toolUseIDs []string, since int64) (bool, error) {
+	return s.requestUnsettled(ctx, s.db, r, toolUseIDs, since, Overwrite)
+}
+
+// rowQuerier is the database or a transaction of it.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// requestUnsettled reports whether settleRequest of r in mode would change the
+// store: the row is absent and not older than since, or of an unknown time the
+// window cannot judge (so it would be written); or r's session and agent own
+// the row (ownedBy) and a column r provides is NULL in it, or differs where
+// mode overwrites it, an iteration r carries has no request_iterations row (on
+// a store that has the table) or, in Overwrite, another one, or a call of
+// toolUseIDs names no request. In Overwrite, the sweep's mode, so do a count of
+// calls that is not the calls' own and a 'ledger' row waiting to be adopted
+// (adoptLedgerRow).
+// It reads through q: outside the write transaction, so a fully settled request
+// costs no write at all, or inside a recovery's batch.
+func (s *Store) requestUnsettled(ctx context.Context, q rowQuerier, r Request, toolUseIDs []string, since int64, mode Mode) (bool, error) {
+	var differs []string
+	var args []any
+	for _, c := range r.settleColumns(s.complete) {
+		merge := mode
+		if c.mode != nil {
+			merge = *c.mode
+		}
+		if merge == FillEmpty {
+			differs = append(differs, c.name+" IS NULL")
+			continue
+		}
+		differs = append(differs, c.name+" IS NOT ?")
+		args = append(args, c.value)
 	}
-	err := s.db.QueryRowContext(ctx,
-		"SELECT "+strings.Join(names, ", ")+" FROM requests WHERE request_id = ?", r.RequestID).Scan(targets...)
+	if mode == Overwrite {
+		differs = append(differs, "calls IS NOT (SELECT COUNT(*) FROM calls WHERE request_id = requests.request_id)")
+		if s.complete && r.APIRequestID != nil {
+			differs = append(differs, `(cost_source IS NOT ? AND EXISTS (SELECT 1 FROM requests twin
+				WHERE twin.request_id = ? AND twin.source = ? AND twin.request_id != requests.request_id))`)
+			args = append(args, SourceLedger, *r.APIRequestID, SourceLedger)
+		}
+	}
+	args = append(args, r.SessionID, r.AgentID, r.RequestID)
+	var unsettled, owned bool
+	err := q.QueryRowContext(ctx,
+		"SELECT "+strings.Join(differs, " OR ")+", "+ownedBy("requests.")+" FROM requests WHERE request_id = ?", args...).Scan(&unsettled, &owned)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r.TS == nil || *r.TS >= since, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("callmeter store %s: read stored request %q: %w", s.path, r.RequestID, err)
 	}
-	for _, value := range values {
-		if value == nil {
-			return true, nil
-		}
+	if unsettled || !owned {
+		return owned, nil
 	}
 	if s.complete {
+		same := "request_id = ? AND seq = ?"
+		if mode == Overwrite {
+			same += " AND " + strings.Join(iterationColumns, " IS ? AND ") + " IS ?"
+		}
 		for _, it := range r.Iterations {
+			key := []any{r.RequestID, it.Seq}
+			if mode == Overwrite {
+				key = append(key, it.values()...)
+			}
 			var stored int
-			if err := s.db.QueryRowContext(ctx,
-				"SELECT COUNT(*) FROM request_iterations WHERE request_id = ? AND seq = ?", r.RequestID, it.Seq).Scan(&stored); err != nil {
+			if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM request_iterations WHERE "+same, key...).Scan(&stored); err != nil {
 				return false, fmt.Errorf("callmeter store %s: read iteration %d of request %q: %w", s.path, it.Seq, r.RequestID, err)
 			}
 			if stored == 0 {
@@ -1640,7 +2097,7 @@ func (s *Store) requestFills(ctx context.Context, r Request, toolUseIDs []string
 	}
 	for _, id := range toolUseIDs {
 		var unnamed int
-		if err := s.db.QueryRowContext(ctx,
+		if err := q.QueryRowContext(ctx,
 			"SELECT COUNT(*) FROM calls WHERE tool_use_id = ? AND request_id IS NULL", id).Scan(&unnamed); err != nil {
 			return false, fmt.Errorf("callmeter store %s: read request of call %q: %w", s.path, id, err)
 		}
@@ -1649,4 +2106,17 @@ func (s *Store) requestFills(ctx context.Context, r Request, toolUseIDs []string
 		}
 	}
 	return false, nil
+}
+
+// unnamedCalls is which of the calls ids name no request.
+func (s *Store) unnamedCalls(ctx context.Context, ids []string) (map[string]bool, error) {
+	unnamed := map[string]bool{}
+	err := s.eachOf(ctx, "find the calls with no request", "SELECT tool_use_id FROM calls WHERE request_id IS NULL AND tool_use_id IN (%s)",
+		nil, ids, func(scan func(...any) error) error {
+			var id string
+			err := scan(&id)
+			unnamed[id] = true
+			return err
+		})
+	return unnamed, err
 }

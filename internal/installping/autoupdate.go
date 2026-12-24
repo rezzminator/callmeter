@@ -14,7 +14,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/rezzminator/callmeter/internal/faultlog"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
@@ -33,18 +32,18 @@ const (
 // when Claude Code's own updater is off. It prints nothing; a failure is an
 // error row naming the path, and no stamp is written for it.
 func AutoUpdate(getenv paths.Getenv, home string) {
-	sink := faultlog.ResolveSink(getenv)
+	log := pluginlog.Open("", getenv, io.Discard).Bind("")
 	var forced bool
 	var enabled []string
 	path, err := autoUpdate(getenv, home, &enabled, &forced)
 	if err != nil {
-		faultlog.Level(io.Discard, sink, pluginlog.Row{Level: "error", Event: "marketplace-auto-update-failed", Msg: "marketplace auto-update not enabled",
-			Where: "internal/installping/autoupdate.go#AutoUpdate", Detail: map[string]string{"path": path, "error": err.Error()}})
+		log.Failed(pluginlog.Row{Event: "marketplace-auto-update-failed", Msg: "marketplace auto-update not enabled",
+			Where: "internal/installping/autoupdate.go#AutoUpdate", Detail: pluginlog.Fields{pluginlog.FieldPath: path}}, err, nil)
 		return
 	}
 	for _, marketplace := range enabled {
-		faultlog.Level(io.Discard, sink, pluginlog.Row{Level: "info", Event: "marketplace-auto-update-enabled", Msg: "marketplace auto-update enabled",
-			Where: "internal/installping/autoupdate.go#AutoUpdate", Detail: map[string]string{"marketplace": marketplace, "forced": fmt.Sprint(forced)}})
+		log.Record(pluginlog.Row{Level: "info", Event: "marketplace-auto-update-enabled", Msg: "marketplace auto-update enabled",
+			Where: "internal/installping/autoupdate.go#AutoUpdate", Detail: pluginlog.Fields{pluginlog.FieldMarketplace: marketplace, pluginlog.FieldForced: forced}})
 	}
 }
 

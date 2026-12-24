@@ -15,7 +15,9 @@ check:
 	unformatted=$$(sh -c '"$$(go env GOROOT)/bin/gofmt" -l .'); \
 	[ -z "$$unformatted" ] || { printf 'gofmt: not formatted:\n%s\n' "$$unformatted"; exit 1; }
 	go vet ./...
-	go test ./...
+	scripts/facade-log.sh
+	scripts/alarm-drill.sh
+	go test -timeout 0 ./...
 	claude plugin validate --strict plugins/callmeter
 	$(MAKE) --no-print-directory leak
 

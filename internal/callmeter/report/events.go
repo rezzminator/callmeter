@@ -46,6 +46,19 @@ func Events(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf
 	if t.Notes, err = topicNotes(ctx, store, f, n, false); err != nil {
 		return nil, err
 	}
+	if !store.SchemaComplete() {
+		t.Notes = append(t.Notes, notGained("compactions table"))
+	} else {
+		compacted, compactedArgs := f.scoped(scope{ts: "c.ts", session: "c.session_id"})
+		recorded, inferred, err := countCompactions(ctx, store, compacted, compactedArgs)
+		if err != nil {
+			return nil, err
+		}
+		if recorded+inferred > 0 {
+			t.Notes = append(t.Notes, fmt.Sprintf(
+				"compactions: %d recorded, %d inferred from a context that fell by half", recorded, inferred))
+		}
+	}
 	// A SessionEnd of a session that never started is counted under its reason
 	// above like any other; the note says how many of them end such a session.
 	var beforeStart int64

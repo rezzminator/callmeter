@@ -80,6 +80,21 @@ func TestResultOutcome(t *testing.T) {
 	}
 }
 
+// A spawn's refusal is one or two sentences; a sub-agent's own answer that
+// quotes it is a result.
+func TestCallOutcomeTellsARefusalFromAnAnswerQuotingIt(t *testing.T) {
+	const refusal = "New agents cannot be started"
+	for _, c := range []struct {
+		bytes  int
+		failed bool
+	}{{agentLimitBytes, true}, {agentLimitBytes + 1, false}} {
+		text := refusal + strings.Repeat(".", c.bytes-len(refusal))
+		if _, failed := CallOutcome("Agent", text); failed != c.failed {
+			t.Errorf("CallOutcome of %d bytes: failed = %v, want %v", c.bytes, failed, c.failed)
+		}
+	}
+}
+
 // resultLine is a transcript's user entry carrying one tool_result, in the
 // shape a live session wrote it (toolUseResult as the string a failure has).
 func resultLine(t *testing.T, id, content string, isError bool) string {

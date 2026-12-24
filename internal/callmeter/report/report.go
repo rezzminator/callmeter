@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
+	"github.com/rezzminator/callmeter/internal/selfcheck"
 )
 
 // DefaultLimit is the rows per table when Filter.Limit is not positive.
@@ -44,6 +45,10 @@ type Filter struct {
 	OwnSeat string
 	// CostView is the cost topic's view: "chat" (the default), "agent" or "call".
 	CostView string
+	// Op narrows the recording topic to one operation.
+	Op string
+	// WeeklyLimit is the weekly-limit topic's gathered input; nil for every other.
+	WeeklyLimit *WeeklyLimitInput
 	// Ledger is what the cost ledger ingest found; nil when none was read.
 	Ledger *callmeter.LedgerSummary
 }
@@ -105,16 +110,27 @@ func PruneExpired(ctx context.Context, store *callmeter.Store, now time.Time) (r
 
 // Table is one topic's answer.
 type Table struct {
-	Title  string // the heading: topic, filters, window
+	Looked string  // what was looked at and what it misses (Look), the first line; "" outside a report
+	Facts  *Looked // Looked as fields, in --json; nil when it could not look
+	Title  string  // the heading: topic, filters, window; "" when it could not look
 	Header []string
 	Rows   [][]string
 	Notes  []string // one line per named gap
 	Empty  string   // the body line when Rows is empty; "" is EmptyLine
+	Detail any      // the numbers behind the rows, in --json alone; nil for none
 }
 
 // Render writes the heading, the fixed-width rows (or EmptyLine) and the
 // note lines.
 func (t *Table) Render(w io.Writer) error {
+	if t.Looked != "" {
+		if _, err := fmt.Fprintln(w, t.Looked); err != nil {
+			return fmt.Errorf("callmeter report: write what was looked at: %w", err)
+		}
+	}
+	if t.Title == "" {
+		return t.renderNotes(w)
+	}
 	if _, err := fmt.Fprintln(w, t.Title); err != nil {
 		return fmt.Errorf("callmeter report: write heading: %w", err)
 	}
@@ -138,6 +154,10 @@ func (t *Table) Render(w io.Writer) error {
 			return fmt.Errorf("callmeter report: flush table: %w", err)
 		}
 	}
+	return t.renderNotes(w)
+}
+
+func (t *Table) renderNotes(w io.Writer) error {
 	for _, note := range t.Notes {
 		if _, err := fmt.Fprintln(w, "note: "+note); err != nil {
 			return fmt.Errorf("callmeter report: write note: %w", err)
@@ -150,10 +170,13 @@ func (t *Table) Render(w io.Writer) error {
 type jsonTable struct {
 	Topic   string     `json:"topic"`
 	Store   string     `json:"store"`
+	Looked  string     `json:"looked_at,omitempty"`
+	Facts   *Looked    `json:"looked,omitempty"`
 	Title   string     `json:"title"`
 	Columns []string   `json:"columns"`
 	Rows    [][]string `json:"rows"`
 	Notes   []string   `json:"notes"`
+	Detail  any        `json:"detail,omitempty"`
 }
 
 // RenderJSON writes the table as the one --json object: the topic, `store`
@@ -162,8 +185,8 @@ type jsonTable struct {
 // window is `"rows": []`, never null.
 func (t *Table) RenderJSON(w io.Writer, topic string) error {
 	out := jsonTable{
-		Topic: topic, Store: "present", Title: t.Title,
-		Columns: nonNil(t.Header), Rows: t.Rows, Notes: nonNil(t.Notes),
+		Topic: topic, Store: "present", Looked: t.Looked, Facts: t.Facts, Title: t.Title,
+		Columns: nonNil(t.Header), Rows: t.Rows, Notes: nonNil(t.Notes), Detail: t.Detail,
 	}
 	if out.Rows == nil {
 		out.Rows = [][]string{}
@@ -282,14 +305,15 @@ func (f Filter) scoped(s scope) (string, []any) {
 
 // inapplicable lists, per topic, the flags the topic has no column for.
 var inapplicable = map[string][]string{
-	"faults":   {"project", "agent-type"},
-	"sessions": {"agent-type"},
-	"coverage": {"project", "agent-type"},
+	"faults":    {"project", "agent-type"},
+	"recording": {"project", "agent-type"},
+	"sessions":  {"agent-type"},
+	"coverage":  {"project", "agent-type"},
 	// the six topics over the transcript metrics carry no agent type
 	"compactions": {"agent-type"}, "cost": {"agent-type"}, "hooks": {"agent-type"},
 	"turns": {"agent-type"}, "resumes": {"agent-type"}, "waiting": {"agent-type"},
 	// a meter is an account's, whatever chat or project read it
-	"meter": {"project", "agent-type", "session"},
+	"meter": {"project", "agent-type", "session"}, "weekly-limit": {"project", "agent-type", "session"},
 }
 
 // InapplicableNotes names every flag set on the command line that topic
@@ -299,6 +323,9 @@ func InapplicableNotes(topic string, f Filter) []string {
 	var notes []string
 	if topic != "cost" && f.CostView != "" {
 		notes = append(notes, fmt.Sprintf("--view does not apply to %s", topic))
+	}
+	if topic != "recording" && f.Op != "" {
+		notes = append(notes, fmt.Sprintf("--op does not apply to %s", topic))
 	}
 	for _, flag := range inapplicable[topic] {
 		if (flag == "project" && f.Project != "") || (flag == "agent-type" && f.AgentType != "") ||
@@ -528,17 +555,25 @@ var eventSinceRequest = `EXISTS (SELECT 1 FROM events e WHERE e.session_id = r.s
 	callmeter.SessionEventIs("e.event", "?") + ` AND e.ts >= r.ts)`
 
 // pendingNotes names the requests whose context size is not yet read, each
-// by why: its transcript faulted, its session ended before the transcript held
-// it, or its session has not ended (still live, or killed before its Stop).
+// by why: its chat ended and keeps no transcript (unknowable: never read), it
+// keeps none so far, its transcript faulted, its session ended before the
+// transcript held it, or its session has not ended (still live, or killed
+// before its Stop).
 func pendingNotes(ctx context.Context, store *callmeter.Store, f Filter) ([]string, error) {
 	var notes []string
 	reqWhere, reqArgs := requestFilter(f)
-	args := append([]any{callmeter.StageTranscript, callmeter.PendingPrefix, callmeter.EventSessionEnd}, reqArgs...)
+	args := append([]any{callmeter.TranscriptStateAbsent, callmeter.StageTranscript,
+		callmeter.PendingPrefix, callmeter.PendingPrefix, callmeter.PendingPrefix, callmeter.StageTranscript,
+		callmeter.EventSessionEnd}, reqArgs...)
 	err := query(ctx, store, "pending requests",
 		`SELECT CASE
-			WHEN EXISTS (SELECT 1 FROM faults ft WHERE ft.stage = ? AND (
-				ft.tool_use_id IN (SELECT c.tool_use_id FROM calls c WHERE c.request_id = r.request_id)
-				OR ? || ft.tool_use_id = r.request_id))
+			WHEN r.unknowable = 1 THEN ''
+			WHEN EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = r.session_id AND s.transcript_state = ?)
+				THEN 'its chat has no transcript so far'
+			WHEN EXISTS (SELECT 1 FROM calls c JOIN faults ft ON ft.tool_use_id = c.tool_use_id
+					WHERE c.request_id = r.request_id AND ft.stage = ?)
+				OR EXISTS (SELECT 1 FROM faults ft WHERE ft.tool_use_id = substr(r.request_id, length(?) + 1)
+					AND substr(r.request_id, 1, length(?)) = ? AND ft.stage = ?)
 				THEN 'its transcript could not be read'
 			WHEN `+eventSinceRequest+`
 				THEN 'its session ended before the transcript held it'
@@ -553,8 +588,11 @@ func pendingNotes(ctx context.Context, store *callmeter.Store, f Filter) ([]stri
 			if err := row.Scan(&reason, &n); err != nil {
 				return err
 			}
-			notes = append(notes,
-				fmt.Sprintf("%d requests still pending (%s): context size unknown, not counted", n, reason))
+			note := fmt.Sprintf("%d requests still pending (%s): context size unknown, not counted", n, reason)
+			if reason == "" {
+				note = fmt.Sprintf("%d requests unknowable (their chat kept no transcript): context size unknown for good, not counted", n)
+			}
+			notes = append(notes, note)
 			return nil
 		})
 	if err != nil {
@@ -588,7 +626,7 @@ const batchOnlyCall = "(c.bytes_delivered IS NOT NULL AND c.failed IS NULL AND c
 // gapNotes names every gap the window holds: calls not recorded, events the
 // binary never delivered, requests still pending, calls with no delivered size,
 // calls PostToolBatch alone recorded, snippets unparsed per status and Bash
-// calls never parsed.
+// calls never parsed, calls with no ts.
 func gapNotes(ctx context.Context, store *callmeter.Store, f Filter) ([]string, error) {
 	notes, err := recordingNotes(ctx, store, f)
 	if err != nil {
@@ -680,7 +718,7 @@ func gapNotes(ctx context.Context, store *callmeter.Store, f Filter) ([]string, 
 		return nil, err
 	}
 	err = query(ctx, store, "unparsed snippets",
-		`SELECT p.parse_status, COUNT(*) FROM command_parts p JOIN calls c ON c.tool_use_id = p.tool_use_id
+		`SELECT p.parse_status, COUNT(*) FROM calls c CROSS JOIN command_parts p ON c.tool_use_id = p.tool_use_id
 		WHERE COALESCE(p.parse_status, '') != ? AND `+where+` GROUP BY p.parse_status ORDER BY p.parse_status`,
 		append([]any{statusOK}, args...),
 		func(r rowSource) error {
@@ -736,14 +774,17 @@ func requestFilter(f Filter) (string, []any) { return faultFilter(f, "r") }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
-// OlderRulesNotes is the note every topic ends with while the store holds
-// calls written under older privacy rules (Store.UnredactedCalls, over the
-// whole store, not the window): their count and the command that rewrites
-// them, never their text. None when every call is in the current form.
-func OlderRulesNotes(ctx context.Context, store *callmeter.Store) ([]string, error) {
-	n, err := store.UnredactedCalls(ctx)
-	if err != nil || n == 0 {
+// OlderRulesNotes is the note every topic ends with while the last privacy
+// check (`callmeter redact --check`, under home) found values that must not be
+// stored or logged: its age, their count and the commands that clear them,
+// never their text. None when it found none or has not run yet: doctor names
+// that.
+func OlderRulesNotes(home string, now time.Time) ([]string, error) {
+	var result selfcheck.Redact
+	found, err := selfcheck.Read(selfcheck.RedactPath(home), &result)
+	if err != nil || !found || result.Found <= 0 {
 		return nil, err
 	}
-	return []string{fmt.Sprintf("%d calls hold text stored under older privacy rules; run `callmeter redact` to scrub them", n)}, nil
+	return []string{fmt.Sprintf("the last privacy check (%s ago) found %d values that must not be stored or logged; "+
+		"run `callmeter redact`, then `callmeter redact --check`", age(now, result.TS), result.Found)}, nil
 }

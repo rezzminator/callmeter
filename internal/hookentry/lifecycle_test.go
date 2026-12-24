@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -487,10 +488,10 @@ func TestLifecycleSubagentStopReplacesARebuiltStop(t *testing.T) {
 // written: its events and turns rows land, no agent, no fault, no wait.
 func TestLifecycleCompactionStop(t *testing.T) {
 	lab := newCallmeterLab(t)
-	began := time.Now()
+	settle := stepSettle(t, nil)
 	lab.feed(lifecyclePayloads(t, "x")["SubagentStop"])
-	if took := time.Since(began); took >= agentSettle {
-		t.Errorf("compaction stop took %v, want no settle wait (%v)", took, agentSettle)
+	if settle.sleeps != 0 {
+		t.Errorf("compaction stop waited %d times (%v), want no settle wait", settle.sleeps, settle.slept)
 	}
 	for query, want := range map[string]int{
 		"SELECT count(*) FROM events WHERE event = 'SubagentStop'": 1,
@@ -840,10 +841,10 @@ func TestLifecycleSessionEnd(t *testing.T) {
 	if err := os.MkdirAll(unreadable, 0o755); err != nil {
 		t.Fatalf("create a directory where the transcript is: %v", err)
 	}
-	began := time.Now()
+	settle := stepSettle(t, nil)
 	lab.feed(hookPayload(t, "SessionEnd", map[string]any{"reason": "other", "transcript_path": unreadable}))
-	if took := time.Since(began); took >= agentSettle {
-		t.Errorf("SessionEnd took %v, want no settle wait", took)
+	if settle.sleeps != 0 {
+		t.Errorf("SessionEnd waited %d times (%v), want no settle wait", settle.sleeps, settle.slept)
 	}
 	expect(t, "event", lab.event("SessionEnd"), map[string]any{"reason": "other"})
 	expect(t, "session", lab.row("SELECT * FROM sessions"), map[string]any{"end_reason": "other"})
@@ -1001,10 +1002,14 @@ func TestLifecycleRewokenAgentIsTwoOccurrences(t *testing.T) {
 // storeRows is every row of every table, root-relative and sorted.
 func (lab *callmeterLab) storeRows() []string {
 	lab.t.Helper()
-	rows := strings.Split(strings.ReplaceAll(lab.storeText(), lab.root, "{root}"), "\n")
+	rows := slices.DeleteFunc(strings.Split(strings.ReplaceAll(lab.storeText(), lab.root, "{root}"), "\n"),
+		func(row string) bool { return runCountRow.MatchString(row) })
 	sort.Strings(rows)
 	return rows
 }
+
+// runCountRow is a run_counts row, which says how long a run took.
+var runCountRow = regexp.MustCompile(`^\d+ hook\.`)
 
 // TestLifecyclePermutedArrival: async hooks land in any order; a session's
 // payloads, each at its own fixed ts, leave the same rows in every order.
@@ -1118,6 +1123,10 @@ func TestLifecycleSessions(t *testing.T) {
 		lab.feed(hookPayload(t, "SessionStart", map[string]any{"source": "startup"}))
 		row := lab.row("SELECT * FROM sessions")
 		expect(t, "session", row, map[string]any{"tz_name": nil})
+		want := "zone unreadable: load the time zone TZ names: unknown time zone Not/AZone"
+		if rows := rowsOf(t, lab.logDir, "warnings.jsonl", "zone-unreadable"); len(rows) != 1 || rows[0]["msg"] != want {
+			t.Errorf("zone-unreadable rows = %v, want one with msg %q", rows, want)
+		}
 		if row["tz_offset_minutes"] == "<nil>" {
 			t.Errorf("tz_offset_minutes is NULL, want the local offset")
 		}
@@ -1138,7 +1147,7 @@ func TestLifecycleSessions(t *testing.T) {
 func TestLifecycleMissedIngest(t *testing.T) {
 	t.Run("ingested", func(t *testing.T) {
 		lab := newCallmeterLab(t)
-		missed := lab.files().missed
+		missed := lab.missed()
 		if err := os.MkdirAll(filepath.Dir(missed), 0o755); err != nil {
 			t.Fatalf("create state dir: %v", err)
 		}
@@ -1155,7 +1164,7 @@ func TestLifecycleMissedIngest(t *testing.T) {
 		lab := newCallmeterLab(t)
 		blocker := filepath.Join(lab.root, "blocker")
 		lab.write(blocker, []byte("a file where missed.log's directory should be"))
-		lab.missed = filepath.Join(blocker, "missed.log")
+		lab.logDir = blocker
 		lab.feed(hookPayload(t, "SessionStart", map[string]any{"source": "startup"}))
 		if n := lab.count("SELECT count(*) FROM faults WHERE stage = ?", callmeter.StageStore); n != 1 {
 			t.Errorf("store faults = %d, want 1", n)
@@ -1312,4 +1321,119 @@ func TestLifecycleEventNameWithoutSessionIsSized(t *testing.T) {
 			t.Errorf("a column of the store holds the free text %q", privacySentinel)
 		}
 	}
+}
+
+func TestCallmeterStoresTheVerdictWordAlone(t *testing.T) {
+	for name, c := range map[string]struct{ message, want any }{
+		"first line":        {"**PASS**\n\ninvented private detail", "PASS"},
+		"last line":         {"invented private detail\n\nVERDICT: REJECTED - invented\n", "REJECTED"},
+		"result prefix":     {"RESULT: DONE", "DONE"},
+		"heading":           {"## Verdict: APPROVED.", "APPROVED"},
+		"no listed word":    {"invented private detail", "unstated"},
+		"word inside one":   {"PASSING everything", "unstated"},
+		"lower case":        {"done with it", "unstated"},
+		"no message":        {dropKey, nil},
+		"an empty message":  {"", nil},
+		"only blank lines":  {"\n  \n", nil},
+		"a middle line out": {"invented\nFAIL\ninvented", "unstated"},
+	} {
+		lab := newCallmeterLab(t)
+		lab.feed(hookPayload(t, "SubagentStop", map[string]any{
+			"agent_id": "a-verdict", "agent_type": "general-purpose", "last_assistant_message": c.message,
+			"agent_transcript_path": filepath.Join(lab.root, "absent.jsonl"),
+		}))
+		want := c.want
+		if want == nil {
+			want = "<nil>"
+		}
+		expect(t, name, lab.row("SELECT * FROM agents WHERE agent_id = 'a-verdict'"), map[string]any{"verdict": want})
+		if strings.Contains(lab.storeText(), "invented private detail") {
+			t.Errorf("%s: the store holds the message text", name)
+		}
+	}
+}
+
+func TestCallmeterSessionStartSaysWhetherTheChatIsAttended(t *testing.T) {
+	for entrypoint, want := range map[string]any{
+		"cli": 1, "claude-vscode": 1, "claude-desktop": 1, "sdk-cli": 0, "sdk-ts": 0, "sdk-py": 0,
+		"claude-code-github-action": 0, "mcp": 0, "invented": "<nil>", "": "<nil>",
+	} {
+		lab := newCallmeterLab(t)
+		lab.env["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
+		lab.feed(hookPayload(t, "SessionStart", map[string]any{"source": "startup"}))
+		expect(t, "entrypoint "+entrypoint, lab.row("SELECT * FROM sessions"), map[string]any{"attended": want})
+	}
+}
+
+func TestCallmeterTurnCarriesItsPromptsOrigin(t *testing.T) {
+	for name, c := range map[string]struct {
+		entrypoint, prompt, want string
+	}{
+		"typed":                {"cli", "invented words", "person"},
+		"pasted markup":        {"cli", "<div>invented</div>", "<nil>"},
+		"task notification":    {"cli", "<task-notification>x</task-notification>", "task"},
+		"agent message":        {"cli", "<agent-message from=\"x\">y</agent-message>", "task"},
+		"slash command":        {"cli", "/compact now", "command"},
+		"expanded command":     {"cli", "<command-message>x</command-message>\n<command-name>/x</command-name>", "command"},
+		"a path, no command":   {"cli", "/tmp/demo-proj/a.txt is broken", "person"},
+		"headless":             {"sdk-cli", "invented words", "script"},
+		"headless task":        {"sdk-cli", "<task-notification>x</task-notification>", "task"},
+		"attendance not known": {"", "invented words", "<nil>"},
+	} {
+		lab := newCallmeterLab(t)
+		lab.env["CLAUDE_CODE_ENTRYPOINT"] = c.entrypoint
+		lab.feed(hookPayload(t, "SessionStart", map[string]any{"source": "startup"}))
+		submit := hookPayload(t, "UserPromptSubmit", map[string]any{"prompt": c.prompt, "prompt_id": "p-1"})
+		stop := hookPayload(t, "Stop", map[string]any{"prompt_id": "p-1", "transcript_path": filepath.Join(lab.root, "absent.jsonl")})
+		lab.feed(submit, stop)
+		expect(t, name+": prompt", lab.event("UserPromptSubmit"), map[string]any{"origin": c.want})
+		expect(t, name+": turn", lab.row("SELECT * FROM turns"), map[string]any{"origin": c.want})
+	}
+}
+
+func TestCallmeterSessionEndStopsTheRunsStillOpen(t *testing.T) {
+	lab := newCallmeterLab(t)
+	start := lab.clock.Now().UnixMilli()
+	absent := filepath.Join(lab.root, "absent.jsonl")
+	agent := map[string]any{"agent_id": "a-open", "agent_type": "general-purpose"}
+	lab.feedAt(start, hookPayload(t, "SubagentStart", agent))
+	lab.feedAt(start+1000, toolPayload(t, "PostToolUse", "toolu_open", "Read", map[string]any{"file_path": "/tmp/demo-proj/a"},
+		map[string]any{"agent_id": "a-open", "agent_type": "general-purpose", "duration_ms": 0}))
+	lab.feedAt(start+9000, hookPayload(t, "SessionEnd", map[string]any{"reason": "other", "transcript_path": absent}))
+	row := "SELECT * FROM agents WHERE agent_id = 'a-open'"
+	expect(t, "ended chat", lab.row(row), map[string]any{"stopped": start + 1000, "stop_source": "chat_end"})
+	lab.feedAt(start+12000, hookPayload(t, "SubagentStop", map[string]any{"agent_id": "a-open", "agent_transcript_path": absent}))
+	expect(t, "its own stop", lab.row(row), map[string]any{"stopped": start + 12000, "stop_source": "<nil>"})
+}
+
+func TestCallmeterParsesAShellCommandAsItWritesIt(t *testing.T) {
+	lab := newCallmeterLab(t)
+	lab.feed(toolPayload(t, "PostToolUse", "toolu_parse", "Bash", map[string]any{"command": "echo a && ls /tmp"},
+		map[string]any{"tool_response": map[string]any{"stdout": "a\n"}}))
+	if n := lab.count("SELECT count(*) FROM command_parts WHERE tool_use_id = 'toolu_parse'"); n != 2 {
+		t.Errorf("command_parts = %d, want 2", n)
+	}
+}
+
+func TestCallmeterStopInfersAnUnrecordedCompaction(t *testing.T) {
+	lab := newCallmeterLab(t)
+	transcript := filepath.Join(lab.root, "main.jsonl")
+	usage := func(input string) string {
+		return `{"input_tokens":` + input + `,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}`
+	}
+	second := func(entry, at string) string { return strings.Replace(entry, "01:00:00.000Z", at, 1) }
+	lab.write(transcript, []byte(requestEntry("msg_big", "toolu_big", "m", "tool_use", usage("200000"))+
+		second(requestEntry("msg_half", "toolu_half", "m", "tool_use", usage("100000")), "01:01:00.000Z")))
+	before := lab.clock.Now().UnixMilli() - 2*time.Hour.Milliseconds()
+	lab.feedAt(before, hookPayload(t, "SessionStart", map[string]any{"source": "startup"}))
+	// The SessionEnd settles the requests and infers nothing, which leaves the
+	// resumed chat's Stop no request to write.
+	lab.feedAt(before+1000, hookPayload(t, "SessionEnd", map[string]any{"reason": "other", "transcript_path": transcript}))
+	if requests, inferred := lab.count("SELECT count(*) FROM requests"), lab.count("SELECT count(*) FROM compactions"); requests != 2 || inferred != 0 {
+		t.Errorf("after SessionEnd: %d requests and %d compactions, want 2 and 0", requests, inferred)
+	}
+	lab.feed(hookPayload(t, "Stop", map[string]any{"transcript_path": transcript}))
+	expect(t, "compaction", lab.row("SELECT * FROM compactions"), map[string]any{
+		"entry_id": "inferred:msg_half", "source": "inferred", "session_id": cmSessionA, "pre_tokens": 200000, "post_tokens": 100000,
+	})
 }

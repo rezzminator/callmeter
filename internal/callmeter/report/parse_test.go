@@ -96,8 +96,7 @@ func TestEnsureParsedCrashBetweenPartsAndFaultLeavesTheFault(t *testing.T) {
 }
 
 func TestEnsureParsedInterleavedReportsKeepOneFault(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	store := openStore(t)
 	seed(t, store, bash("b1", "s", "", ms(time.Hour), workDir(t), `python3 -c "def ("`, 10))
 	const reports = 32
@@ -114,9 +113,9 @@ func TestEnsureParsedInterleavedReportsKeepOneFault(t *testing.T) {
 	for range reports {
 		select {
 		case <-arrived:
-		case <-ctx.Done():
+		case err := <-errs:
 			close(release)
-			t.Fatal("reports did not all reach the Python scan")
+			t.Fatalf("a report returned (%v) before all reached the Python scan", err)
 		}
 	}
 	close(release)
@@ -127,6 +126,42 @@ func TestEnsureParsedInterleavedReportsKeepOneFault(t *testing.T) {
 	}
 	if n := parseFaults(t, store); n != 1 {
 		t.Errorf("parse faults of b1 = %d, want 1 for its one error part", n)
+	}
+}
+
+// A grouped parse, a backfill's, ends its write once ShortWrite is up and still
+// writes every call once.
+func TestParseOldEndsAGroupedWriteByItsTime(t *testing.T) {
+	saved := callmeter.ShortWrite
+	t.Cleanup(func() { callmeter.ShortWrite = saved })
+	for _, tc := range []struct {
+		name   string
+		limit  time.Duration
+		writes int
+	}{
+		{"in time", time.Hour, 1},
+		{"no time", 0, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			callmeter.ShortWrite = tc.limit
+			store := openStore(t)
+			for i, id := range []string{"b1", "b2", "b3"} {
+				seed(t, store, bash(id, "s", "", ms(time.Hour)+int64(i), workDir(t), "echo a", 10))
+			}
+			writes := 0
+			got, left, err := ParseOld(t.Context(), store, "", 0,
+				func(ctx context.Context, fn func(*callmeter.Tx) error) error {
+					writes++
+					return store.Batch(ctx, fn)
+				})
+			if err != nil || left != 0 || got != (ParseSummary{Parsed: 3}) || writes != tc.writes {
+				t.Errorf("ParseOld = %+v, %d left, %v in %d writes, want 3 parsed in %d", got, left, err, writes, tc.writes)
+			}
+			var calls int
+			if err := store.DB().QueryRow("SELECT COUNT(DISTINCT tool_use_id) FROM command_parts").Scan(&calls); err != nil || calls != 3 {
+				t.Errorf("calls with parts = %d, %v, want 3", calls, err)
+			}
+		})
 	}
 }
 
@@ -145,6 +180,39 @@ func TestEnsureParsedSkipsANonStringCommand(t *testing.T) {
 				t.Fatalf("summary = %+v, want one skipped input", got)
 			}
 		})
+	}
+}
+
+// A redact, or a second start write, can land between the parse and the write.
+func TestEnsureParsedLeavesACallChangedWhileItWasParsed(t *testing.T) {
+	ctx := t.Context()
+	store := openStore(t)
+	seed(t, store, bash("b1", "s", "", ms(time.Hour), workDir(t), `python3 -c "def ("`, 10))
+	arrived, release, done := make(chan struct{}, 1), make(chan struct{}), make(chan error, 1)
+	var got ParseSummary
+	go func() {
+		var err error
+		got, err = EnsureParsed(ctx, store, "", rejectingPython{arrived: arrived, release: release})
+		done <- err
+	}()
+	select {
+	case <-arrived:
+	case err := <-done:
+		t.Fatalf("returned (%v) before the Python scan", err)
+	}
+	if _, err := store.DB().Exec(`UPDATE calls SET input = '{"command":"echo removed"}' WHERE tool_use_id = 'b1'`); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var parts int
+	if err := store.DB().QueryRow("SELECT COUNT(*) FROM command_parts WHERE tool_use_id = 'b1'").Scan(&parts); err != nil {
+		t.Fatal(err)
+	}
+	if parts != 0 || got.Parsed != 0 || parseFaults(t, store) != 0 {
+		t.Errorf("parts %d, parsed %d, parse faults %d, want none of the old input", parts, got.Parsed, parseFaults(t, store))
 	}
 }
 

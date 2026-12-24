@@ -318,6 +318,41 @@ func TestCoverageNamesWhyEachTranscriptIsUnrecorded(t *testing.T) {
 	}
 }
 
+// TestCoverageAChatWhoseFileAloneChangedDidNotRun: a transcript modified in the
+// window is a chat that ran there only when its own latest entry is in it.
+func TestCoverageAChatWhoseFileAloneChangedDidNotRun(t *testing.T) {
+	const hook = "/opt/demo/libexec/callmeter hook"
+	at := func(s string) string {
+		return `{"type":"user","timestamp":"` + s + `","message":{"timestamp":"2026-09-23T11:00:00Z"}}`
+	}
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  string
+	}{
+		{"its latest entry just before the window", []string{at("2026-09-21T10:00:00Z"), at("2026-09-22T11:59:59.999Z")}, "before-window"},
+		{"its latest entry at the window's start", []string{at("2026-09-21T10:00:00Z"), at("2026-09-22T12:00:00Z")}, "no-hook"},
+		{"entries out of order", []string{at("2026-09-23T10:00:00Z"), at("2026-09-21T10:00:00Z")}, "no-hook"},
+		{"an untimed and a misdated entry last", []string{at("2026-09-21T10:00:00Z"), `{"type":"mode","mode":"normal"}`, at("yesterday")}, "before-window"},
+		{"callmeter's hook ran before the window", []string{at("2026-09-21T10:00:00Z"), stopSummary("2026-09-21T10:01:00Z", hook)}, "before-window"},
+		{"callmeter's hook ran, then the chat ran on", []string{stopSummary("2026-09-21T10:01:00Z", hook), at("2026-09-23T10:00:00Z")}, "hook-ran"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seat := t.TempDir()
+			transcriptLines(t, seat, "-w-p", "s-one.jsonl", time.Hour, tc.lines...)
+			store := openStore(t)
+			seedSession(t, store, callmeter.Session{SessionID: "s-stored", TS: ms(5 * 24 * time.Hour)})
+			table, err := Coverage(context.Background(), store, Filter{Since: testNow.Add(-24 * time.Hour), OwnSeat: seat}, chatOf)
+			if err != nil {
+				t.Fatalf("Coverage: %v", err)
+			}
+			if len(table.Rows) != 1 || table.Rows[0][6] != tc.want {
+				t.Errorf("rows = %v, want one %s", rowsOf(table), tc.want)
+			}
+		})
+	}
+}
+
 // TestCoverageUnreadableTranscriptIsAClassAndANote: a transcript that cannot be
 // opened is the unreadable class with a note naming it, never another class.
 func TestCoverageUnreadableTranscriptIsAClassAndANote(t *testing.T) {

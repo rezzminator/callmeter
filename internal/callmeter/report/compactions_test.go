@@ -22,6 +22,8 @@ func TestCompactionsListsNewestFirstWithFreedAndTheWindowNote(t *testing.T) {
 			cumulative_dropped_tokens, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			c.id, c.session, ms(c.age), c.trigger, c.pre, c.post, c.dropped, c.duration)
 	}
+	exec(t, store, `INSERT INTO compactions (entry_id, session_id, ts, pre_tokens, post_tokens, source)
+		VALUES ('inferred:q', 's1', ?, 90000, 30000, 'inferred')`, ms(6*time.Hour))
 	table, err := Compactions(context.Background(), store, Filter{}, chatOf)
 	if err != nil {
 		t.Fatalf("Compactions: %v", err)
@@ -31,9 +33,11 @@ func TestCompactionsListsNewestFirstWithFreedAndTheWindowNote(t *testing.T) {
 		"chat-s1|2026-09-23 11:00|manual|100000|15000|85000|215000|12.0",
 		"chat-s1|2026-09-23 09:00|auto|150000|20000|130000|130000|42.5",
 		"chat-s2|2026-09-23 07:00|auto|90000|-|-|-|-",
+		"chat-s1|2026-09-23 06:00|inferred|90000|30000|60000|-|-",
 	)
-	if len(table.Notes) != 1 ||
-		table.Notes[0] != "3 compactions (2 auto, 1 manual), 215000 tokens freed, 54.5 s spent compacting" {
+	if len(table.Notes) != 2 ||
+		table.Notes[0] != "3 compactions (2 auto, 1 manual), 215000 tokens freed, 54.5 s spent compacting" ||
+		table.Notes[1] != "1 more inferred from a context that fell by half with no compaction recorded: not in the counts above" {
 		t.Errorf("notes = %q, want the window total", table.Notes)
 	}
 	table, err = Compactions(context.Background(), store, Filter{Session: "s2", Limit: 1}, chatOf)

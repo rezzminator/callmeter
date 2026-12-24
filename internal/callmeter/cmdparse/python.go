@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rezzminator/callmeter/internal/clock"
 	"github.com/rezzminator/callmeter/internal/runner"
 )
 
@@ -70,7 +71,7 @@ func (p Python3) timeout() time.Duration {
 	if p.Timeout > 0 {
 		return p.Timeout
 	}
-	return DefaultPythonTimeout
+	return clock.Bound(DefaultPythonTimeout)
 }
 
 // Resolve returns the interpreter path, or an error wrapping ErrNoPython.

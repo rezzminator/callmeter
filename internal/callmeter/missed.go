@@ -3,6 +3,7 @@ package callmeter
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,8 @@ import (
 	modernsqlite "modernc.org/sqlite"
 
 	"github.com/rezzminator/callmeter/internal/clock"
+	"github.com/rezzminator/callmeter/internal/outcome"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
 // ingestInfix names the file IngestMissed claims: {missed.log}.ingest-{pid}.
@@ -35,16 +38,18 @@ const DoneGrace = 2 * time.Second
 // unparsedLimit is how many bytes of a malformed missed.log line its fault keeps.
 const unparsedLimit = 200
 
-// IngestMissed turns the wrapper's missed.log into `binary` faults, and the
-// lines the binary wrote itself (a reason opening TerminatedReason or
-// StoreUnavailableReason, or PanicReason) into `terminated` faults, and
-// returns how many it wrote. Each line is
-// `{unix seconds}\t{event}\t{reason}`, optionally followed by
-// `\t{session_id}`; the writer's pid sits at the reason's end as ` (pid N)`.
-// It becomes a fault stamped seconds × 1000 whose error is
-// `{event}: {reason}` and whose session is that session_id;
-// a line that does not parse becomes a fault `unparsed missed.log line: …` of
-// its first 200 bytes stamped at its file's last write, never a dropped line.
+// IngestMissed turns missed.log into rows, and returns how many faults it
+// wrote. A line (outcome.ParseLine) is a run whose store could not be reached:
+// it is counted in run_counts by its verdict (outcome.Verdict), and one that
+// lost something is a fault too, `binary` for a wrapper's line and `terminated`
+// for one the binary wrote itself (missedStage), stamped at the line's time,
+// its error `{event}: {reason}`, its ids the line's. A line that does not parse
+// becomes a fault `unparsed missed.log line: …` of its first 200 bytes stamped
+// at its file's last write, never a dropped line.
+//
+// What missed.count holds beyond the lines read is a loss whose line was never
+// written (a full disk): counted as outcome.UnknownHook, failed, cause unnamed,
+// one fault each (settleMissed).
 //
 // The file is renamed to {path}.ingest-{pid} first, so the wrapper's next
 // append starts a new missed.log, and every older {path}.ingest-* a crashed
@@ -92,8 +97,8 @@ func (s *Store) IngestMissedHeld(ctx context.Context, path string, hold func() (
 	}
 	now := clock.Real.Now()
 	var taken []takenClaim
-	var faults []Fault // from files a dead run may already have ingested
-	var fresh []Fault  // from own: never ingested
+	var lines []missedLine // from files a dead run may already have ingested
+	var fresh []missedLine // from own: never ingested
 	var locks []*os.File
 	// lockErr names each file that could not be read: it stays for a later
 	// run, and every other file is ingested all the same.
@@ -119,7 +124,7 @@ func (s *Store) IngestMissedHeld(ctx context.Context, path string, hold func() (
 		if file == own {
 			fresh = append(fresh, parseMissed(data, info.ModTime().UnixMilli())...)
 		} else {
-			faults = append(faults, parseMissed(data, info.ModTime().UnixMilli())...)
+			lines = append(lines, parseMissed(data, info.ModTime().UnixMilli())...)
 		}
 	}
 	for _, file := range dones {
@@ -140,34 +145,49 @@ func (s *Store) IngestMissedHeld(ctx context.Context, path string, hold func() (
 		}
 		taken = append(taken, takenClaim{file: file, done: true})
 		if read := doneRead(path, file); read < len(data) {
-			faults = append(faults, parseMissed(data[read:], info.ModTime().UnixMilli())...)
+			lines = append(lines, parseMissed(data[read:], info.ModTime().UnixMilli())...)
 		}
 	}
-	if len(taken) == 0 {
+	count, err := s.readMissedCount(ctx, filepath.Dir(path), now)
+	if err != nil {
+		lockErr = errors.Join(lockErr, err)
+	}
+	if len(taken) == 0 && count.owed() == 0 {
 		return 0, lockErr
 	}
 	release := func() {}
 	defer func() { release() }()
 	if err := s.Batch(ctx, func(tx *Tx) error {
 		// The other files first: their check counts only rows stored before this ingest.
-		written, err := tx.addMissedFaults(ctx, faults)
+		fresh, err := tx.unstoredLines(ctx, lines, fresh)
 		if err != nil {
 			return err
 		}
-		for _, fault := range fresh {
-			if err := tx.AddFault(ctx, fault); err != nil {
+		n = 0
+		for _, line := range fresh {
+			faults, err := tx.addMissedLine(ctx, line)
+			if err != nil {
 				return err
 			}
-			written++
+			n += faults
+			if line.raised {
+				count.lines++
+			}
 		}
-		n = written
+		unnamed, err := tx.settleMissed(ctx, count)
+		if err != nil {
+			return err
+		}
+		n += unnamed
 		if hold != nil {
 			release = hold()
 		}
 		return nil
 	}); err != nil {
-		return 0, errors.Join(lockErr, fmt.Errorf("callmeter store %s: ingest %d missed.log faults: %w", s.path, len(faults)+len(fresh), err))
+		return 0, errors.Join(lockErr, fmt.Errorf("callmeter store %s: ingest %d missed.log lines: %w", s.path, len(lines)+len(fresh), err))
 	}
+	pluginlog.From(ctx).Record(pluginlog.Row{Level: "info", Event: "missed-ingested", Msg: "losses written down while the store was out of reach are in it",
+		Where: "internal/callmeter/missed.go#IngestMissedHeld", Detail: pluginlog.Fields{pluginlog.FieldRows: n}})
 	var moveErr error
 	for _, claim := range taken {
 		if claim.done {
@@ -230,33 +250,167 @@ func doneRead(path, file string) int {
 	return read
 }
 
-// addMissedFaults writes the faults of one ingest, each only beyond the
-// identical rows the store already holds, and returns how many it wrote.
-func (t *Tx) addMissedFaults(ctx context.Context, faults []Fault) (int, error) {
+// missedLine is one line of missed.log as the store takes it: how its run
+// ended, and, when that is a loss, the fault; raised is whether missed.count
+// was raised for it.
+type missedLine struct {
+	fault  Fault // its Op, Outcome and Cause name the run even when it lost nothing
+	raised bool
+}
+
+// unstoredLines is every line of fresh after those of lines the store does not
+// hold yet: of identical lines, only the ones beyond the identical fault rows
+// already stored. A line that lost nothing leaves no fault to know it by.
+// shortcut: such a line of a claim whose run died between its commit and its
+// rename is counted twice; give it a row if one is ever seen.
+func (t *Tx) unstoredLines(ctx context.Context, lines, fresh []missedLine) ([]missedLine, error) {
 	stored := map[Fault]int{}
-	for _, fault := range faults {
-		if _, seen := stored[fault]; seen {
+	var left []missedLine
+	for _, line := range lines {
+		if !line.fault.Outcome.Loss() {
+			left = append(left, line)
 			continue
 		}
-		var n int
-		if err := t.tx.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM faults WHERE ts = ? AND stage = ? AND session_id IS ? AND tool_use_id IS ? AND error = ?",
-			fault.TS, fault.Stage, nullString(fault.SessionID), nullString(fault.ToolUseID), fault.Error,
-		).Scan(&n); err != nil {
-			return 0, fmt.Errorf("callmeter store %s: count stored %s faults: %w", t.path, fault.Stage, err)
+		key := Fault{TS: line.fault.TS, Stage: line.fault.Stage, SessionID: line.fault.SessionID, ToolUseID: line.fault.ToolUseID, Error: line.fault.Error}
+		if _, seen := stored[key]; !seen {
+			var n int
+			if err := t.tx.QueryRowContext(ctx,
+				"SELECT COUNT(*) FROM faults WHERE ts = ? AND stage = ? AND session_id IS ? AND tool_use_id IS ? AND error = ?",
+				key.TS, key.Stage, nullString(key.SessionID), nullString(key.ToolUseID), key.Error,
+			).Scan(&n); err != nil {
+				return nil, fmt.Errorf("callmeter store %s: count stored %s faults: %w", t.path, key.Stage, err)
+			}
+			stored[key] = n
 		}
-		stored[fault] = n
+		if stored[key] > 0 {
+			stored[key]--
+			continue
+		}
+		left = append(left, line)
 	}
-	written := 0
-	for _, fault := range faults {
-		if stored[fault] > 0 {
-			stored[fault]--
-			continue
+	return append(left, fresh...), nil
+}
+
+// addMissedLine counts the run of line and writes its fault, when it lost
+// something: 1, else 0.
+func (t *Tx) addMissedLine(ctx context.Context, line missedLine) (faults int, err error) {
+	fault := line.fault
+	if t.complete {
+		if err := outcome.Count(ctx, t, fault.Op, fault.Outcome, fault.Cause, 1, fault.TS); err != nil {
+			return 0, fmt.Errorf("callmeter store %s: %w", t.path, err)
 		}
-		if err := t.AddFault(ctx, fault); err != nil {
+	}
+	if !fault.Outcome.Loss() {
+		return 0, nil
+	}
+	return 1, t.AddFault(ctx, fault)
+}
+
+// missedCount is missed.count beside the store's own row of how far it was
+// read. raised is what the file holds, last when it was last raised; before is
+// the store's raised, read the lines read that were announced in it, unnamed
+// the losses already written for announcements without a line.
+type missedCount struct {
+	path           string // "" leaves everything as it is
+	raised, before int64
+	read, unnamed  int64
+	last           int64
+	settled        bool  // no writer can still be between its raise and its line
+	lines          int64 // announced lines this ingest read
+}
+
+// owed is how many losses without a line the store lacks; negative is how many
+// it holds whose line came late.
+func (c missedCount) owed() int64 {
+	if c.path == "" || !c.settled {
+		return 0
+	}
+	return c.raised - c.read - c.lines - c.unnamed
+}
+
+// unnamedLimit bounds the unnamed losses one ingest writes, a hook holding the
+// write lock over them; the next ingest goes on.
+const unnamedLimit = 1000
+
+// unnamedFault is the error of a loss announced in missed.count whose line
+// never came.
+const unnamedFault = "announced in missed.count, its line never read"
+
+// readMissedCount reads missed.count under logs and the store's row for it.
+//
+// shortcut: missed.count belongs to a log directory and the row to a store, so
+// two stores (CALLMETER_HOME) sharing one log directory each count the losses
+// whose lines the other read; key the lines by their store if that is needed.
+func (s *Store) readMissedCount(ctx context.Context, logs string, now time.Time) (missedCount, error) {
+	raised, last, err := outcome.Raised(logs)
+	if err != nil || raised == 0 || !s.complete {
+		return missedCount{}, err
+	}
+	c := missedCount{path: outcome.CountPath(logs), raised: raised, last: last.UnixMilli(), settled: now.Sub(last) >= DoneGrace}
+	return c, c.load(ctx, s.db, s.path)
+}
+
+func (c *missedCount) load(ctx context.Context, db interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, store string) error {
+	err := db.QueryRowContext(ctx, "SELECT raised, read, unnamed FROM missed_counters WHERE path = ?", c.path).Scan(&c.before, &c.read, &c.unnamed)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		path := c.path
+		*c = missedCount{}
+		return fmt.Errorf("callmeter store %s: read how far %s was read: %w", store, path, err)
+	}
+	if c.raised < c.before { // the file was made again: it counts from 0
+		c.read, c.unnamed = 0, 0
+	}
+	return nil
+}
+
+// settleMissed writes what c still owes, at most unnamedLimit losses, or takes
+// back the ones whose line came late, and stores how far missed.count is read.
+// It returns the faults it wrote.
+func (t *Tx) settleMissed(ctx context.Context, c missedCount) (written int, err error) {
+	if c.path == "" {
+		return 0, nil
+	}
+	// Read again under the lock: another run may have settled since.
+	now := c
+	if err := now.load(ctx, t.tx, t.path); err != nil {
+		return 0, err
+	}
+	c.read, c.unnamed, c.lines = now.read+c.lines, now.unnamed, 0
+	fail := func(err error) (int, error) {
+		return 0, fmt.Errorf("callmeter store %s: settle %s: %w", t.path, c.path, err)
+	}
+	for owed := min(c.owed(), unnamedLimit); owed > 0; owed-- {
+		if _, err := t.addMissedLine(ctx, missedLine{fault: Fault{TS: c.last, Stage: StageBinary, Error: unnamedFault,
+			Op: outcome.UnknownHook, Outcome: outcome.Failed, Cause: outcome.Unnamed}}); err != nil {
 			return 0, err
 		}
+		c.unnamed++
 		written++
+	}
+	for c.owed() < 0 && c.unnamed > 0 {
+		var id, ts int64
+		err := t.tx.QueryRowContext(ctx, `SELECT fault_id, ts FROM faults WHERE session_id IS NULL AND stage = ? AND error = ?
+			ORDER BY fault_id DESC LIMIT 1`, StageBinary, unnamedFault).Scan(&id, &ts)
+		if errors.Is(err, sql.ErrNoRows) { // pruned
+			c.unnamed--
+			continue
+		}
+		if err != nil {
+			return fail(err)
+		}
+		if _, err := t.tx.ExecContext(ctx, "DELETE FROM faults WHERE fault_id = ?", id); err != nil {
+			return fail(err)
+		}
+		if err := outcome.Uncount(ctx, t, ts, outcome.UnknownHook, outcome.Failed, outcome.Unnamed, 1, 0); err != nil {
+			return fail(err)
+		}
+		c.unnamed--
+	}
+	if _, err := t.tx.ExecContext(ctx, `INSERT INTO missed_counters (path, raised, read, unnamed) VALUES (?1, ?2, ?3, ?4)
+		ON CONFLICT(path) DO UPDATE SET raised = ?2, read = ?3, unnamed = ?4`, c.path, c.raised, c.read, c.unnamed); err != nil {
+		return fail(err)
 	}
 	return written, nil
 }
@@ -367,8 +521,10 @@ func CountMissed(path string) (map[string]int, error) {
 			unread = append(unread, fmt.Errorf("callmeter missed log: read %s: %w", file, err))
 			continue
 		}
-		for _, fault := range parseMissed(data, 0) {
-			counts[fault.Stage]++
+		for _, line := range parseMissed(data, 0) {
+			if line.fault.Outcome.Loss() {
+				counts[line.fault.Stage]++
+			}
 		}
 	}
 	return counts, errors.Join(unread...)
@@ -394,62 +550,47 @@ func ingestFiles(path, infix string) ([]string, error) {
 	return files, nil
 }
 
-// parseMissed turns the lines of one missed.log into faults; written, the
-// file's last write, stamps a line that carries no time of its own, so the
-// same file ingested again gives the same faults.
-func parseMissed(data []byte, written int64) []Fault {
-	var faults []Fault
-	for _, line := range bytes.Split(data, []byte("\n")) {
-		line = bytes.TrimSuffix(line, []byte("\r"))
-		if len(line) == 0 {
+// parseMissed reads the lines of one missed.log; written, the file's last
+// write, stamps a line that carries no time of its own, so the same file
+// ingested again gives the same faults.
+func parseMissed(data []byte, written int64) []missedLine {
+	var lines []missedLine
+	for _, raw := range bytes.Split(data, []byte("\n")) {
+		raw = bytes.TrimSuffix(raw, []byte("\r"))
+		if len(raw) == 0 {
 			continue
 		}
-		if fault, ok := parseMissedLine(string(line)); ok {
-			faults = append(faults, fault)
+		line, ok := outcome.ParseLine(string(raw))
+		if !ok {
+			kept := raw
+			if len(kept) > unparsedLimit {
+				kept = kept[:unparsedLimit]
+			}
+			lines = append(lines, missedLine{raised: line.Raised, fault: Fault{
+				TS: written, Stage: StageBinary, Error: "unparsed missed.log line: " + strings.ToValidUTF8(string(kept), ""),
+				Op: outcome.UnknownHook, Outcome: outcome.Failed, Cause: outcome.Unnamed}})
 			continue
 		}
-		kept := line
-		if len(kept) > unparsedLimit {
-			kept = kept[:unparsedLimit]
-		}
-		faults = append(faults, Fault{
-			TS:    written,
-			Stage: StageBinary,
-			Error: "unparsed missed.log line: " + strings.ToValidUTF8(string(kept), ""),
-		})
+		word, cause := line.Verdict()
+		lines = append(lines, missedLine{raised: line.Raised, fault: Fault{
+			TS: line.TS, SessionID: line.IDs.Session, AgentID: line.IDs.Agent, ToolUseID: line.IDs.Call,
+			Stage: missedStage(line.Reason), Error: line.Event + ": " + line.Reason,
+			Op: outcome.OpOf(line.Event), Outcome: word, Cause: cause}})
 	}
-	return faults
+	return lines
 }
 
-// TerminatedReason opens the reason of a missed.log line the binary wrote itself
-// when a signal or its store-wait bound ended its run before it recorded:
-// `terminated by SIGTERM`. parseMissedLine turns such a line, a
-// StoreUnavailableReason one and a PanicReason one into a StageTerminated
-// fault; every other line stays StageBinary.
-const TerminatedReason = "terminated by "
-
-// PanicReason is the reason of the binary's own line when its hook run
-// panicked before being accounted for: `callmeter hook` recovers, exits 0 and
-// leaves this line, with the event and session its payload named so far.
-// parseMissedLine turns it into a StageTerminated fault, as a `terminated by` line.
-const PanicReason = "panic"
+// missedStage is the stage of a missed.log line's fault: StageTerminated for a
+// line the binary wrote itself, StageBinary for the wrapper's.
+func missedStage(reason string) string {
+	if _, cause := outcome.Verdict(reason); cause == outcome.BinaryMissing || strings.HasPrefix(reason, "killed by signal") {
+		return StageBinary
+	}
+	return StageTerminated
+}
 
 // BatchWithoutCalls is the payload fault for a PostToolBatch naming no calls.
 const BatchWithoutCalls = "PostToolBatch payload carries no tool_calls"
-
-// TerminatedByStoreBusy is the reason of the binary's own line when its store
-// wait hit its event's bound before it recorded: the store stayed locked, and
-// the hook gave up inside its timeout instead of being killed by it.
-const TerminatedByStoreBusy = TerminatedReason + "store busy"
-
-// StoreUnavailableReason opens the reason of the binary's own line when its
-// store could take neither its event nor the fault saying so, for a cause
-// other than a busy store: `store unavailable: {class}`, the class one of the
-// StoreClass labels (StoreFailureClass, or StoreClassNoHome when no store
-// directory resolves), never the error's own text.
-// parseMissedLine turns it into a StageTerminated fault, as a `terminated by`
-// line.
-const StoreUnavailableReason = "store unavailable: "
 
 // The StoreClass labels: why a store could not be written, as
 // StoreFailureClass reads an error, and StoreClassNoHome.
@@ -504,6 +645,15 @@ func StoreFailureClass(err error) string {
 	return StoreClassOther
 }
 
+// StoreFailureCause is the cause of a run whose store failed with err.
+func StoreFailureCause(err error) outcome.Cause {
+	if IsBusy(err) {
+		return outcome.StoreBusy
+	}
+	_, cause := outcome.Verdict(outcome.StoreUnavailableReason + StoreFailureClass(err))
+	return cause
+}
+
 // SQLite's primary result codes StoreFailureClass reads.
 const (
 	sqlitePerm     = 3
@@ -514,46 +664,3 @@ const (
 	sqliteCantOpen = 14
 	sqliteNotADB   = 26
 )
-
-// parseMissedLine reads `{unix seconds}\t{event}\t{reason}[\t{session_id}]`;
-// the writer's pid sits at the reason's end. False when the line has not that
-// shape. The session is the reason's last tab
-// field only when it is a session id (MissedSessionID), so a line written
-// before the field existed, its reason holding a tab, keeps its reason whole.
-func parseMissedLine(line string) (Fault, bool) {
-	fields := strings.SplitN(line, "\t", 3)
-	if len(fields) != 3 {
-		return Fault{}, false
-	}
-	seconds, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil {
-		return Fault{}, false
-	}
-	reason, session := fields[2], ""
-	if cut := strings.LastIndexByte(reason, '\t'); cut >= 0 && MissedSessionID(reason[cut+1:]) {
-		reason, session = reason[:cut], reason[cut+1:]
-	}
-	stage := StageBinary
-	if strings.HasPrefix(reason, TerminatedReason) || strings.HasPrefix(reason, StoreUnavailableReason) ||
-		reason == PanicReason || strings.HasPrefix(reason, PanicReason+" (") {
-		stage = StageTerminated // the binary's own line: a signal, a busy or an unavailable store, or a panic cut its run short
-	}
-	return Fault{TS: seconds * 1000, SessionID: session, Stage: stage, Error: fields[1] + ": " + reason}, true
-}
-
-// MissedSessionID reports whether s can be the session_id field of a
-// missed.log line: non-empty, only ASCII letters, digits, `.`, `_` and `-`,
-// the alphabet the wrapper and the hook binary write (a Claude Code session
-// id is a UUID).
-func MissedSessionID(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
-			return false
-		}
-	}
-	return true
-}

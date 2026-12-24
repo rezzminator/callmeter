@@ -13,19 +13,17 @@ import (
 	"maps"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"reflect"
 	"runtime/debug"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
-	"unicode"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
+	"github.com/rezzminator/callmeter/internal/callmeter/report"
 	"github.com/rezzminator/callmeter/internal/clock"
-	"github.com/rezzminator/callmeter/internal/faultlog"
+	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
@@ -153,12 +151,10 @@ type callmeterResponse struct {
 // clock reading.
 type callmeterRun struct {
 	ctx     context.Context
-	stderr  io.Writer
-	sink    faultlog.Sink // legacy log and level files
 	getenv  paths.Getenv
-	state   *terminationState // shared with the signal handler; nil = none installed
+	state   *terminationState // shared with the signal handler
+	out     *outcome.Run      // the run's one outcome, state's
 	store   *callmeter.Store
-	missed  string // the wrapper's missed.log: where a run that gave up on a busy store leaves its line
 	now     int64
 	raw     []byte // the payload as it arrived: detail's source
 	eventID string // lowercase hex SHA-256 of raw
@@ -181,19 +177,24 @@ type callmeterRun struct {
 	refresh    bool // recompute the session's derived columns
 	endsTurn   bool // a Stop or StopFailure: its row replaces a rebuilt turn end
 	batches    int  // writes tried: a run that tried none writes its rows alone
-	// accounted: the run's event is accounted for, by a committed batch, a
-	// fault row or the run's own missed.log line, whatever the signal state.
-	// gaveUp: the store stayed locked past the run's wait (giveUpBusy) or
-	// could take neither the event nor its fault (giveUp), the run left that
-	// line, and it writes nothing more.
-	accounted bool
-	gaveUp    bool
-	// withdrawn are the prompts the transcript shows pulled back from the queue (readWithdrawn), dropped from the store in the run's first write.
+	wrote      bool // an event write of this run committed
+	// verdict is what the run lost, or why it owed nothing; zero while it is
+	// neither (end). gaveUp: the store stayed locked past the run's wait or could
+	// take neither the event nor its fault (giveUp), the run is counted by its
+	// missed.log line, and it writes nothing more.
+	verdict verdict
+	gaveUp  bool
+	// transcript is what this run found of the main transcript (observe), stored
+	// the part of it a committed write holds.
+	transcript, stored string
+	// withdrawn are the prompts the transcript shows pulled back from the queue (readWithdrawn), dropped from the store in the run's first committed write.
 	withdrawn []callmeter.WithdrawnPrompt
+	// pending: the run has more writes to make, so none of them counts it done;
+	// its last one (record) does, running last. cut: a write or a sweep of the
+	// run did not finish.
+	pending, cut bool
+	last         func(*callmeter.Tx) error
 }
-
-// AccountedPanic carries a panic after the run's event was accounted for.
-type AccountedPanic struct{ Value any }
 
 // afterEventCommit is a test seam, nil in production.
 var afterEventCommit func()
@@ -201,42 +202,36 @@ var afterEventCommit func()
 // closeStore closes the run's store; a variable so a test can make the close fail.
 var closeStore = func(s *callmeter.Store) error { return s.Close() }
 
+// Person is where a SessionStart run shows the person an alarm, as Claude
+// Code's systemMessage, never the model; nil says nothing. main sets it.
+var Person io.Writer
+
+// StartSelfCheck starts the weekly self check when one is due; nil starts none.
+// main sets it.
+var StartSelfCheck func(home string, now time.Time) error
+
 // Callmeter is the hook entry: it records each hook event into the callmeter
-// store under $CALLMETER_HOME. It exits 0 on every path and writes nothing to
-// stdout — it changes nothing the model sees — and a failure to record is said
-// on stderr, in callmeter.log with the session and tool_use_id, and as a faults
-// row whenever the store itself is reachable. A SIGTERM, SIGINT or SIGHUP (a
-// headless `claude -p` terminates its running async hooks at exit) that lands
-// before the run's event is accounted for leaves one missed.log line instead
+// store under $CALLMETER_HOME. It exits 0 on every path and writes nothing the model
+// sees: stdout carries at most an alarm to the person (Person). Every run ends in one counted
+// outcome (internal/outcome), inside the transaction of its event's own write;
+// a failure to record is an error row of the plugin log and a faults row
+// whenever the store is reachable. A SIGTERM, SIGINT or SIGHUP (a headless
+// `claude -p` terminates its running async hooks at exit) that lands before
+// the outcome is counted leaves one missed.log line instead
 // (terminateOnSignal); one of them ignored on entry stays ignored. A store that
 // stays locked past the run's wait (storeWait, inside its event's hook timeout)
-// leaves the line `terminated by store busy` the same way (giveUpBusy), and one
-// that can take neither the event nor its fault the line `store unavailable:
-// {class}` (giveUp).
+// leaves the line `terminated by store busy` the same way, one that can take
+// neither the event nor its fault the line `store unavailable: {class}`
+// (giveUp), and a panic the line `panic`.
 func Callmeter(input io.Reader, stderr io.Writer, getenv paths.Getenv) int {
-	sink := faultlog.ResolveSink(getenv)
-	missed := paths.Missed(sink.Levels)
-	home, err := paths.Home(getenv)
-	if err != nil {
-		faultlog.Failure(stderr, sink, callmeter.StageStore, "", "", fmt.Errorf("resolve callmeter home: %w", err))
-		// No store to write to: the missed.log line counts the lost event at the next run that has one.
-		var payload struct {
-			HookEventName string `json:"hook_event_name"`
-			SessionID     string `json:"session_id"`
-		}
-		if raw, readErr := io.ReadAll(input); readErr == nil {
-			_ = json.Unmarshal(raw, &payload) // undecodable: the line names event unknown
-		}
-		if err := AppendMissed(missed, payload.HookEventName, payload.SessionID, callmeter.StoreUnavailableReason+callmeter.StoreClassNoHome, clock.Real.Now()); err != nil {
-			faultlog.FailureAt(stderr, sink, callmeter.StageTerminated, payload.SessionID, "", err,
-				pluginlog.Row{Event: "append-missed", Where: "internal/hookentry/callmeter.go#Callmeter"})
-		}
-		return 0
-	}
-	state := &terminationState{}
+	log := pluginlog.Open("", getenv, stderr)
+	ctx := pluginlog.With(context.Background(), log.Bind(""))
+	logs := paths.LogDir(getenv)
+	home, homeErr := paths.Home(getenv)
+	state := &terminationState{run: outcome.Start(ctx, outcome.UnknownHook, outcome.IDs{}, outcome.Files{Home: home, Logs: logs})}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			state.repanic(recovered)
+			state.panicked(ctx, "callmeter.go#Callmeter", recovered, debug.Stack())
 		}
 	}()
 	signals := make(chan os.Signal, 1)
@@ -257,142 +252,35 @@ func Callmeter(input io.Reader, stderr io.Writer, getenv paths.Getenv) int {
 		signal.Stop(signals)
 		close(done)
 	}()
-	go terminateOnSignal(signals, done, state, missed, sink, stderr, os.Exit)
+	go terminateOnSignal(ctx, signals, done, state, os.Exit)
 	seat, err := resolveCallmeterSeat(getenv)
 	if err != nil {
 		// The rows still land, without their seat; the gap is said, not hidden.
-		faultlog.Failure(stderr, sink, "seat", "", "", err)
+		pluginlog.From(ctx).Failed(pluginlog.Row{Event: "store-failed", Where: "internal/hookentry/callmeter.go#seat"}, err, nil)
 	}
-	return runCallmeter(withTerminationState(context.Background(), state), input, stderr, callmeterFiles{
-		store: paths.Store(home), log: sink.Log, levels: sink.Levels, missed: missed,
-	}, clock.Real, seat, getenv)
-}
-
-// terminationState is what a `callmeter hook` run shares with the goroutine
-// that handles its termination signal: the event name and session id once the
-// payload decoded, and whether the run's event is accounted for, meaning its first
-// write batch committed or its first fault row was written. mu is held, from
-// the moment a write that can account for the run holds the store's write lock
-// until that write's outcome is known, so a signal landing mid-commit waits for
-// the outcome; never across a wait for a busy store, so a signal landing there
-// is decided at once, well inside the 1.5 s Claude Code gives a cancelled hook
-// before its SIGKILL.
-type terminationState struct {
-	mu        sync.Mutex
-	event     string
-	session   string
-	accounted bool
-}
-
-// repanic panics again with a run's recovered panic, for the caller to say:
-// as an AccountedPanic when the run's event is accounted for. An unaccounted
-// one keeps the state's lock, so the signal handler, which would add its own
-// missed.log line beside the panic's, never takes it; the process ends with
-// the panic's line alone.
-func (state *terminationState) repanic(recovered any) {
-	state.mu.Lock()
-	if state.accounted {
-		state.mu.Unlock()
-		panic(AccountedPanic{Value: recovered})
+	files := callmeterFiles{logs: logs, home: home, homeErr: homeErr}
+	if homeErr == nil {
+		files.store = paths.Store(home)
 	}
-	panic(recovered)
-}
-
-// terminationKey carries the terminationState in the ctx runCallmeter gets;
-// without it (tests, the fuzz target) a run behaves as if no handler existed.
-type terminationKey struct{}
-
-func withTerminationState(ctx context.Context, state *terminationState) context.Context {
-	return context.WithValue(ctx, terminationKey{}, state)
-}
-
-func terminationStateOf(ctx context.Context) *terminationState {
-	state, _ := ctx.Value(terminationKey{}).(*terminationState)
-	return state
-}
-
-// setPayload records the decoded hook_event_name and session_id for the
-// handler's missed line.
-func (state *terminationState) setPayload(event, session string) {
-	if state == nil {
-		return
-	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	state.event, state.session = event, session
-}
-
-// termHold is a write's hold on the terminationState: locked is false when
-// there is no state, or the run was already accounted for and needs none.
-type termHold struct {
-	state  *terminationState
-	locked bool
-}
-
-// hold takes the state's lock for one write unless the run is already
-// accounted for; the caller releases it once the write's outcome is known.
-func (state *terminationState) hold() termHold {
-	if state == nil {
-		return termHold{}
-	}
-	state.mu.Lock()
-	if state.accounted {
-		state.mu.Unlock()
-		return termHold{}
-	}
-	return termHold{state: state, locked: true}
-}
-
-// account marks the run's event accounted for: its batch committed or its
-// fault row was written.
-func (hold termHold) account() {
-	if hold.locked {
-		hold.state.accounted = true
-	}
-}
-
-func (hold termHold) release() {
-	if hold.locked {
-		hold.state.mu.Unlock()
-	}
+	return runCallmeter(withTerminationState(ctx, state), input, files, clock.Real, seat, getenv)
 }
 
 // terminateOnSignal waits for the first signal on signals and applies the
-// rule: a run whose event is not accounted for appends one missed.log line
-// (event `unknown` until the payload decoded), a run whose event is accounted
-// for appends none, and either way the process exits 0 through exit. It takes
-// the state's lock first, so a write in flight, one holding the store's write
-// lock, finishes and is judged by its outcome, while a write still waiting on
-// a busy store never got the lock and leaves the decision to the signal; the
-// lock is not released before exit, so the run writes nothing after the
-// decision. A failure to append the line is said on stderr and in
-// the log, never a non-zero exit. done ends the wait without a signal. The
-// line's reason is `terminated by {SIGNAL}`; a run whose store stays locked
-// leaves `terminated by store busy` itself (giveUpBusy).
-// A handler panic logs its stack and exits 0 with the lock held; it appends
-// one panic line only when neither the run nor this handler accounted for it.
-func terminateOnSignal(
-	signals <-chan os.Signal,
-	done <-chan struct{},
-	state *terminationState,
-	missed string,
-	sink faultlog.Sink,
-	stderr io.Writer,
-	exit func(int),
-) {
-	wrote := false
+// rule: a run whose outcome is not counted appends one missed.log line, `cut` by
+// the signal, a run whose outcome is counted appends none, and either way the
+// process exits 0 through exit. It takes the state's lock first, so a write in
+// flight, one holding the store's write lock, finishes and is judged by its
+// outcome, while a write still waiting on a busy store never got the lock and
+// leaves the decision to the signal; the lock is not released before exit, so
+// the run writes nothing after the decision. done ends the wait without a
+// signal. The line's reason is `terminated by {SIGNAL}`. A handler panic is
+// said, counted as one when nothing was, and exits 0 with the lock held.
+func terminateOnSignal(ctx context.Context, signals <-chan os.Signal, done <-chan struct{}, state *terminationState, exit func(int)) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			stack := debug.Stack()
+			state.panicked(ctx, "callmeter.go#terminateOnSignal", recovered, debug.Stack())
 			state.mu.Lock()
 			defer state.mu.Unlock()
-			if !state.accounted && !wrote {
-				if err := AppendMissed(missed, state.event, state.session, callmeter.PanicReason, clock.Real.Now()); err != nil {
-					faultlog.FailureAt(stderr, sink, callmeter.StageTerminated, state.session, "", err, pluginlog.Row{Event: "append-missed", Where: "internal/hookentry/callmeter.go#terminateOnSignal"})
-				}
-			}
-			faultlog.FailureAt(stderr, sink, callmeter.StageTerminated, state.session, "",
-				fmt.Errorf("signal handler panicked: %v\n%s", recovered, stack), pluginlog.Row{Event: "hook-panic", Where: "internal/hookentry/callmeter.go#terminateOnSignal"})
 			exit(0)
 		}
 	}()
@@ -404,98 +292,33 @@ func terminateOnSignal(
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if !state.accounted {
-		if err := AppendMissed(
-			missed, state.event, state.session, callmeter.TerminatedReason+signalName(sig), clock.Real.Now()); err != nil {
-			faultlog.FailureAt(stderr, sink, callmeter.StageTerminated, "", "", err, pluginlog.Row{Event: "append-missed", Where: "internal/hookentry/callmeter.go#terminateOnSignal", Session: state.session})
-		} else {
-			wrote = true
-		}
-	}
+	_ = state.run.Missed(outcome.Cut, outcome.Signal, outcome.TerminatedReason+signalName(sig)) // said by Missed
 	exit(0)
 }
 
-// AppendMissed appends the binary's own missed.log line,
-// `{unix seconds}\t{event}\t{reason} (pid N)` with this process's pid
-// (reason opens callmeter.TerminatedReason
-// or callmeter.StoreUnavailableReason, or is callmeter.PanicReason), to the
-// missed.log at path, followed by `\t{session_id}` when session is one
-// (callmeter.MissedSessionID), the wrapper's own layout, so recovery ties a
-// lost SessionEnd to its session; event is `unknown` when it is empty or would
-// break the line (missedEvent). It creates the file and its directory when
-// absent: one write, so concurrent appenders never interleave a line.
-func AppendMissed(path, event, session, reason string, now time.Time) error {
-	if path == "" {
-		return errors.New("no missed.log: no plugin log directory (PLUGIN_LOG_DIR or HOME)")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create the directory of %s: %w", path, err)
-	}
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", path, err)
-	}
-	line := fmt.Sprintf("%d\t%s\t%s (pid %d)", now.Unix(), missedEvent(event), reason, os.Getpid())
-	if callmeter.MissedSessionID(session) {
-		line += "\t" + session
-	}
-	line += "\n"
-	if _, err := file.WriteString(line); err != nil {
-		return errors.Join(fmt.Errorf("append to %s: %w", path, err), file.Close())
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", path, err)
-	}
-	return nil
-}
-
-// missedEvent is the event field of a missed.log line: the payload's
-// hook_event_name, or `unknown` when none decoded or it holds a character that
-// would break the tab-separated line.
-func missedEvent(name string) string {
-	if name == "" || strings.IndexFunc(name, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
-		return "unknown"
-	}
-	return name
-}
-
-// signalName is the conventional name of a signal callmeter handles.
-func signalName(sig os.Signal) string {
-	switch sig {
-	case syscall.SIGTERM:
-		return "SIGTERM"
-	case syscall.SIGINT:
-		return "SIGINT"
-	case syscall.SIGHUP:
-		return "SIGHUP"
-	}
-	return sig.String()
-}
-
-// callmeterFiles are the files of one run under $CALLMETER_HOME.
+// callmeterFiles are the places of one run.
 type callmeterFiles struct {
-	store  string // callmeter.db
-	log    string // callmeter.log; "" = stderr only
-	levels string // explicit level output, empty when disabled
-	missed string // the wrapper's missed.log, ingested on every run
+	store   string // callmeter.db
+	logs    string // the plugin log directory, "" when none resolves: missed.log and missed.count
+	home    string // $CALLMETER_HOME
+	homeErr error  // why no home resolves, and so no store
 }
 
-func runCallmeter(
-	ctx context.Context,
-	input io.Reader,
-	stderr io.Writer,
-	files callmeterFiles,
-	timing clock.Clock,
-	seat callmeterSeat,
-	getenv paths.Getenv,
-) int {
-	if files.levels == "" && files.log != "" {
-		files.levels = filepath.Dir(files.log)
+func runCallmeter(ctx context.Context, input io.Reader, files callmeterFiles, timing clock.Clock, seat callmeterSeat, getenv paths.Getenv) int {
+	state := terminationStateOf(ctx)
+	if state == nil {
+		state = &terminationState{run: outcome.Start(ctx, outcome.UnknownHook, outcome.IDs{},
+			outcome.Files{Home: files.home, Logs: files.logs, Clock: timing})}
 	}
-	run := &callmeterRun{
-		ctx: ctx, stderr: stderr, sink: faultlog.Sink{Log: files.log, Levels: files.levels}, getenv: getenv, now: timing.Now().UnixMilli(), seat: seat,
-		state: terminationStateOf(ctx), missed: files.missed,
-	}
+	run := &callmeterRun{ctx: ctx, getenv: getenv, now: timing.Now().UnixMilli(), seat: seat, state: state, out: state.run}
+	run.handle(input, files)
+	run.watch(files)
+	run.out.Close() // never past a panic: panicked counts that
+	return 0
+}
+
+// handle reads the payload, opens the store and records the event.
+func (run *callmeterRun) handle(input io.Reader, files callmeterFiles) {
 	raw, readErr := io.ReadAll(input)
 	run.raw = raw
 	digest := sha256.Sum256(raw)
@@ -511,48 +334,71 @@ func runCallmeter(
 			mistypedErr = fmt.Errorf("%s payload fields of the wrong type, recorded as unknown: %s",
 				faultEventName(run.payload.HookEventName), strings.Join(mistyped, ", "))
 		}
-		run.state.setPayload(run.payload.HookEventName, run.payload.SessionID)
-	}
-	store, err := callmeter.OpenDBWaiting(ctx, files.store, storeWait(run.payload.HookEventName))
-	if err != nil {
-		for _, id := range run.payload.callIDs() {
-			run.fault(callmeter.StageStore, id, errors.Join(payloadErr, err))
+		log := pluginlog.From(run.ctx)
+		if log.Logger != nil {
+			log = log.Bind(run.payload.SessionID)
+			run.ctx = pluginlog.With(run.ctx, log)
 		}
-		return 0
+		func() {
+			run.state.mu.Lock() // a signal's line names the whole run or none of it
+			defer run.state.mu.Unlock()
+			run.out.Name(outcome.OpOf(run.payload.HookEventName),
+				outcome.IDs{Session: run.payload.SessionID, Agent: run.payload.AgentID, Call: run.payload.callIDs()[0]}, log)
+		}()
+	}
+	firstCall := run.payload.callIDs()[0]
+	if files.homeErr != nil {
+		run.say(callmeter.StageStore, firstCall, fmt.Errorf("resolve callmeter home: %w", files.homeErr), pluginlog.Row{})
+		_ = run.out.Missed(outcome.Failed, outcome.StoreIO, outcome.StoreUnavailableReason+callmeter.StoreClassNoHome) // said by Missed
+		return
+	}
+	store, err := callmeter.OpenDBWaiting(run.ctx, files.store, clock.Bound(storeWait(run.payload.HookEventName)))
+	if err != nil {
+		run.fault(callmeter.StageStore, firstCall, errors.Join(payloadErr, err))
+		return
 	}
 	run.store = store
 	defer func() {
 		if err := closeStore(store); err != nil {
 			run.store = nil // closed: the fault is said, never written
-			for _, id := range run.payload.callIDs() {
-				run.fault(callmeter.StageStore, id, err)
-			}
+			run.fault(callmeter.StageStore, firstCall, err)
 		}
 	}()
-	// The wrapper's own failures (no binary, a bad checksum) land as binary
-	// faults on the next run that reaches the store; failing to ingest them
-	// is one store fault, except on a busy store: there the run gives up
-	// (faultHeld, giveUpBusy) and leaves its own line in missed.log, since a
-	// second wait could outlast a sync hook's timeout. The signal handler
+	// What earlier runs could not store lands on the next run that reaches the
+	// store; failing to ingest it is one store fault, except on a busy store:
+	// there the run gives up (faultHeld) and leaves its own line in missed.log,
+	// since a second wait could outlast a sync hook's timeout. The signal handler
 	// is held off from the commit until the claim is moved, so a signal there
 	// leaves no committed claim in place to be ingested again.
-	// No plugin log directory: logging is off, so no missed.log can exist to ingest.
-	if files.missed != "" {
-		if _, err := store.IngestMissedHeld(ctx, files.missed, func() func() { return run.state.hold().release }); err != nil {
-			run.fault(callmeter.StageStore, "", fmt.Errorf("ingest %s: %w", files.missed, err))
+	// No plugin log directory: logging is off, so there is nothing to ingest.
+	if files.logs != "" {
+		missed := paths.Missed(files.logs)
+		_, failed := store.IngestMissedHeld(run.ctx, missed, func() func() { return run.state.hold().release })
+		if failed != nil {
+			failed = fmt.Errorf("ingest %s: %w", missed, failed)
+		}
+		// A missed.log file that stays unreadable must not hold the readings
+		// back; a busy store is not waited for twice.
+		if !callmeter.IsBusy(failed) {
+			if _, err := store.IngestKept(run.ctx, files.logs); err != nil {
+				failed = errors.Join(failed, fmt.Errorf("ingest the kept meter readings: %w", err))
+			}
+		}
+		if failed != nil {
+			run.fault(callmeter.StageStore, "", failed)
 		}
 	}
 	if run.gaveUp {
-		return 0
+		return
 	}
 	if payloadErr != nil {
-		run.fault(callmeter.StagePayload, run.payload.ToolUseID, payloadErr)
-		return 0
+		run.lose(callmeter.StagePayload, run.payload.ToolUseID, payloadErr, payloadUnreadable)
+		return
 	}
 	if mistypedErr != nil {
 		run.fault(callmeter.StagePayload, run.payload.ToolUseID, mistypedErr)
 	}
-	run.effort = effortOf(run.payload.Effort, run.payload.HookEventName, getenv, func() (string, error) {
+	run.effort = effortOf(run.payload.Effort, run.payload.HookEventName, run.getenv, func() (string, error) {
 		if run.payload.HookEventName == callmeter.EventSessionStart {
 			return run.payload.Model, nil
 		}
@@ -560,7 +406,6 @@ func runCallmeter(
 	})
 	run.record()
 	run.ingestLedger()
-	return 0
 }
 
 // ingestLedger, after the hooks that settle a session's requests (the main
@@ -591,20 +436,19 @@ func (run *callmeterRun) ingestLedger() {
 	ctx := run.ctx
 	if !run.deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, run.deadline)
+		ctx, cancel = budgetContext(ctx, run.deadline)
 		defer cancel()
 	}
 	sum, err := run.store.IngestLedgerSession(ctx, dir, run.payload.SessionID, time.UnixMilli(run.now))
 	switch {
 	case !run.deadline.IsZero() && errors.Is(err, context.DeadlineExceeded):
-		faultlog.FailureAt(run.stderr, run.sink, callmeter.StageParse, run.payload.SessionID, "",
-			fmt.Errorf("cost ledger: %s budget spent during the ingest, its bytes wait for the next hook: %w", run.payload.HookEventName, err),
+		run.say(callmeter.StageParse, "", fmt.Errorf("cost ledger: %s budget spent during the ingest, its bytes wait for the next hook: %w", run.payload.HookEventName, err),
 			pluginlog.Row{Level: "info", Event: "session-end-budget-spent", Where: "internal/hookentry/callmeter.go#ingestLedger"})
 	case err != nil && callmeter.IsBusy(err):
 		// The store's lock is another writer's, not a payload fault: the ledger's bytes wait for the next hook.
-		faultlog.FailureAt(run.stderr, run.sink, callmeter.StageParse, run.payload.SessionID, "", fmt.Errorf("cost ledger: %w", err),
+		run.say(callmeter.StageParse, "", fmt.Errorf("cost ledger: %w", err),
 			pluginlog.Row{Level: "warning", Event: "ledger-store-busy", Where: "internal/hookentry/callmeter.go#ingestLedger",
-				Msg: "cost ledger: the store was busy during the ingest, its bytes wait for the next hook: " + err.Error()})
+				Msg: "the store was busy during the ingest, its bytes wait for the next hook"})
 	case err != nil:
 		run.faultOnce(callmeter.StageParse, "", fmt.Errorf("cost ledger: %w", err))
 	default:
@@ -688,7 +532,7 @@ func faultEventName(name string) string {
 func (run *callmeterRun) record() {
 	p := run.payload
 	if p.SessionID == "" {
-		run.fault(callmeter.StagePayload, p.ToolUseID, fmt.Errorf("%s payload carries no session_id", faultEventName(p.HookEventName)))
+		run.lose(callmeter.StagePayload, p.ToolUseID, fmt.Errorf("%s payload carries no session_id", faultEventName(p.HookEventName)), payloadUnreadable)
 		return
 	}
 	if p.HookEventName == "UserPromptSubmit" || p.HookEventName == eventStop || p.HookEventName == callmeter.EventSessionEnd {
@@ -706,23 +550,22 @@ func (run *callmeterRun) record() {
 		run.event = run.eventOf()
 		if stopped {
 			run.turn = run.turnOf()
+			run.pending = true
 		}
 		run.recordAgent(stopped)
 	case eventStop:
 		run.event, run.turn = run.eventOf(), run.turnOf()
 		run.refresh = true // the main chat's requests resolve here
 		run.endsTurn = true
+		run.pending = true
 		run.resolvePending("", p.TranscriptPath)
 		run.resolveAgentsPending(p.TranscriptPath)
 		run.resolveUnfinished()
 		run.sweepSession(false)
 	default:
 		if !lifecycleEvents[p.HookEventName] {
-			run.fault(
-				callmeter.StagePayload,
-				p.ToolUseID,
-				fmt.Errorf("event %s is not one callmeter records", faultEventName(p.HookEventName)),
-			)
+			run.lose(callmeter.StagePayload, p.ToolUseID,
+				fmt.Errorf("event %s is not one callmeter records", faultEventName(p.HookEventName)), payloadUnreadable)
 			return
 		}
 		run.event = run.eventOf()
@@ -735,24 +578,28 @@ func (run *callmeterRun) record() {
 			// within sessionEndBudget. Claude Code may end a session without
 			// running SessionEnd; report-time recovery settles that session
 			// once it is quiet (callmeter.RecoverQuiet).
+			run.pending = true
 			run.write(p.ToolUseID, nil)
 			if run.gaveUp {
 				return
 			}
-			run.deadline = clock.Real.Now().Add(sessionEndBudget)
+			run.deadline = budgetClock.Now().Add(clock.Bound(sessionEndBudget))
 			run.resolvePending("", p.TranscriptPath)
 			run.resolveUnfinished()
 			run.resolveAgentsPending(p.TranscriptPath)
 			run.sweepSession(true)
+			run.closeOpenRuns()
 			run.recoverTurnEnd()
 			if run.skipped > 0 {
-				run.fault(callmeter.StageTranscript, "", &sessionEndBudgetSpent{budget: sessionEndBudget, skipped: run.skipped})
+				run.lose(callmeter.StageTranscript, "", &sessionEndBudgetSpent{budget: sessionEndBudget, skipped: run.skipped},
+					verdict{outcome.Cut, outcome.BudgetSpent})
 			}
 		}
 		run.endsTurn = p.HookEventName == callmeter.EventStopFailure
 	}
-	if run.batches == 0 {
-		run.write(p.ToolUseID, nil) // this run's own rows: events, turns, the session
+	if run.pending || run.batches == 0 || run.transcript != run.stored {
+		run.pending = false
+		run.write(p.ToolUseID, run.last) // this run's own rows: events, turns, the session, its transcript's state
 	}
 }
 
@@ -782,9 +629,44 @@ var sessionEndBudget = 1200 * time.Millisecond
 // sessionEndBudget.
 var unfinishedSettle = 400 * time.Millisecond
 
+// budgetContext ends SessionEnd's ledger ingest at the run's deadline. A test
+// replaces it to spend the budget at a point it chooses.
+var budgetContext = context.WithDeadline
+
+// closeOpenRuns gives each sub-agent run of the ending chat that sent no stop
+// the time it ended.
+func (run *callmeterRun) closeOpenRuns() {
+	open, err := run.store.UnstoppedAgents(run.ctx, run.payload.SessionID)
+	if err != nil {
+		run.fault(callmeter.StageStore, "", err)
+		return
+	}
+	if len(open) == 0 {
+		return
+	}
+	run.write("", func(tx *callmeter.Tx) error {
+		for _, agentID := range open {
+			if _, err := tx.CloseRun(run.ctx, agentID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// settleClock times the waits for a transcript line another process is still
+// writing (agentSettle, unfinishedSettle) and the pauses between two batches of
+// a sweep (callmeter.WritePause): the wall clock, never a run's fake.
+// A test sets one that steps itself.
+var settleClock clock.Clock = clock.Real
+
+// budgetClock is the clock sessionEndBudget runs on. A test sets one it
+// advances itself.
+var budgetClock clock.Clock = clock.Real
+
 // spent reports whether SessionEnd's budget has run out.
 func (run *callmeterRun) spent() bool {
-	return !run.deadline.IsZero() && !clock.Real.Now().Before(run.deadline)
+	return !run.deadline.IsZero() && !budgetClock.Now().Before(run.deadline)
 }
 
 // overBudget reports, and counts, a transcript read SessionEnd's budget cuts off.
@@ -823,7 +705,7 @@ func (run *callmeterRun) tier1(call *callmeter.Call) {
 func (run *callmeterRun) recordCall(failed bool) {
 	p := run.payload
 	if p.ToolUseID == "" {
-		run.fault(callmeter.StagePayload, "", fmt.Errorf("%s payload lacks tool_use_id", p.HookEventName))
+		run.lose(callmeter.StagePayload, "", fmt.Errorf("%s payload lacks tool_use_id", p.HookEventName), payloadUnreadable)
 		return
 	}
 	call := run.base(p.ToolUseID)
@@ -849,7 +731,7 @@ func (run *callmeterRun) recordCall(failed bool) {
 	var agent *callmeter.Agent
 	if failed {
 		if p.Error != nil {
-			call.Error = callmeter.Ptr(callmeter.SanitizeError(*p.Error))
+			call.Error = callmeter.Ptr(callmeter.FailureClass(p.ToolName, *p.Error))
 			if p.ToolName == "Bash" {
 				command, _ := callmeter.BashCommand(p.ToolInput) // inputColumns already reports malformed input
 				callmeter.CommitFromText(&call, command, *p.Error)
@@ -877,6 +759,19 @@ func (run *callmeterRun) recordCall(failed bool) {
 		}
 		return tx.UpsertAgent(run.ctx, *agent, callmeter.Overwrite)
 	})
+	run.parseCommand()
+}
+
+// parseCommand parses the Bash call just written into command_parts, on this
+// async hook, so no report has to.
+func (run *callmeterRun) parseCommand() {
+	p := run.payload
+	if p.ToolName != "Bash" || run.gaveUp || !run.wrote {
+		return
+	}
+	if err := report.ParseCall(run.ctx, run.store, run.getenv("HOME"), p.ToolUseID); err != nil {
+		run.fault(callmeter.StageParse, p.ToolUseID, err)
+	}
 }
 
 // recordStartCwd stores the directory a Bash command starts in. PostToolUse's
@@ -890,7 +785,7 @@ func (run *callmeterRun) recordCall(failed bool) {
 func (run *callmeterRun) recordStartCwd() {
 	p := run.payload
 	if p.ToolUseID == "" {
-		run.fault(callmeter.StagePayload, "", fmt.Errorf("PreToolUse payload lacks tool_use_id"))
+		run.lose(callmeter.StagePayload, "", fmt.Errorf("PreToolUse payload lacks tool_use_id"), payloadUnreadable)
 		return
 	}
 	if p.Cwd == "" && p.ToolName == "Bash" {
@@ -903,6 +798,7 @@ func (run *callmeterRun) recordStartCwd() {
 	if callmeter.UntypedAgentMissingTranscript(
 		p.AgentID, p.AgentType, callmeter.SubagentTranscriptPath(p.TranscriptPath, p.AgentID),
 	) {
+		run.verdict = nothingOwed
 		return
 	}
 	call := run.base(p.ToolUseID)
@@ -919,6 +815,9 @@ func (run *callmeterRun) recordStartCwd() {
 		}
 		return tx.UpsertCall(run.ctx, start, callmeter.FillEmpty)
 	})
+	// A PostToolUse that landed first parsed from the directory the command
+	// ended in; the write above dropped those parts.
+	run.parseCommand()
 }
 
 // inputColumns sets the call's sanitized input and its test runner when the
@@ -1047,7 +946,7 @@ func (run *callmeterRun) responseColumns(call *callmeter.Call) *callmeter.Agent 
 func (run *callmeterRun) recordBatch() {
 	p := run.payload
 	if len(p.ToolCalls) == 0 {
-		run.fault(callmeter.StagePayload, "", errors.New(callmeter.BatchWithoutCalls))
+		run.lose(callmeter.StagePayload, "", errors.New(callmeter.BatchWithoutCalls), payloadUnreadable)
 		return
 	}
 	transcript := p.TranscriptPath
@@ -1059,8 +958,10 @@ func (run *callmeterRun) recordBatch() {
 	// call, no request and no transcript fault (recordAgent's exemption,
 	// shared by callmeter.UntypedAgentMissingTranscript).
 	if callmeter.UntypedAgentMissingTranscript(p.AgentID, p.AgentType, transcript) {
+		run.verdict = nothingOwed
 		return
 	}
+	named := slices.ContainsFunc(p.ToolCalls, func(call callmeterToolCall) bool { return call.ToolUseID != "" })
 	ids := make([]string, 0, len(p.ToolCalls))
 	calls := make([]callmeter.Call, 0, len(p.ToolCalls))
 	// What the batch knows of a call beside its delivery only fills: a call
@@ -1078,7 +979,12 @@ func (run *callmeterRun) recordBatch() {
 		}
 		if toolCall.ToolUseID == "" {
 			// Only this entry is lost: the batch's other calls and its request still land.
-			run.fault(callmeter.StagePayload, "", errors.New("PostToolBatch call carries no tool_use_id"))
+			nameless := errors.New("PostToolBatch call carries no tool_use_id")
+			if named {
+				run.fault(callmeter.StagePayload, "", nameless)
+			} else {
+				run.lose(callmeter.StagePayload, "", nameless, payloadUnreadable)
+			}
 			continue
 		}
 		call := run.base(toolCall.ToolUseID)
@@ -1105,9 +1011,9 @@ func (run *callmeterRun) recordBatch() {
 		// text alone says so, kept as an outcome label, never as that text.
 		var text string
 		if json.Unmarshal(toolCall.ToolResponse, &text) == nil {
-			if outcome, failed := callmeter.ResultOutcome(text); failed {
+			if label, failed := callmeter.CallOutcome(toolCall.ToolName, text); failed {
 				fill.Failed = callmeter.Ptr(true)
-				fill.Error = presentString(outcome)
+				fill.Error = presentString(label)
 				// That text is the call's whole output, as a failure's is.
 				fill.BytesReal = callmeter.Ptr(int64(len(text)))
 			}
@@ -1120,9 +1026,7 @@ func (run *callmeterRun) recordBatch() {
 	// A read that skipped bad lines still holds every other request
 	// (callmeter.LinesSkipped); a failed read holds none.
 	found, err := callmeter.FindRequests(transcript, ids)
-	if err != nil {
-		run.fault(callmeter.StageTranscript, ids[0], err)
-	}
+	run.transcriptRead(p.AgentID, ids[0], err, nil)
 	requests := map[string]*callmeter.Request{}
 	var order []string
 	provisional := ""
@@ -1210,7 +1114,7 @@ func (run *callmeterRun) request(key string) *callmeter.Request {
 func (run *callmeterRun) recordAgent(stopped bool) {
 	p := run.payload
 	if p.AgentID == "" {
-		run.fault(callmeter.StagePayload, "", fmt.Errorf("%s payload carries no agent_id", p.HookEventName))
+		run.lose(callmeter.StagePayload, "", fmt.Errorf("%s payload carries no agent_id", p.HookEventName), payloadUnreadable)
 		return
 	}
 	agent := callmeter.Agent{
@@ -1292,9 +1196,7 @@ func (run *callmeterRun) recordAgent(stopped bool) {
 	var totals, model *callmeter.Agent
 	// Totals read past a bad line are kept beside its fault (callmeter.LinesSkipped).
 	sum, err := run.settledAgentTotals(transcript)
-	if err != nil {
-		run.fault(callmeter.StageTranscript, "", fmt.Errorf("agent %s totals: %w", p.AgentID, err))
-	}
+	run.transcriptRead(p.AgentID, "", err, fmt.Errorf("agent %s totals: %w", p.AgentID, err))
 	if err == nil || callmeter.LinesSkipped(err) {
 		totals = &callmeter.Agent{
 			AgentID:     p.AgentID,
@@ -1308,21 +1210,32 @@ func (run *callmeterRun) recordAgent(stopped bool) {
 		if err := tx.UpsertAgent(run.ctx, agent, callmeter.Overwrite); err != nil {
 			return err
 		}
+		if err := tx.DropChatEndStop(run.ctx, p.AgentID); err != nil {
+			return err
+		}
 		// Read inside the write, after its first write took the lock, so two
 		// stops landing at once never both see themselves as the latest.
 		_, stopped, err := tx.AgentSpan(run.ctx, p.AgentID)
 		if err != nil {
 			return err
 		}
-		latest := !stopped.Valid || run.now >= stopped.Int64
-		if err := tx.UpsertAgent(run.ctx, stop, callmeter.KeepMax); err != nil {
+		// A stop's row is written last, so the stored events say what the
+		// agents row does not yet.
+		event, err := tx.LastAgentStopEvent(run.ctx, p.AgentID)
+		if err != nil {
 			return err
 		}
+		latest := (!stopped.Valid || run.now >= stopped.Int64) && run.now >= event
 		if err := tx.UpsertAgent(run.ctx, prompt, callmeter.FillEmpty); err != nil {
 			return err
 		}
 		if meta.ParentToolUseID != nil || meta.AgentType != nil {
 			if err := tx.UpsertAgent(run.ctx, meta, callmeter.FillEmpty); err != nil {
+				return err
+			}
+		}
+		if latest {
+			if err := tx.SetAgentStop(run.ctx, p.AgentID, callmeter.Verdict(p.LastAssistantMessage)); err != nil {
 				return err
 			}
 		}
@@ -1334,6 +1247,14 @@ func (run *callmeterRun) recordAgent(stopped bool) {
 		}
 		return tx.UpsertAgent(run.ctx, *model, callmeter.FillEmpty)
 	})
+	// The stop is stored once its sweep committed: an agent with none is read
+	// again (Store.SettledAgents).
+	run.last = func(tx *callmeter.Tx) error {
+		if run.cut {
+			return nil
+		}
+		return tx.UpsertAgent(run.ctx, stop, callmeter.KeepMax)
+	}
 	run.resolvePending(p.AgentID, transcript)
 	run.sweepRequests(p.AgentID, transcript, false)
 }
@@ -1352,13 +1273,13 @@ var agentSettle = 3 * time.Second
 // killed agent never writes one — and returns the last read. It waits on
 // another process's write, so it runs on the wall clock, never a test's fake.
 func (run *callmeterRun) settledAgentTotals(transcript string) (callmeter.AgentTotals, error) {
-	deadline := clock.Real.Now().Add(agentSettle)
+	deadline := settleClock.Now().Add(agentSettle)
 	for {
 		sum, err := callmeter.ReadAgentTotals(transcript, run.payload.PromptID)
-		if (err != nil && !callmeter.LinesSkipped(err)) || sum.Final || !clock.Real.Now().Before(deadline) {
+		if (err != nil && !callmeter.LinesSkipped(err)) || sum.Final || !settleClock.Now().Before(deadline) {
 			return sum, err
 		}
-		if err := clock.Real.Sleep(run.ctx, 25*time.Millisecond); err != nil {
+		if err := settleClock.Sleep(run.ctx, 25*time.Millisecond); err != nil {
 			return sum, fmt.Errorf("wait for the final message of %s: %w", transcript, err)
 		}
 	}
@@ -1386,11 +1307,9 @@ func (run *callmeterRun) resolvePending(agentID, transcript string) {
 		ids = append(ids, request.CallIDs...)
 	}
 	found, err := callmeter.FindRequests(transcript, ids)
-	if err != nil {
-		run.fault(callmeter.StageTranscript, ids[0], err)
-		if !callmeter.LinesSkipped(err) {
-			return
-		}
+	run.transcriptRead(agentID, ids[0], err, nil)
+	if err != nil && !callmeter.LinesSkipped(err) {
+		return
 	}
 	run.write(ids[0], func(tx *callmeter.Tx) error {
 		return tx.ResolvePendingFrom(run.ctx, pending, found, callmeter.SourceHook)
@@ -1473,10 +1392,21 @@ func (run *callmeterRun) sweepSession(allAgents bool) {
 	}
 }
 
-// sweepRequests writes every request of one chat's or sub-agent's transcript
-// (callmeter.ReadTranscript) through Tx.SettleRequest, and the marks of the
-// same read the store lacks through Tx.PutMarks. Every transcript and store
-// read happens before the write closure, which only writes. settle waits, as
+// sweepBatch is how many requests one write transaction of a sweep settles. A
+// request is a dozen statements, up to 20 ms on a loaded machine, and the
+// writers with the shortest waits (a sync hook, `callmeter meter`) give up after
+// about a second.
+const sweepBatch = 10
+
+// sweepRequests writes the requests of one chat's or sub-agent's transcript
+// (callmeter.ReadTranscript) that the store does not hold as the transcript
+// does (Store.RequestUnsettled) through Tx.SettleRequest, sweepBatch to a
+// transaction, and the marks of the same read the store lacks through
+// Tx.PutMarks with the last, which also infers the unrecorded compactions
+// (Tx.InferCompactions). Every Stop reads the whole transcript again, so
+// writing all of it each time held the write lock for the length of the chat.
+// Every transcript and store read happens before the write closures, which only
+// write; a sweep cut short is finished by the next. settle waits, as
 // SubagentStop does, until the last message is on disk: Claude Code fires the
 // hook before flushing it. A path holding no transcript file is skipped, as
 // resolveAgentsPending skips one: an untyped internal agent and a session run
@@ -1488,17 +1418,17 @@ func (run *callmeterRun) sweepRequests(agentID, transcript string, settle bool) 
 		return
 	}
 	if info, err := os.Stat(transcript); errors.Is(err, fs.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
+		if agentID == "" && err != nil {
+			run.observe(err)
+		}
 		return
 	}
 	read, err := run.transcriptRequests(transcript, settle)
-	if err != nil {
-		run.fault(callmeter.StageTranscript, "", fmt.Errorf("requests of %s: %w", transcript, err))
-		if !callmeter.LinesSkipped(err) {
-			return
-		}
+	run.transcriptRead(agentID, "", err, fmt.Errorf("requests of %s: %w", transcript, err))
+	if err != nil && !callmeter.LinesSkipped(err) {
+		return
 	}
-	requests := read.Requests
-	if len(requests) == 0 && read.Marks.Empty() {
+	if len(read.Requests) == 0 && read.Marks.Empty() {
 		return
 	}
 	// A session with no run recorded yet back-fills nothing older than now:
@@ -1523,35 +1453,88 @@ func (run *callmeterRun) sweepRequests(agentID, transcript string, settle bool) 
 			marks = marks.Since(since, known)
 		}
 	}
-	if len(requests) == 0 && marks.Empty() {
+	requests, err := run.unsettled(read.Requests, agentID, since)
+	if err != nil {
+		run.fault(callmeter.StageStore, "", err)
+		return
+	}
+	// SessionEnd is a synchronous hook: the Stop before it, or a backfill,
+	// infers. A Stop with nothing to settle still does: a batch or a SessionEnd
+	// may have written the requests.
+	infers := p.HookEventName != callmeter.EventSessionEnd
+	if len(requests) == 0 && marks.Empty() && (!infers || len(read.Requests) == 0) {
 		return
 	}
 	seatDir := ""
 	if run.seat.dir != nil {
 		seatDir = *run.seat.dir
 	}
-	run.write("", func(tx *callmeter.Tx) error {
-		for _, read := range requests {
-			request := callmeter.Request{
-				RequestID:   read.MessageID,
-				SessionID:   callmeter.Ptr(p.SessionID),
-				PromptID:    presentString(read.PromptID),
-				Pending:     callmeter.Ptr(false),
-				Source:      callmeter.Ptr(callmeter.SourceHook),
-				ConfigDir:   run.seat.configDir,
-				SeatDir:     run.seat.dir,
-				AccountUUID: run.accountUUID(),
+	for {
+		batch := requests[:min(sweepBatch, len(requests))]
+		requests = requests[len(batch):]
+		if !run.write("", func(tx *callmeter.Tx) error {
+			for _, write := range batch {
+				if err := tx.SettleRequest(run.ctx, write.request, write.toolUseIDs, since); err != nil {
+					return err
+				}
 			}
-			if agentID != "" {
-				request.AgentID = callmeter.Ptr(agentID)
+			if len(requests) > 0 {
+				return nil
 			}
-			callmeter.ApplyUsage(&request, read.RequestUsage)
-			if err := tx.SettleRequest(run.ctx, request, read.ToolUseIDs, since); err != nil {
+			if err := tx.PutMarks(run.ctx, p.SessionID, agentID, seatDir, run.now, marks); err != nil || !infers {
 				return err
 			}
+			_, err := tx.InferCompactions(run.ctx, p.SessionID, agentID, seatDir, -1)
+			return err
+		}) || len(requests) == 0 {
+			return
 		}
-		return tx.PutMarks(run.ctx, p.SessionID, agentID, seatDir, run.now, marks)
-	})
+		if err := settleClock.Sleep(run.ctx, callmeter.WritePause); err != nil {
+			run.cut = true
+			run.lose(callmeter.StageStore, "", fmt.Errorf("pause the sweep of %s: %w", transcript, err),
+				verdict{outcome.Cut, outcome.Signal})
+			return
+		}
+		if run.overBudget() {
+			return
+		}
+	}
+}
+
+// sweptRequest is one request a sweep writes, with the calls it issued.
+type sweptRequest struct {
+	request    callmeter.Request
+	toolUseIDs []string
+}
+
+// unsettled is the rows of the transcript requests reads whose write would
+// change the store (Store.RequestUnsettled), in the transcript's order.
+func (run *callmeterRun) unsettled(reads []callmeter.TranscriptRequest, agentID string, since int64) ([]sweptRequest, error) {
+	var requests []sweptRequest
+	for _, read := range reads {
+		request := callmeter.Request{
+			RequestID:   read.MessageID,
+			SessionID:   callmeter.Ptr(run.payload.SessionID),
+			PromptID:    presentString(read.PromptID),
+			Pending:     callmeter.Ptr(false),
+			Source:      callmeter.Ptr(callmeter.SourceHook),
+			ConfigDir:   run.seat.configDir,
+			SeatDir:     run.seat.dir,
+			AccountUUID: run.accountUUID(),
+		}
+		if agentID != "" {
+			request.AgentID = callmeter.Ptr(agentID)
+		}
+		callmeter.ApplyUsage(&request, read.RequestUsage)
+		unsettled, err := run.store.RequestUnsettled(run.ctx, request, read.ToolUseIDs, since)
+		if err != nil {
+			return nil, err
+		}
+		if unsettled {
+			requests = append(requests, sweptRequest{request: request, toolUseIDs: read.ToolUseIDs})
+		}
+	}
+	return requests, nil
 }
 
 // transcriptRequests reads the transcript's requests and marks; settle re-reads until
@@ -1561,13 +1544,13 @@ func (run *callmeterRun) sweepRequests(agentID, transcript string, settle bool) 
 // interrupted mid-call never writes one), on the wall clock as
 // settledAgentTotals does. A transcript with no request is not waited on.
 func (run *callmeterRun) transcriptRequests(transcript string, settle bool) (callmeter.TranscriptRead, error) {
-	deadline := clock.Real.Now().Add(agentSettle)
+	deadline := settleClock.Now().Add(agentSettle)
 	for {
 		read, err := callmeter.ReadTranscript(transcript, run.payload.PromptID)
-		if (err != nil && !callmeter.LinesSkipped(err)) || !settle || read.Final || len(read.Requests) == 0 || !clock.Real.Now().Before(deadline) {
+		if (err != nil && !callmeter.LinesSkipped(err)) || !settle || read.Final || len(read.Requests) == 0 || !settleClock.Now().Before(deadline) {
 			return read, err
 		}
-		if err := clock.Real.Sleep(run.ctx, 25*time.Millisecond); err != nil {
+		if err := settleClock.Sleep(run.ctx, 25*time.Millisecond); err != nil {
 			return read, fmt.Errorf("wait for the final message of %s: %w", transcript, err)
 		}
 	}
@@ -1591,10 +1574,10 @@ func (run *callmeterRun) awaitResults(
 				missing = append(missing, id)
 			}
 		}
-		if len(missing) == 0 || run.spent() || !clock.Real.Now().Before(began.Add(unfinishedSettle)) {
+		if len(missing) == 0 || run.spent() || !settleClock.Now().Before(began.Add(unfinishedSettle)) {
 			return found, readErr
 		}
-		if err := clock.Real.Sleep(run.ctx, 25*time.Millisecond); err != nil {
+		if err := settleClock.Sleep(run.ctx, 25*time.Millisecond); err != nil {
 			return found, fmt.Errorf("wait for the results of %s: %w", transcript, err)
 		}
 		info, err := os.Stat(transcript)
@@ -1643,7 +1626,7 @@ func (run *callmeterRun) resolveUnfinished() {
 			continue
 		}
 		ids := idsOf[transcript]
-		began := clock.Real.Now()
+		began := settleClock.Now()
 		size := int64(-1)
 		if !run.deadline.IsZero() {
 			if info, err := os.Stat(transcript); err == nil {
@@ -1702,16 +1685,17 @@ func (run *callmeterRun) resolveUnfinished() {
 }
 
 // write runs one event's writes in one transaction, the run's own rows with
-// them (runRows); a failure is a store fault. fn nil writes the run's rows only.
+// them (runRows), and reports whether it committed; a failure is a store fault.
+// fn nil writes the run's rows only.
 // While the run's event is not accounted for, the signal handler is held off
 // from the moment the batch holds the store's write lock until it committed
 // or, failed, until its fault row was written when the store is free at once
 // (faultHeld); never across the wait for a busy store, the fault's included,
 // so a signal during that wait is decided at once.
-func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) {
+func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) (committed bool) {
 	run.batches++
 	if run.gaveUp {
-		return
+		return false
 	}
 	var hold termHold
 	held := false
@@ -1727,24 +1711,29 @@ func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) {
 				return err
 			}
 		}
-		return run.runRows(tx)
+		if err := run.runRows(tx); err != nil {
+			return err
+		}
+		if run.pending {
+			return nil
+		}
+		return run.end(tx)
 	})
 	if err != nil {
-		run.faultHeld(&hold, held, false, callmeter.StageStore, toolUseID, err)
-		return
+		run.cut = true
+		run.faultHeld(&hold, held, false, callmeter.StageStore, toolUseID, err, verdict{})
+		return false
 	}
-	hold.account()
-	run.accounted = true
+	run.stored = run.transcript
+	run.withdrawn = nil
+	run.wrote = true
+	run.out.Committed()
 	if afterEventCommit != nil {
 		afterEventCommit()
 	}
+	return true
 }
 
-// fault says a failure to record: stderr and callmeter.log always, and a
-// faults row when the store is open. While the run's event is not accounted
-// for, a fault with no store or one the store refuses leaves the run's
-// missed.log line instead (giveUp); after it, such a fault is logged only, and
-// so is every fault of a run that gave up.
 // accountUUID is the account the seat is signed in to as this run writes a
 // request: nil for a seat with no subscription sign-in or an unresolved account
 // file. An unreadable file is a fault, once per run, and the request lands
@@ -1765,138 +1754,127 @@ func (run *callmeterRun) accountUUID() *string {
 	return run.account
 }
 
+// fault says a failure that left the run going on with less: a row of the
+// plugin log always, and a faults row when the store is open. While the run's
+// outcome is not counted, a fault with no store, or one the store refuses, ends
+// the run with its missed.log line instead (giveUp); after it, such a fault is
+// logged only, and so is every fault of a run that gave up.
 func (run *callmeterRun) fault(stage, toolUseID string, cause error) {
-	run.faultRow(false, stage, toolUseID, cause)
+	run.faultRow(false, stage, toolUseID, cause, verdict{})
 }
 
 // faultOnce is fault for a failure that lasts across hooks: the faults row is
 // written once per session, stage and error text, a repeat only logged.
 func (run *callmeterRun) faultOnce(stage, toolUseID string, cause error) {
-	run.faultRow(true, stage, toolUseID, cause)
+	run.faultRow(true, stage, toolUseID, cause, verdict{})
 }
 
-func (run *callmeterRun) faultRow(once bool, stage, toolUseID string, cause error) {
+// lose is fault for what the run did not record: its row carries lost, the
+// run's own outcome, which is counted in the row's transaction.
+func (run *callmeterRun) lose(stage, toolUseID string, cause error, lost verdict) {
+	run.verdict = lost
+	run.faultRow(false, stage, toolUseID, cause, lost)
+}
+
+func (run *callmeterRun) faultRow(once bool, stage, toolUseID string, cause error, lost verdict) {
 	if run.gaveUp {
-		faultlog.Failure(run.stderr, run.sink, stage, run.payload.SessionID, toolUseID, cause)
+		run.say(stage, toolUseID, cause, pluginlog.Row{})
 		return
 	}
 	var hold termHold
 	defer func() { hold.release() }()
-	run.faultHeld(&hold, false, once, stage, toolUseID, cause)
+	run.faultHeld(&hold, false, once, stage, toolUseID, cause, lost)
 }
 
 // faultHeld is fault with the caller's hold on the signal handler, released by
 // the caller: held is true when the caller already took it (write, after its
-// batch failed), otherwise faultHeld takes it into hold, for a fault row once
-// that row's transaction holds the store's write lock (AddFaultHeld), never
-// across the wait for a busy store. once is callmeter.Fault.Once.
-func (run *callmeterRun) faultHeld(hold *termHold, held, once bool, stage, toolUseID string, cause error) {
+// batch failed, whose event is then what the run lost), otherwise faultHeld
+// takes it into hold once its own transaction holds the store's write lock,
+// never across the wait for a busy store. once is callmeter.Fault.Once.
+func (run *callmeterRun) faultHeld(hold *termHold, held, once bool, stage, toolUseID string, cause error, lost verdict) {
 	take := func() {
 		if !held {
 			*hold, held = run.state.hold(), true
 		}
 	}
-	if callmeter.IsBusy(cause) && !run.accounted {
+	if callmeter.IsBusy(cause) && !run.out.Counted() {
 		take()
-		run.giveUpBusy(*hold, stage, toolUseID, cause)
+		run.giveUp(cause)
+		run.say(stage, toolUseID, cause, pluginlog.Row{Event: "store-busy-gave-up", Where: "internal/hookentry/callmeter.go#giveUp",
+			Msg: "another writer held the store past this hook's wait; the event went unrecorded"})
 		return
 	}
-	session := run.payload.SessionID
 	var row pluginlog.Row
 	if errors.As(cause, new(*sessionEndBudgetSpent)) {
 		row = pluginlog.Row{Level: "info", Event: "session-end-budget-spent", Where: "internal/hookentry/callmeter.go#sessionEndBudget"}
 	}
-	faultlog.FailureAt(run.stderr, run.sink, stage, session, toolUseID, cause, row)
+	run.say(stage, toolUseID, cause, row)
 	if run.store == nil { // no store opened (OpenDBWaiting), or it closed
 		take()
-		run.giveUp(*hold, toolUseID, cause)
+		run.giveUp(cause)
 		return
 	}
-	fault := callmeter.Fault{TS: run.now, SessionID: session, ToolUseID: toolUseID, Stage: stage, Error: cause.Error(), Once: once}
+	if held && !run.out.Counted() {
+		lost = verdict{outcome.Failed, callmeter.StoreFailureCause(cause)}
+		run.verdict = lost
+	}
+	fault := callmeter.Fault{TS: run.now, SessionID: run.payload.SessionID, AgentID: run.payload.AgentID, ToolUseID: toolUseID, Stage: stage,
+		Error: cause.Error(), Once: once, Op: run.out.Op(), Outcome: lost.word, Cause: lost.cause}
+	write := func(tx *callmeter.Tx) error {
+		if err := tx.AddFault(run.ctx, fault); err != nil || lost.word == "" {
+			return err
+		}
+		return run.end(tx)
+	}
 	if held && hold.locked {
 		// A failed batch's hold: its fault row goes in under it when the store
 		// is free at once, so a signal that waited on the batch is judged by
 		// that row. A writer that took the store since the rollback is waited
 		// out without the hold, a signal meanwhile decided at once.
-		written, err := run.store.AddFaultIfFree(run.ctx, fault)
+		written, err := run.store.BatchIfFree(run.ctx, write)
 		if err != nil {
-			faultlog.Failure(run.stderr, run.sink, callmeter.StageStore, session, toolUseID, err)
+			run.say(callmeter.StageStore, toolUseID, err, pluginlog.Row{})
 		}
 		switch {
 		case written: // the row stands, whatever failed after its commit
-			hold.account()
-			run.accounted = true
+			run.out.Committed()
 			return
 		case err == nil: // busy
 			hold.release()
 			*hold, held = termHold{}, false
 		default:
-			run.giveUp(*hold, toolUseID, err)
+			run.giveUp(err)
 			return
 		}
 	}
-	err := run.store.AddFaultHeld(run.ctx, fault, take)
-	if err != nil {
-		faultlog.Failure(run.stderr, run.sink, callmeter.StageStore, session, toolUseID, err)
+	if err := run.store.BatchHeld(run.ctx, take, write); err != nil {
+		run.say(callmeter.StageStore, toolUseID, err, pluginlog.Row{})
 		take()
-		run.giveUp(*hold, toolUseID, err)
+		run.giveUp(err)
 		return
 	}
-	hold.account()
-	run.accounted = true
+	run.out.Committed()
 }
 
-// giveUp ends a run whose store could take neither its event nor the fault
-// saying so, before that event was accounted for: one missed.log line
-// `store unavailable: {class}` (callmeter.StoreFailureClass of cause, never
-// its text; `terminated by store busy` when cause is a busy store) carries the
-// event and session to the next run that reaches the store (IngestMissed), and
-// the run is accounted for and writes nothing more. A run already accounted
-// for leaves no line. cause is already said; hold is the caller's, as in
-// faultHeld.
-func (run *callmeterRun) giveUp(hold termHold, toolUseID string, cause error) {
-	if run.accounted {
+// giveUp ends a run whose store stayed locked for its whole wait, or could take
+// neither its event nor the fault saying so, before its outcome was counted:
+// one missed.log line, `terminated by store busy` or `store unavailable:
+// {class}` (callmeter.StoreFailureClass of cause, never its text), carries the
+// event and its ids to the next run that reaches the store
+// (callmeter.IngestMissed), so report-time recovery sees them (endLost), and
+// the run writes nothing more. The event itself is not recorded and nothing
+// replays it. A run counted already leaves no line. cause is already said; the
+// caller holds off the signal handler.
+func (run *callmeterRun) giveUp(cause error) {
+	if run.out.Counted() {
 		return
 	}
-	reason := callmeter.StoreUnavailableReason + callmeter.StoreFailureClass(cause)
+	reason := outcome.StoreUnavailableReason + callmeter.StoreFailureClass(cause)
 	if callmeter.IsBusy(cause) {
-		reason = callmeter.TerminatedByStoreBusy
+		reason = outcome.TerminatedByStoreBusy
 	}
-	run.leaveMissedLine(hold, toolUseID, reason)
-}
-
-// leaveMissedLine appends the run's own missed.log line with reason, accounts
-// the run for and stops its store work (gaveUp); a failed append is said, and
-// reported false: the event is then lost uncounted, no fault will name it.
-func (run *callmeterRun) leaveMissedLine(hold termHold, toolUseID, reason string) (appended bool) {
-	session := run.payload.SessionID
-	err := AppendMissed(run.missed, run.payload.HookEventName, session, reason, clock.Real.Now())
-	if err != nil {
-		faultlog.FailureAt(run.stderr, run.sink, callmeter.StageTerminated, session, toolUseID, err, pluginlog.Row{Event: "append-missed", Where: "internal/hookentry/callmeter.go#leaveMissedLine"})
-	}
-	hold.account()
-	run.accounted = true
+	_ = run.out.Missed(outcome.Failed, callmeter.StoreFailureCause(cause), reason) // said by Missed
 	run.gaveUp = true
-	return err == nil
-}
-
-// giveUpBusy ends a run whose store stayed locked for its whole wait before
-// its event was accounted for: the failure is said, one missed.log line
-// `terminated by store busy` carries the event and session so report-time
-// recovery still sees them (IngestMissed, endLost), and the run is accounted
-// for and writes nothing more (gaveUp). The event itself is not recorded and
-// nothing replays it; the line only counts it, as a `terminated` fault at the
-// next ingest, so the gap shows in the reports. The plugin log row is therefore
-// a warning saying the event went unrecorded and is counted when that line
-// landed; when the append failed too the loss is not even counted and the row
-// stays an error. hold is the caller's, as in faultHeld.
-func (run *callmeterRun) giveUpBusy(hold termHold, stage, toolUseID string, cause error) {
-	queued := run.leaveMissedLine(hold, toolUseID, callmeter.TerminatedByStoreBusy)
-	row := pluginlog.Row{Event: "store-busy-gave-up", Where: "internal/hookentry/callmeter.go#giveUpBusy"}
-	if queued {
-		row.Level, row.Msg = "warning", "another writer held the store past this hook's wait; the event went unrecorded and is counted as a terminated fault from missed.log: "+cause.Error()
-	}
-	faultlog.FailureAt(run.stderr, run.sink, stage, run.payload.SessionID, toolUseID, cause, row)
 }
 
 func presentString(value string) *string {

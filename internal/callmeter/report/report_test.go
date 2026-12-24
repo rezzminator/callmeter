@@ -130,6 +130,31 @@ func TestPruneExpiredOverAnIncompleteSchemaSaysItSkipped(t *testing.T) {
 	}
 }
 
+// A topic over a store that could not complete its schema says what it did not
+// read instead of failing or leaving it out.
+func TestTopicsOverAnIncompleteSchemaSayWhatTheyDidNotRead(t *testing.T) {
+	ctx := context.Background()
+	store := incompleteStore(t)
+	looked, err := Look(ctx, store, Filter{}, testNow)
+	want := "looked at: all time; " + notGained("loss counts") + ": hook runs, losses and chats without cost not read"
+	if err != nil || looked.Line() != want {
+		t.Fatalf("Look = %v, %v; want the line %q", looked, err, want)
+	}
+	for name, c := range map[string]struct {
+		topic func(context.Context, *callmeter.Store, Filter, NameOf) (*Table, error)
+		note  string
+	}{
+		"recording": {Recording, notGained("loss counts")},
+		"events":    {Events, notGained("compactions table")},
+		"waiting":   {Waiting, notGained("prompt origin column") + "; a wait a prompt ended is left out"},
+	} {
+		table, err := c.topic(ctx, store, Filter{}, nil)
+		if err != nil || !slices.Contains(table.Notes, c.note) {
+			t.Errorf("%s = %+v, %v; want the note %q", name, table, err, c.note)
+		}
+	}
+}
+
 // TestPruneExpiredWithoutARetentionKeepsEveryRow: a store with no retention,
 // the default, loses nothing to a report however old its rows are.
 func TestPruneExpiredWithoutARetentionKeepsEveryRow(t *testing.T) {
@@ -809,6 +834,26 @@ func TestPendingNotesNameTheirReason(t *testing.T) {
 	pending("t_ended", "s_ended")
 	pending("t_ended2", "s_ended")
 	pending("t_unread", "s_unread")
+	// A fault naming the provisional request's own id, with no calls row.
+	seedRequest(t, store, callmeter.Request{
+		RequestID: callmeter.ProvisionalKey("t_nocall"), SessionID: callmeter.Ptr("s_nocall"), TS: callmeter.Ptr(ms(2 * time.Hour)),
+		Pending: callmeter.Ptr(true),
+	})
+	// A fault naming a call of a request whose id is no provisional one.
+	seedRequest(t, store, callmeter.Request{
+		RequestID: "msg_joined", SessionID: callmeter.Ptr("s_joined"), TS: callmeter.Ptr(ms(2 * time.Hour)), Pending: callmeter.Ptr(true),
+	})
+	seed(t, store, callmeter.Call{
+		ToolUseID: "t_joined", SessionID: callmeter.Ptr("s_joined"), TS: callmeter.Ptr(ms(2 * time.Hour)),
+		Tool: callmeter.Ptr("Bash"), RequestID: callmeter.Ptr("msg_joined"),
+	})
+	for session, id := range map[string]string{"s_nocall": "t_nocall", "s_joined": "t_joined"} {
+		if err := store.AddFault(ctx, callmeter.Fault{
+			TS: ms(2 * time.Hour), SessionID: session, ToolUseID: id, Stage: callmeter.StageTranscript, Error: "read transcript: no such file",
+		}); err != nil {
+			t.Fatalf("AddFault: %v", err)
+		}
+	}
 	seedEvent(t, store, callmeter.Event{EventID: "e1", Event: callmeter.EventSessionEnd, TS: ms(time.Hour), SessionID: callmeter.Ptr("s_ended")})
 	if err := store.AddFault(ctx, callmeter.Fault{
 		TS: ms(2 * time.Hour), SessionID: "s_unread", ToolUseID: "t_unread", Stage: callmeter.StageTranscript,
@@ -822,7 +867,7 @@ func TestPendingNotesNameTheirReason(t *testing.T) {
 	}
 	out := render(t, table)
 	for _, want := range []string{
-		"1 requests still pending (its transcript could not be read): context size unknown, not counted",
+		"3 requests still pending (its transcript could not be read): context size unknown, not counted",
 		"2 requests still pending (its session ended before the transcript held it): context size unknown, not counted",
 		"1 requests still pending (its session has not ended: still live, or killed before its Stop): context size unknown, not counted",
 	} {

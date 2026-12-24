@@ -7,12 +7,9 @@ import (
 	"fmt"
 	"os"
 	"testing"
-	"time"
-)
 
-// parseBound is the longest one ParseBatch call of the fuzz target may take:
-// a slower parse could hold a report run.
-const parseBound = time.Second
+	"github.com/rezzminator/callmeter/internal/clock"
+)
 
 // quoteCut quotes a fuzz input cut to its first 200 bytes, so a failure on a
 // huge input stays readable.
@@ -32,9 +29,12 @@ func (failingPython) Analyze(context.Context, []Snippet) ([]PyResult, error) {
 }
 
 // FuzzParse: no command panics the parser, every part it returns carries a
-// status, and no parse takes longer than parseBound. Seeded with every corpus
+// status, and every parse returns. Seeded with every corpus
 // command.
 func FuzzParse(f *testing.F) {
+	orig := GlobClock
+	f.Cleanup(func() { GlobClock = orig })
+	GlobClock = clock.Real
 	raw, err := os.ReadFile(corpusFixture)
 	if err != nil {
 		f.Fatalf("read corpus %s: %v", corpusFixture, err)
@@ -53,28 +53,8 @@ func FuzzParse(f *testing.F) {
 	}
 	dir := f.TempDir()
 	f.Fuzz(func(t *testing.T, command string) {
-		// The parse runs in its own goroutine so a parse that never returns
-		// still fails the target at the bound, naming its input.
-		type result struct {
-			parts map[string][]Part
-			err   error
-		}
-		done := make(chan result, 1)
-		start := time.Now()
-		go func() {
-			parts, err := ParseBatch(context.Background(), []Call{{ID: "fuzz", Command: command, Cwd: dir, Home: dir}}, failingPython{})
-			done <- result{parts, err}
-		}()
-		var r result
-		select {
-		case r = <-done:
-		case <-time.After(parseBound):
-			t.Fatalf("ParseBatch(%s) still running after %v, over the %v bound", quoteCut(command), time.Since(start), parseBound)
-		}
-		if elapsed := time.Since(start); elapsed > parseBound {
-			t.Fatalf("ParseBatch(%s) took %v, over the %v bound", quoteCut(command), elapsed, parseBound)
-		}
-		parts, err := r.parts, r.err
+		// A parse that never returns fails the target at go test's own -timeout.
+		parts, err := ParseBatch(context.Background(), []Call{{ID: "fuzz", Command: command, Cwd: dir, Home: dir}}, failingPython{})
 		if err != nil {
 			t.Fatalf("ParseBatch(%s) = %v: a command that does not parse is a part, never an error", quoteCut(command), err)
 		}

@@ -68,16 +68,36 @@ type Reading struct {
 	SessionID      *string
 }
 
-// key is the reading's identity: one account's (else one seat's) meter at one
-// percentage within one reset window. A redraw repeats it; it is stored once,
-// at the time it was first seen.
-func (r Reading) key() string {
+// window is the reading's meter in one reset window: one account's, else one
+// seat's.
+func (r Reading) window() string {
 	owner := r.Account.UUID
 	if owner == "" && r.SeatDir != nil {
 		owner = "seat:" + *r.SeatDir
 	}
-	return owner + "|" + r.Meter + "|" + strconv.FormatInt(r.ResetsAt, 10) + "|" +
-		strconv.FormatFloat(r.UsedPercentage, 'g', -1, 64)
+	return owner + "|" + r.Meter + "|" + strconv.FormatInt(r.ResetsAt, 10) + "|"
+}
+
+// key is the reading's identity: its window at one percentage. A redraw
+// repeats it; it is stored once, at the time it was first seen. A reading
+// below what the window had reached (fell) is either a chat redrawing an old
+// value or the first of a meter cleared before its reset, whose climb repeats
+// percentages already stored: it is stored once more per chat, so that climb is
+// kept and a redraw still adds nothing. A reading that names no chat (an
+// imported one) is stored once per hour whatever the window had reached: its
+// key must not depend on what else is stored, or importing one file again after
+// another would add rows.
+// shortcut: one chat across two clears of one window stores a repeated
+// percentage once; add the clear's number if that is ever seen.
+func (r Reading) key(fell bool) string {
+	key := r.window() + strconv.FormatFloat(r.UsedPercentage, 'g', -1, 64)
+	switch {
+	case r.SessionID == nil:
+		return key + "|h" + strconv.FormatInt(r.TS/time.Hour.Milliseconds(), 10)
+	case fell:
+		return key + "|" + *r.SessionID
+	}
+	return key
 }
 
 // ParseMeters reads the usage meters of a status line payload: every window of
@@ -149,20 +169,45 @@ func ParseMeters(payload []byte) (readings []Reading, sessionID string, err erro
 
 func validPercent(p *float64) bool { return p != nil && !math.IsNaN(*p) && *p >= 0 }
 
-// InsertReading stores r unless a reading with its key is stored already: the
-// first sighting keeps its ts. A store whose schema is incomplete holds no
-// meter_readings table yet: the reading is refused with an error, never
-// dropped in silence.
-func (t *Tx) InsertReading(ctx context.Context, r Reading) error {
+// InsertReading stores r unless a reading with its key is stored already, and
+// reports whether it added one: a stored reading is never altered. A fall to the
+// percentage its own chat reported last is that chat redrawing while idle, and
+// adds nothing. A store whose schema is incomplete holds no meter_readings table yet: the reading is
+// refused with an error, never dropped in silence.
+func (t *Tx) InsertReading(ctx context.Context, r Reading) (added bool, err error) {
 	if !t.complete {
-		return fmt.Errorf("callmeter store %s: meter reading %s not stored: the schema is incomplete", t.path, r.Meter)
+		return false, fmt.Errorf("callmeter store %s: meter reading %s not stored: the schema is incomplete", t.path, r.Meter)
 	}
-	if _, err := t.tx.ExecContext(ctx, `INSERT OR IGNORE INTO meter_readings
+	// The keys of one window share its prefix; "}" sorts right after "|".
+	var fell bool
+	from := r.window()
+	if err := t.tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(used_percentage) > ?, 0) FROM meter_readings
+		WHERE reading_id >= ? AND reading_id < ? AND ts < ?`,
+		r.UsedPercentage, from, strings.TrimSuffix(from, "|")+"}", r.TS).Scan(&fell); err != nil {
+		return false, fmt.Errorf("callmeter store %s: read the window of meter reading %s: %w", t.path, r.Meter, err)
+	}
+	if fell && r.SessionID != nil {
+		var redraw bool
+		if err := t.tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT used_percentage = ? FROM meter_readings
+			WHERE reading_id >= ? AND reading_id < ? AND ts < ? AND session_id = ? ORDER BY ts DESC LIMIT 1), 0)`,
+			r.UsedPercentage, from, strings.TrimSuffix(from, "|")+"}", r.TS, *r.SessionID).Scan(&redraw); err != nil {
+			return false, fmt.Errorf("callmeter store %s: read the chat's last meter reading %s: %w", t.path, r.Meter, err)
+		}
+		if redraw {
+			return false, nil
+		}
+	}
+	result, err := t.tx.ExecContext(ctx, `INSERT OR IGNORE INTO meter_readings
 		(reading_id, ts, meter, used_percentage, resets_at, account_uuid, organization_uuid, rate_limit_tier, seat_dir, host, session_id)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.key(), r.TS, r.Meter, r.UsedPercentage, r.ResetsAt, nullable(r.Account.UUID), nullable(r.Account.OrganizationUUID),
-		nullable(r.Account.RateLimitTier), r.SeatDir, r.Host, r.SessionID); err != nil {
-		return fmt.Errorf("callmeter store %s: insert meter reading %s: %w", t.path, r.Meter, err)
+		r.key(fell), r.TS, r.Meter, r.UsedPercentage, r.ResetsAt, nullable(r.Account.UUID), nullable(r.Account.OrganizationUUID),
+		nullable(r.Account.RateLimitTier), r.SeatDir, r.Host, r.SessionID)
+	if err != nil {
+		return false, fmt.Errorf("callmeter store %s: insert meter reading %s: %w", t.path, r.Meter, err)
 	}
-	return nil
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("callmeter store %s: insert meter reading %s: %w", t.path, r.Meter, err)
+	}
+	return rows > 0, nil
 }

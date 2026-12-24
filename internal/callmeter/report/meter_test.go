@@ -76,3 +76,31 @@ func TestMeterPricesEachAccountWindowFromItsRequests(t *testing.T) {
 		"/seats/two|default_claude_max_20x|five_hour|2026-09-23 14:00|1|5|5|-|-|-|-",
 	)
 }
+
+// TestMeterGivesAClearedWindowOneRowPerClimb: the climb after the clear counts
+// its own spend; two seats and two roundings of the reset time are one window,
+// and what an idle chat shows after the reset is no reading of it.
+func TestMeterGivesAClearedWindowOneRowPerClimb(t *testing.T) {
+	store := openStore(t)
+	resets := testNow.Add(-time.Hour)
+	for i, r := range []struct {
+		seat   string
+		age    time.Duration
+		pct    float64
+		jitter time.Duration
+	}{{"one", 60, 50, 0}, {"two", 40, 0, time.Minute}, {"one", 30, 5, 0}, {"two", 20, 10, 0}, {"one", 0, 30, 0}} {
+		exec(t, store, `INSERT INTO meter_readings (reading_id, ts, meter, used_percentage, resets_at, account_uuid, seat_dir)
+			VALUES (?, ?, 'seven_day', ?, ?, 'aaaa1111', ?)`, i, ms(r.age*time.Hour), r.pct, resets.Add(r.jitter).UnixMilli(), r.seat)
+	}
+	for i, age := range []time.Duration{70, 25} {
+		exec(t, store, `INSERT INTO requests (request_id, ts, model, cost_usd_micros, account_uuid)
+			VALUES (?, ?, 'claude-opus-5-5', 10000000, 'aaaa1111')`, i, ms(age*time.Hour))
+	}
+	table, err := Meter(context.Background(), store, Filter{}, chatOf)
+	if err != nil {
+		t.Fatalf("Meter: %v", err)
+	}
+	wantRows(t, table,
+		"aaaa1111|-|seven_day|2026-09-23 11:00|3|0|10|10.00|1.00|100|1.00",
+		"aaaa1111|-|seven_day|2026-09-23 11:00|1|50|50|10.00|0.20|20|-")
+}

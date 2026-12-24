@@ -35,10 +35,13 @@ func seedEvents(t *testing.T, store *callmeter.Store) {
 func TestEventsCountsByKindAndValueWithFirstAndLast(t *testing.T) {
 	store := openStore(t)
 	seedEvents(t, store)
+	exec(t, store, `INSERT INTO compactions (entry_id, session_id, ts, source) VALUES ('c1', 's1', ?, NULL), ('inferred:q', 's1', ?, 'inferred')`,
+		ms(time.Hour), ms(time.Hour))
 	table, err := Events(context.Background(), store, Filter{}, chatOf)
 	if err != nil {
 		t.Fatalf("Events: %v", err)
 	}
+	hasNote(t, table, "compactions: 1 recorded, 1 inferred from a context that fell by half")
 	wantHeader(t, table, "EVENT", "VALUE", "COUNT", "FIRST", "LAST")
 	wantRows(t, table,
 		"SessionStart|startup|2|2026-09-23 07:00|2026-09-23 08:00",

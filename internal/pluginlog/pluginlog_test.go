@@ -83,3 +83,31 @@ func TestRecordCapsAFullLevelFile(t *testing.T) {
 		}
 	}
 }
+
+// TestRecordStartsAFreshLineAfterATornAppend: an append cut short (a full disk) leaves a partial line; the next row
+// starts on its own line, so at most the torn row is lost. A whole last line and an empty file gain nothing.
+func TestRecordStartsAFreshLineAfterATornAppend(t *testing.T) {
+	at := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	row := `{"ts":"2026-11-01T12:00:00.000Z","plugin":"callmeter","version":"1.2.3","level":"error","event":"e","msg":"m","where":"w"}` + "\n"
+	for _, tc := range []struct{ name, before, want string }{
+		{"a torn row", `{"ts":"2026-11-01T11:`, `{"ts":"2026-11-01T11:` + "\n" + row},
+		{"a whole row", "{}\n", "{}\n" + row},
+		{"an empty file", "", row},
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "errors.jsonl")
+		if err := os.WriteFile(path, []byte(tc.before), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var screen bytes.Buffer
+		New("callmeter", "1.2.3", dir, &screen, func() time.Time { return at }).
+			Record(Row{Level: "error", Event: "e", Msg: "m", Where: "w"})
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s: read %s: %v; screen %q", tc.name, path, err, screen.String())
+		}
+		if string(got) != tc.want {
+			t.Errorf("%s: %s = %q, want %q", tc.name, path, got, tc.want)
+		}
+	}
+}

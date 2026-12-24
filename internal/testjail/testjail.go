@@ -12,11 +12,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/rezzminator/callmeter/internal/clock"
 )
 
 // clearedEnv are the variables a jail empties: none belongs to a test unless
 // it sets one with t.Setenv.
-var clearedEnv = []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_EFFORT", "CALLMETER_BIN", "CALLMETER_COST_LEDGER_DIR", "PLUGIN_LOG_DIR", "CALLMETER_RETENTION_DAYS"}
+var clearedEnv = []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_EFFORT", "CALLMETER_BIN", "CALLMETER_COST_LEDGER_DIR", "PLUGIN_LOG_DIR", "CALLMETER_RETENTION_DAYS", "CALLMETER_HOSTS", "CALLMETER_UNHOOKED_ROOTS"}
 
 // Run jails the process, runs the package's tests and removes the jail. It
 // returns a non-zero code, running no test, when the jail cannot be built:
@@ -27,6 +30,8 @@ var clearedEnv = []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE
 // one spelling and fits under a unix socket's path cap. HOME, CALLMETER_HOME
 // and XDG_STATE_HOME are fresh directories under one jail root.
 func Run(m *testing.M) int {
+	// No test fails because a slow machine outran a product bound (clock.Bound).
+	clock.SetBoundFloor(time.Hour)
 	base, err := canonicalBase()
 	if err != nil {
 		warnSetup("no canonical temp base: %v", err)
@@ -78,6 +83,9 @@ func run(tests func() int, base string) int {
 		"TMPDIR":         base,
 		"CALLMETER_HOME": filepath.Join(root, "callmeter"),
 		"XDG_STATE_HOME": filepath.Join(root, "state"),
+		// A test never raises an alarm or starts the self check.
+		"CALLMETER_ALARMS":     "off",
+		"CALLMETER_SELF_CHECK": "off",
 	}
 	for _, dir := range []string{home, jailed["CALLMETER_HOME"], jailed["XDG_STATE_HOME"]} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {

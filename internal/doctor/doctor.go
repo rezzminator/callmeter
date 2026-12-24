@@ -2,11 +2,16 @@
 // RFC3339]`, run by plugins/callmeter/libexec/doctor: one line per check on
 // stdout, `{ok|WARN|FAIL} {check}: {text}[ — fix: {fix}]`, read-only. The
 // shared base comes first (log-dir, errors, warnings, lock, log-size), then
-// callmeter's own (store, config, missed, binary).
+// callmeter's own (store, config, missed, binary), then the watch's
+// (default-logs, disk, modes, last-event, lost-events, write-hold, coverage,
+// self-check, redact-check).
 //
 // Entry points:
 //   - CLI: the `doctor` subcommand: flags, then every line, exit 0; 2 on a usage error.
 //   - Run: every check's lines for one environment.
+//   - Announce: the alarms a SessionStart owes the person (checks.go).
+//
+// Other files: checks.go, the alarm registry and the watch's checks.
 package doctor
 
 import (
@@ -25,6 +30,8 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+
+	"github.com/rezzminator/callmeter/internal/callmeter/command"
 
 	"github.com/rezzminator/callmeter/internal/config"
 	"github.com/rezzminator/callmeter/internal/paths"
@@ -80,34 +87,62 @@ type event struct {
 // absent here is WARN with no fix; a warning event absent here is only counted.
 // FAIL marks an event that lost a recorded event.
 var events = map[string]event{
-	"store-failed":            {Fail, "another process held callmeter.db or the disk refused the write; `fuser` on the store names a holder, and the msg names the cause"},
-	"store-busy-gave-up":      {Fail, "a writer held callmeter.db's write lock past a hook's busy wait; find it with `fuser` on the store and let it finish"},
-	"ledger-store-busy":       {Warn, "a writer held callmeter.db during a cost-ledger ingest; its lines wait for the next hook, and frequent rows name a long writer `fuser` on the store finds"},
-	"hook-panic":              {Fail, "a callmeter bug: report the row's msg with the plugin version"},
-	"hook-terminated":         {Fail, "the hook was killed before its event was stored; frequent rows mean the host is overloaded"},
-	"append-missed":           {Fail, "an event was lost uncounted: make the plugin log directory writable"},
-	"payload-unparsable":      {Warn, "the msg names the input: a cost-ledger line means fixing the tool writing CALLMETER_COST_LEDGER_DIR; a hook payload means reporting it with the plugin version"},
-	"callmeter-log-failed":    {Warn, "make callmeter.log in the plugin log directory writable"},
-	"plugin-log-rows-dropped": {Warn, "make the plugin log directory writable; the dropped rows are gone"},
-	"missed-ingest-failed":    {Warn, "the missed.log lines wait for the next run; see the store line"},
-	"missed-count-failed":     {Warn, "see the store line"},
-	"config-failed":           {Warn, "correct or remove config.json under CALLMETER_HOME; reports refuse to run until then"},
-	"config-env-invalid":      {Warn, "set CALLMETER_RETENTION_DAYS to an integer from 0 to 36500, or unset it"},
-	"report-failed":           {Warn, "the msg names the cause; rerun the report once it is fixed"},
-	"parse-failed":            {Warn, "the msg names the cause; the next report parses again"},
-	"price-failed":            {Warn, "the msg names the cause; the next report prices again"},
-	"classify-failed":         {Warn, "the msg names the cause"},
-	"redact-failed":           {Warn, "the msg names the cause; rerun `callmeter redact`"},
-	"transcript-unreadable":   {Warn, "the msg names the transcript and why it could not be read; make it readable"},
-	"recover-skipped":         {Warn, "a quiet session's transcript could not be read; make it readable"},
-	"recover-failed":          {Warn, "the next report recovers again; the msg names the cause"},
-	"prune-failed":            {Warn, "the next report prunes again; the msg names the cause"},
-	"older-rules-failed":      {Warn, "the next report counts again; the msg names the cause"},
-	"ledger-unreadable":       {Warn, "make CALLMETER_COST_LEDGER_DIR readable, or unset it"},
-	"host-unreadable":         {Warn, "the host name could not be read; sessions keep no host until it can"},
-	"log-capped":              {Warn, "a level file reached its cap and moved aside; find the event filling it"},
-	"installping-failed":      {Warn, "the anonymous install count was not sent; it retries the next day"},
-	"installping-id-replaced": {Warn, "the install id file held no UUID and was replaced"},
+	"store-failed":                   {Fail, "another process held callmeter.db or the disk refused the write; `fuser` on the store names a holder, and the msg names the cause"},
+	"store-busy-gave-up":             {Fail, "a writer held callmeter.db's write lock past a hook's busy wait; find it with `fuser` on the store and let it finish"},
+	"ledger-store-busy":              {Warn, "a writer held callmeter.db during a cost-ledger ingest; its lines wait for the next hook, and frequent rows name a long writer `fuser` on the store finds"},
+	"hook-panic":                     {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"hook-terminated":                {Fail, "the hook was killed before its event was stored; frequent rows mean the host is overloaded"},
+	"append-missed":                  {Fail, "an event was lost uncounted: make the plugin log directory writable"},
+	"meter-failed":                   {Fail, "a usage-meter reading was not stored; the msg names the cause"},
+	"meter-kept":                     {Warn, "a meter reading waits for a later run in readings.kept; see the store line"},
+	"meter-panic":                    {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"report-panic":                   {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"redact-panic":                   {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"classify-panic":                 {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"backfill-panic":                 {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"import-readings-panic":          {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"install-ping-panic":             {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"heartbeat-failed":               {Warn, "the time of the last recorded event is not kept: make CALLMETER_HOME writable"},
+	"run-count-failed":               {Warn, "a command's outcome was not counted; see the store line"},
+	"store-mode-failed":              {Warn, "the store or its folder stays readable by others: make them yours, or set them to 600 and 700 by hand"},
+	"log-level-invalid":              {Warn, "set CALLMETER_LOG_LEVEL to debug, info, warning or error, or unset it"},
+	"backfill-failed":                {Warn, "the msg names the cause; rerun `callmeter backfill`"},
+	"payload-unparsable":             {Warn, "the msg names the input: a cost-ledger line means fixing the tool writing CALLMETER_COST_LEDGER_DIR; a hook payload means reporting it with the plugin version"},
+	"plugin-log-rows-dropped":        {Warn, "make the plugin log directory writable; the dropped rows are gone"},
+	"missed-ingest-failed":           {Warn, "the missed.log lines wait for the next run; see the store line"},
+	"missed-count-failed":            {Warn, "see the store line"},
+	"config-failed":                  {Warn, "correct or remove config.json under CALLMETER_HOME; reports refuse to run until then"},
+	"config-env-invalid":             {Warn, envFix},
+	"import-failed":                  {Warn, "nothing was imported: fix what the msg names and run `callmeter import-readings` again"},
+	"host-unread":                    {Warn, "a machine named for the weekly-limit report did not answer; the report names it and its figures read low"},
+	"unhooked-failed":                {Warn, "the homes the hooks do not cover were not read; the next weekly-limit report reads them again"},
+	"report-failed":                  {Warn, "the msg names the cause; rerun the report once it is fixed"},
+	"parse-failed":                   {Warn, "the msg names the cause; the next report parses again"},
+	"price-failed":                   {Warn, "the msg names the cause; the next report prices again"},
+	"classify-failed":                {Warn, "the msg names the cause"},
+	"redact-failed":                  {Warn, "the msg names the cause; rerun `callmeter redact`"},
+	"redact-check-failed":            {Warn, "the store and logs were not checked; the msg names the cause"},
+	"trace-panic":                    {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"trace-failed":                   {Warn, "the msg names the cause; rerun `callmeter trace {id}`"},
+	"reconcile-failed":               {Warn, "the comparison with transcripts did not run; the msg names the cause, rerun `callmeter reconcile`"},
+	"zone-unreadable":                {Warn, "the machine's time zone could not be read; sessions keep none until it can"},
+	"selfcheck-panic":                {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"reconcile-panic":                {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"selfcheck-start-failed":         {Warn, "the weekly self check did not start; the msg names the cause"},
+	"selfcheck-step-failed":          {Warn, "a step of the weekly self check failed; run `callmeter selfcheck`"},
+	"selfcheck-priority-failed":      {Warn, "the self check runs at normal priority"},
+	"alarm-failed":                   {Warn, "an alarm could not be kept or shown; the msg names the cause"},
+	"transcript-unreadable":          {Warn, "the msg names the transcript and why it could not be read; make it readable"},
+	"recover-skipped":                {Warn, "a quiet session's transcript could not be read; make it readable"},
+	"recover-failed":                 {Warn, "the next report recovers again; the msg names the cause"},
+	"prune-failed":                   {Warn, "the next report prunes again; the msg names the cause"},
+	"older-rules-failed":             {Warn, "the next report counts again; the msg names the cause"},
+	"ledger-unreadable":              {Warn, "make CALLMETER_COST_LEDGER_DIR readable, or unset it"},
+	"host-unreadable":                {Warn, "the host name could not be read; sessions keep no host until it can"},
+	"log-capped":                     {Warn, "a level file reached its cap and moved aside; find the event filling it"},
+	"installping-failed":             {Warn, "the anonymous install count was not sent; it retries the next day"},
+	"marketplace-auto-update-failed": {Warn, "the marketplace does not update itself; the msg names the cause"},
+	"installping-id-replaced":        {Warn, "the install id file held no UUID and was replaced"},
 }
 
 // staleLock is the age past which a download lock no live wrapper still holds.
@@ -120,6 +155,8 @@ type Env struct {
 	Since   time.Time
 	Version string // the running binary's
 	Root    string // the plugin root, holding .claude-plugin/plugin.json
+	// Free reads the free bytes where a path lies; nil reads the disk.
+	Free func(path string) (int64, error)
 }
 
 // CLI runs `callmeter doctor [--since RFC3339]`: every line on stdout, exit 0;
@@ -129,14 +166,14 @@ func CLI(args []string, stdout, stderr io.Writer, getenv paths.Getenv, now time.
 	flags.SetOutput(io.Discard)
 	sinceArg := flags.String("since", "", "")
 	if err := flags.Parse(args); err != nil || flags.NArg() > 0 {
-		fmt.Fprintln(stderr, "usage: callmeter doctor [--since 2026-11-30T12:00:00Z]")
+		command.Say(stderr, "%v", "usage: callmeter doctor [--since 2026-11-30T12:00:00Z]")
 		return 2
 	}
 	since := now.Add(-24 * time.Hour)
 	if *sinceArg != "" {
 		parsed, err := time.Parse(time.RFC3339, *sinceArg)
 		if err != nil {
-			fmt.Fprintf(stderr, "callmeter doctor: --since %q is not an RFC 3339 time: %v\n", *sinceArg, err)
+			command.Say(stderr, "callmeter doctor: --since %q is not an RFC 3339 time: %v", *sinceArg, err)
 			return 2
 		}
 		since = parsed
@@ -160,7 +197,8 @@ func Run(env Env) []Line {
 	lines = append(lines, levelLines(dir, "warnings", env.Since)...)
 	lines = append(lines, lockLines(home, homeErr, dir, env.Now)...)
 	lines = append(lines, sizeLines(dir)...)
-	return append(lines, storeLine(home, homeErr), configLine(home, homeErr, env.Getenv), missedLine(dir), binaryLine(env.Root, env.Version))
+	lines = append(lines, storeLine(home, homeErr), configLine(home, homeErr, env.Getenv), missedLine(dir), binaryLine(env.Root, env.Version))
+	return append(lines, watchLines(env, home, homeErr)...)
 }
 
 func logDirLine(dir string) Line {
@@ -472,6 +510,10 @@ func storeLine(home string, homeErr error) Line {
 	return Line{Status: OK, Check: "store", Text: db + " readable and writable" + size}
 }
 
+// envFix is the fix of an option variable a report refused.
+const envFix = "set " + paths.EnvRetentionDays + " to an integer from 0 to 36500, " + paths.EnvHosts + " and " +
+	paths.EnvUnhookedRoots + " to a JSON array of strings, or unset the one named"
+
 // configLine is the config check: the settings file and option variable a
 // report runs under (config.Resolve).
 func configLine(home string, homeErr error, getenv paths.Getenv) Line {
@@ -484,7 +526,7 @@ func configLine(home string, homeErr error, getenv paths.Getenv) Line {
 	case err != nil:
 		return Line{Warn, "config", err.Error(), "correct or remove " + path + "; reports refuse to run until then"}
 	case envErr != nil:
-		return Line{Warn, "config", envErr.Error() + "; every row is kept", "set " + paths.EnvRetentionDays + " to an integer from 0 to 36500, or unset it"}
+		return Line{Warn, "config", envErr.Error(), envFix}
 	case cfg.RetentionDays == 0:
 		return Line{Status: OK, Check: "config", Text: "every row kept (retention_days unset or 0)"}
 	}

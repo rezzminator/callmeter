@@ -13,10 +13,11 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
-	"github.com/rezzminator/callmeter/internal/hookentry"
 	"github.com/rezzminator/callmeter/internal/paths"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 	"github.com/rezzminator/callmeter/internal/testjail"
 )
 
@@ -49,7 +50,7 @@ func newCLI(t *testing.T) cli {
 
 func (c cli) store() string { return paths.Store(c.state) }
 
-// logs is the plugin log directory the run's HOME gives: callmeter.log,
+// logs is the plugin log directory the run's HOME gives:
 // missed.log and the level files.
 func (c cli) logs() string { return filepath.Join(c.user, ".local", "state", "callmeter", "logs") }
 
@@ -110,125 +111,65 @@ func TestHookStoreUnopenableExitsZeroNamingTheStoreError(t *testing.T) {
 	}
 	payload := scriptedPayloads(t, c.user, "/tmp/proj")[0]
 	code, stdout, stderr := c.run(payload, "hook")
-	if code != 0 || stdout != "" || !strings.Contains(stderr, "callmeter: store: ") || strings.Contains(stderr, "panic") {
-		t.Fatalf("hook over an unopenable store = %d, stdout %q, stderr %q; want 0, no stdout, the store error", code, stdout, stderr)
+	if code != 0 || stdout != "" || stderr != "" {
+		t.Fatalf("hook over an unopenable store = %d, stdout %q, stderr %q; want 0 and both empty", code, stdout, stderr)
 	}
+	assertMainPluginEvent(t, c.logs(), "store-failed", "internal/hookentry/callmeter.go#store")
 }
 
-func TestHookPayloadWithoutSessionIsLoggedAndFaulted(t *testing.T) {
-	c := newCLI(t)
-	payload := `{"hook_event_name":"PostToolUse","tool_use_id":"toolu_orphan","tool_name":"Bash"}`
-	code, stdout, stderr := c.run(payload, "hook")
-	if code != 0 || stdout != "" || !strings.Contains(stderr, "carries no session_id") {
-		t.Fatalf("hook = %d, stdout %q, stderr %q; want 0, no stdout, the missing session said", code, stdout, stderr)
-	}
-	if n := c.count("SELECT count(*) FROM faults WHERE stage = 'payload'"); n != 1 {
-		t.Errorf("payload faults = %d, want 1", n)
-	}
-	logged, err := os.ReadFile(paths.Log(c.logs()))
-	if err != nil || !strings.Contains(string(logged), `"step":"payload"`) {
-		t.Errorf("callmeter.log = %q (%v), want a JSON line for the payload fault", logged, err)
-	}
-}
-
-func TestHookGarbageStdinIsAPayloadFault(t *testing.T) {
-	c := newCLI(t)
-	code, stdout, _ := c.run("\x00\xffnot json", "hook")
-	if code != 0 || stdout != "" {
-		t.Fatalf("hook over garbage = %d, stdout %q; want 0 and no stdout", code, stdout)
-	}
-	if n := c.count("SELECT count(*) FROM faults WHERE stage = 'payload'"); n != 1 {
-		t.Errorf("payload faults = %d, want 1", n)
+func TestHookUnreadablePayloadIsAPayloadFault(t *testing.T) {
+	for name, payload := range map[string]string{
+		"no session": `{"hook_event_name":"PostToolUse","tool_use_id":"toolu_orphan","tool_name":"Bash"}`,
+		"garbage":    "\x00\xffnot json",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCLI(t)
+			if code, stdout, stderr := c.run(payload, "hook"); code != 0 || stdout != "" || stderr != "" {
+				t.Fatalf("hook = %d, stdout %q, stderr %q; want 0 and both empty", code, stdout, stderr)
+			}
+			if n := c.count("SELECT count(*) FROM faults WHERE stage = 'payload'"); n != 1 {
+				t.Errorf("payload faults = %d, want 1", n)
+			}
+			assertMainPluginEvent(t, c.logs(), "payload-unparsable", "internal/hookentry/callmeter.go#payload")
+		})
 	}
 }
 
 // TestHookPanicStillExitsZero: a hook exits 0 on every path; a panic would
-// exit 2, which Claude Code reads as a blocking error. The panic still leaves
-// its trace: a stack on stderr and, unless accounted for, one missed.log line
-// with reason `panic`, the event and session
-// the payload named (`unknown` and no session when it named none), one log
-// line, and the next report counts the line as an unrecorded event.
+// exit 2, which Claude Code reads as a blocking error. One the entry did not
+// catch itself is an error row and one missed.log line, with no home for a
+// store too, and the next report counts that line as an unrecorded event.
 func TestHookPanicStillExitsZero(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		payload    func(c cli) string
-		line       string // the missed.log line after its seconds field
-		accounted  bool
-		unwritable bool
-	}{
-		{
-			name: "captured payload",
-			payload: func(c cli) string {
-				return scriptedPayloads(t, c.user, filepath.Join(filepath.Dir(c.state), "proj"))[0]
-			},
-			line: fmt.Sprintf("\tPostToolUse\tpanic (pid %d)\tb2c7b094-91c1-4b76-8621-258b240b695a\n", os.Getpid()),
-		},
-		{name: "no event", payload: func(cli) string { return "{}" }, line: fmt.Sprintf("\tunknown\tpanic (pid %d)\n", os.Getpid())},
-		{name: "accounted", payload: func(c cli) string {
-			return scriptedPayloads(t, c.user, filepath.Join(filepath.Dir(c.state), "proj"))[0]
-		}, accounted: true},
-		{name: "unwritable missed log", payload: func(cli) string { return "{}" }, unwritable: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	previous := hook
+	t.Cleanup(func() { hook = previous })
+	for _, home := range []bool{true, false} {
+		t.Run(fmt.Sprintf("home=%t", home), func(t *testing.T) {
 			c := newCLI(t)
 			c.seed() // a store for the report to read, through the real hook
-			if tc.unwritable {
-				if err := os.MkdirAll(paths.Missed(c.logs()), 0o700); err != nil {
-					t.Fatal(err)
-				}
+			env, logs := map[string]string{paths.EnvHome: c.state, "HOME": c.user}, c.logs()
+			if !home {
+				shared := t.TempDir()
+				env, logs = map[string]string{pluginlog.EnvDir: shared}, filepath.Join(shared, "callmeter")
 			}
-			stdin := tc.payload(c)
-			previous := hook
-			hook = func(input io.Reader, _ io.Writer, _ paths.Getenv) int {
-				if read, err := io.ReadAll(input); err != nil || string(read) != stdin {
-					t.Errorf("the hook read %d bytes (%v), want the %d of stdin", len(read), err, len(stdin))
-				}
-				if tc.accounted {
-					panic(hookentry.AccountedPanic{Value: "boom"})
-				}
-				panic("boom")
-			}
-			t.Cleanup(func() { hook = previous })
-			code, stdout, stderr := c.run(stdin, "hook")
+			hook = func(io.Reader, io.Writer, paths.Getenv) int { panic("boom") }
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"hook"}, strings.NewReader("{}"), &stdout, &stderr, func(name string) string { return env[name] })
 			hook = previous
-			if code != 0 || stdout != "" || !strings.Contains(stderr, "hook panicked: boom") || !strings.Contains(stderr, "goroutine ") {
-				t.Fatalf("hook that panics = %d, stdout %q, stderr %q; want 0, no stdout, the panic said", code, stdout, stderr)
+			if code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
+				t.Fatalf("hook that panics = %d, stdout %q, stderr %q; want 0 and both empty", code, &stdout, &stderr)
 			}
-			assertMainPluginEvent(t, c.logs(), "hook-panic", "cmd/callmeter/main.go#leavePanicLine")
-			if tc.unwritable {
-				assertMainPluginEvent(t, c.logs(), "append-missed", "cmd/callmeter/main.go#leavePanicLine")
+			assertMainPluginEvent(t, logs, "hook-panic", "cmd/callmeter/main.go#runHook")
+			missed, err := os.ReadFile(paths.Missed(logs))
+			want := regexp.MustCompile(`^\+[0-9]+` + regexp.QuoteMeta(fmt.Sprintf("\tunknown\tpanic (pid %d)\t\t\t\n", os.Getpid())) + `$`)
+			if err != nil || !want.Match(missed) {
+				t.Fatalf("missed.log = %q (%v), want exactly one line %s", missed, err, want)
 			}
-			missed, err := os.ReadFile(paths.Missed(c.logs()))
-			if tc.unwritable {
-				if err == nil || !strings.Contains(stderr, "open "+paths.Missed(c.logs())) {
-					t.Errorf("unwritable missed.log: read error %v, append error said %v", err, strings.Contains(stderr, "open "+paths.Missed(c.logs())))
-				}
+			if !home {
 				return
 			}
-			if tc.accounted {
-				if !errors.Is(err, fs.ErrNotExist) && (err != nil || len(missed) != 0) {
-					t.Fatalf("accounted panic left %d bytes in missed.log (%v), want no line", len(missed), err)
-				}
-				if logged, err := os.ReadFile(paths.Log(c.logs())); err != nil || strings.Count(string(logged), "hook panicked: boom") != 1 {
-					t.Errorf("callmeter.log = %q (%v), want one line saying the accounted panic", logged, err)
-				}
-				code, stdout, stderr = c.run("", "report", "files")
-				if code != 0 || strings.Contains(stdout, "events unrecorded: hook terminated before recording") {
-					t.Errorf("accounted panic report = %d, unrecorded event note %v; stderr %q", code,
-						strings.Contains(stdout, "events unrecorded: hook terminated before recording"), stderr)
-				}
-				return
-			}
-			if err != nil || !regexp.MustCompile(`^[0-9]+`+regexp.QuoteMeta(tc.line)+`$`).Match(missed) {
-				t.Fatalf("missed.log = %q (%v), want exactly one line {secs}%q", missed, err, tc.line)
-			}
-			logged, err := os.ReadFile(paths.Log(c.logs()))
-			if err != nil || strings.Count(string(logged), "hook panicked: boom") != 1 {
-				t.Errorf("callmeter.log = %q (%v), want one line saying the panic", logged, err)
-			}
-			code, stdout, stderr = c.run("", "report", "files")
-			if code != 0 || !strings.Contains(stdout, "1 events unrecorded: hook terminated before recording") {
-				t.Errorf("report files = %d, want the panic counted as an unrecorded event\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			reported, out, errs := c.run("", "report", "files")
+			if reported != 0 || !strings.Contains(out, "1 events unrecorded: hook terminated before recording") {
+				t.Errorf("report files = %d, want the panic counted as an unrecorded event\nstdout:\n%s\nstderr:\n%s", reported, out, errs)
 			}
 		})
 	}
@@ -264,31 +205,18 @@ func TestReportPanicExitsOne(t *testing.T) {
 			if code != 1 || stdout.Len() != 0 {
 				t.Errorf("report panic exit = %d, stdout bytes = %d; want 1 and 0", code, stdout.Len())
 			}
-			if !strings.HasPrefix(stderr.String(), "callmeter: report panicked: boom\ngoroutine ") ||
-				strings.Count(stderr.String(), "callmeter: report: session \"\" call \"\": report panicked: boom\ngoroutine ") != 1 {
-				t.Error("stderr lacks the report panic prefix, stack or single report failure")
+			if !strings.Contains(stderr.String(), "callmeter: report panicked: boom\ngoroutine ") {
+				t.Errorf("stderr = %q, want the panic and its stack", stderr.String())
 			}
-			logged, err := os.ReadFile(paths.Log(c.logs()))
 			if noHome {
-				if !errors.Is(err, fs.ErrNotExist) {
-					t.Errorf("no-home panic created a log or returned unexpected error: %v", err)
+				if !strings.Contains(stderr.String(), "\ncallmeter: report-panic: report panic: boom\n") {
+					t.Errorf("stderr = %q, want the row said where no log takes it", stderr.String())
 				}
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
-			if len(lines) != 1 {
-				t.Fatalf("report panic log has %d lines, want 1", len(lines))
-			}
-			var record map[string]string
-			if err := json.Unmarshal([]byte(lines[0]), &record); err != nil {
-				t.Fatal(err)
-			}
-			if record["step"] != "report" || record["session"] != "" || record["target"] != "" ||
-				!strings.HasPrefix(record["err"], "report panicked: boom\ngoroutine ") {
-				t.Error("report panic log lacks the stage, panic value or stack")
+			assertMainPluginEvent(t, c.logs(), "report-panic", "cmd/callmeter/main.go#counted")
+			if missed, err := os.ReadFile(paths.Missed(c.logs())); err != nil || !strings.Contains(string(missed), "\treport.files\tpanic (pid ") {
+				t.Errorf("missed.log = %q (%v), want the report's own line: there is no store to count in", missed, err)
 			}
 		})
 	}
@@ -298,8 +226,9 @@ func TestReportFilesOverASeededStore(t *testing.T) {
 	c := newCLI(t)
 	c.seed()
 	code, stdout, stderr := c.run("", "report", "files")
-	title, _, _ := strings.Cut(stdout, "\n")
-	if code != 0 || !strings.HasPrefix(title, "callmeter files") || !strings.Contains(title, "window: all time") ||
+	looked, rest, _ := strings.Cut(stdout, "\n")
+	title, _, _ := strings.Cut(rest, "\n")
+	if code != 0 || !strings.HasPrefix(looked, "looked at: all time, ") || !strings.HasPrefix(title, "callmeter files") || !strings.Contains(title, "window: all time") ||
 		!strings.Contains(stdout, "fixture.go") {
 		t.Fatalf("report files = %d, want a table titled with its window\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
@@ -328,9 +257,9 @@ func TestReportStoreErrorExitsOne(t *testing.T) {
 func TestReportWithoutStoreSaysSoAndCreatesNothing(t *testing.T) {
 	c := newCLI(t)
 	code, stdout, stderr := c.run("", "report", "files")
-	want := "callmeter: no store at " + c.store() + ": nothing recorded yet\n"
-	if code != 0 || stdout != want || stderr != "" {
-		t.Fatalf("report without a store = %d, stdout %q, stderr %q; want 0 and %q", code, stdout, stderr, want)
+	want := "could not look: no store at " + c.store() + "\n"
+	if code != 1 || stdout != want || stderr != "" {
+		t.Fatalf("report without a store = %d, stdout %q, stderr %q; want 1 and %q", code, stdout, stderr, want)
 	}
 	if _, err := os.Stat(c.state); !os.IsNotExist(err) {
 		t.Fatalf("report created %s (stat err %v)", c.state, err)
@@ -349,7 +278,7 @@ func TestUsageErrorsExitTwoWithUsageOnStderr(t *testing.T) {
 func TestHelpPrintsUsageOnStdout(t *testing.T) {
 	for _, arg := range []string{"help", "-h", "--help"} {
 		code, stdout, stderr := newCLI(t).run("", arg)
-		if code != 0 || stderr != "" || !strings.Contains(stdout, "usage: callmeter {hook|meter|install-ping|report|classify|redact|doctor|version|help}") ||
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "usage: callmeter {hook|meter|import-readings|install-ping|report|trace|classify|redact|reconcile|selfcheck|backfill|doctor|version|help}") ||
 			!strings.Contains(stdout, "usage: callmeter report") {
 			t.Errorf("callmeter %s = %d, stdout %q, stderr %q; want 0 and the usage on stdout", arg, code, stdout, stderr)
 		}
@@ -515,27 +444,92 @@ func assertMainPluginEvent(t *testing.T, logs, event, where string) {
 	}
 }
 
-// TestHookPanicWithoutAHomeStillLogs: with no CALLMETER_HOME and no HOME the
-// store is unresolvable, yet PLUGIN_LOG_DIR alone places the panic's
-// missed.log line and its level row.
-func TestHookPanicWithoutAHomeStillLogs(t *testing.T) {
-	dir := t.TempDir()
-	previous := hook
-	hook = func(io.Reader, io.Writer, paths.Getenv) int { panic("boom") }
-	t.Cleanup(func() { hook = previous })
-	var out, stderr bytes.Buffer
-	env := func(key string) string {
-		if key == "PLUGIN_LOG_DIR" {
-			return dir
+func TestBackfillFillsOldRowsOnceAndCountsThem(t *testing.T) {
+	c := newCLI(t)
+	c.seed()
+	store, err := callmeter.OpenDB(context.Background(), c.store())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO calls (tool_use_id, session_id, ts, tool, input, cwd, error, is_interrupt)
+		VALUES ('old-bash', 's-old', 1, 'Bash', '{"command":"echo a && ls"}', '/tmp', 'rejected or interrupted by the user', NULL)`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	for run, want := range []string{
+		`{"kinds":[{"kind":"transcript","done":0,"left":0,"could_not":0},{"kind":"is_interrupt","done":1,"left":0,"could_not":0},{"kind":"run_stop","done":0,"left":0,"could_not":0},` +
+			`{"kind":"account","done":0,"left":0,"could_not":0},{"kind":"command_parts","done":1,"left":0,"could_not":0},` +
+			`{"kind":"compaction","done":0,"left":0,"could_not":0},{"kind":"ledger","done":0,"left":0,"could_not":0}]`,
+		`{"kinds":[{"kind":"transcript","done":0,"left":0,"could_not":0},{"kind":"is_interrupt","done":0,"left":0,"could_not":0},{"kind":"run_stop","done":0,"left":0,"could_not":0},` +
+			`{"kind":"account","done":0,"left":0,"could_not":0},{"kind":"command_parts","done":0,"left":0,"could_not":0},` +
+			`{"kind":"compaction","done":0,"left":0,"could_not":0},{"kind":"ledger","done":0,"left":0,"could_not":0}]`,
+	} {
+		code, stdout, stderr := c.run("", "backfill", "--json")
+		if code != 0 || !strings.HasPrefix(stdout, want) {
+			t.Fatalf("backfill run %d = %d\nstdout: %s\nstderr: %s\nwant prefix %s", run+1, code, stdout, stderr, want)
 		}
-		return ""
 	}
-	if code := run([]string{"hook"}, strings.NewReader(""), &out, &stderr, env); code != 0 {
-		t.Fatalf("panic code=%d", code)
+	if n := c.count("SELECT count(*) FROM command_parts WHERE tool_use_id = 'old-bash'"); n != 2 {
+		t.Errorf("command_parts = %d, want 2", n)
 	}
-	logs := filepath.Join(dir, "callmeter")
-	assertMainPluginEvent(t, logs, "hook-panic", "cmd/callmeter/main.go#leavePanicLine")
-	if missed, err := os.ReadFile(paths.Missed(logs)); err != nil || !strings.Contains(string(missed), "\tunknown\tpanic (pid ") {
-		t.Fatalf("missed.log = %q (%v), want the panic line", missed, err)
+}
+
+// TestBackfillReadsALostCallFromItsTranscript: a request that ended to call a
+// tool with no call stored has its chat read again, though every hook of the
+// chat landed and it ended; --limit counts chats and the next run goes on.
+func TestBackfillReadsALostCallFromItsTranscript(t *testing.T) {
+	c := newCLI(t)
+	c.seed()
+	old := time.Now().Add(-3 * time.Hour)
+	store, err := callmeter.OpenDB(context.Background(), c.store())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, chat := range []string{"s-1", "s-2", "s-bare"} {
+		stamp := func(sec int) string { return old.Add(time.Duration(sec) * time.Second).UTC().Format(time.RFC3339Nano) }
+		block := `{"type":"tool_use","id":"toolu_` + chat + `","name":"Read","input":{"file_path":"/tmp/a"}}`
+		if chat == "s-bare" { // its transcript holds no call either: read once for its usage, then never changed again
+			block = `{"type":"text","text":"x"}`
+		}
+		transcript := filepath.Join(c.user, ".claude", "projects", "-demo", chat+".jsonl")
+		lines := `{"type":"assistant","timestamp":"` + stamp(1) + `","cwd":"/tmp","message":{"id":"msg_` + chat + `","model":"claude-demo","stop_reason":"tool_use",` +
+			`"usage":{"input_tokens":3,"output_tokens":5},"content":[` + block + `]}}` + "\n" +
+			`{"type":"user","timestamp":"` + stamp(2) + `","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_` + chat + `","is_error":true,` +
+			`"content":"The user doesn't want to proceed with this tool use. The tool use was rejected"}]}}` + "\n"
+		if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(transcript, []byte(lines), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(transcript, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().Exec(`INSERT INTO sessions (session_id, first_ts, last_ts, transcript_path, end_reason) VALUES (?1, ?2, ?2 + 5000, ?3, 'other');
+			INSERT INTO events (event_id, event, ts, session_id) VALUES ('start-' || ?1, 'SessionStart', ?2, ?1), ('end-' || ?1, 'SessionEnd', ?2 + 5000, ?1);
+			INSERT INTO requests (request_id, session_id, ts, model, stop_reason, input_tokens, output_tokens, calls, pending, source)
+				VALUES ('msg_' || ?1, ?1, ?2 + 1000, 'claude-demo', 'tool_use', 3, 5, 0, 0, 'hook')`, chat, old.UnixMilli(), transcript); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for run, want := range []string{`"done":1,"left":2,`, `"done":1,"left":1,`, `"done":1,"left":0,`, `"done":0,"left":0,`} {
+		code, stdout, stderr := c.run("", "backfill", "--json", "--limit", "1")
+		if want = `{"kinds":[{"kind":"transcript",` + want + `"could_not":0}`; code != 0 || !strings.HasPrefix(stdout, want) {
+			t.Fatalf("backfill run %d = %d\nstdout: %s\nstderr: %s\nwant prefix %s", run+1, code, stdout, stderr, want)
+		}
+	}
+	for query, want := range map[string]int{
+		"SELECT count(*) FROM calls WHERE tool_use_id IN ('toolu_s-1', 'toolu_s-2') AND failed = 1 AND is_interrupt = 1 AND source = 'transcript'": 2,
+		"SELECT count(*) FROM requests WHERE request_id IN ('msg_s-1', 'msg_s-2') AND calls = 1":                                                   2,
+		"SELECT count(*) FROM calls": 3,
+	} {
+		if n := c.count(query); n != want {
+			t.Errorf("%s = %d, want %d", query, n, want)
+		}
 	}
 }

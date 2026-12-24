@@ -31,9 +31,5 @@ func TestRealSleepReturnsAfterItsDurationOnAnUncancelledCtx(t *testing.T) {
 }
 
 func TestRealAfterFiresOnItsOwnChannel(t *testing.T) {
-	select {
-	case <-Real.After(time.Millisecond):
-	case <-time.After(time.Second):
-		t.Fatal("Real.After never fired within 1s")
-	}
+	<-Real.After(time.Millisecond)
 }

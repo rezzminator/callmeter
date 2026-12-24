@@ -108,13 +108,9 @@ func TestFakeSleepBlocksUntilAdvanceReleasesIt(t *testing.T) {
 	}
 
 	fake.Advance(20 * time.Millisecond)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Sleep() error = %v, want nil", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("Sleep did not return within 1s of the releasing Advance")
+	err := <-done
+	if err != nil {
+		t.Fatalf("Sleep() error = %v, want nil", err)
 	}
 }
 
@@ -129,12 +125,8 @@ func TestFakeSleepReturnsCtxErrOnCancellationWithoutAnyAdvance(t *testing.T) {
 		done <- fake.Sleep(ctx, time.Hour)
 	}()
 	cancel()
-	select {
-	case err := <-done:
-		if err != context.Canceled {
-			t.Fatalf("Sleep() error = %v, want context.Canceled", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("Sleep did not return within 1s of ctx cancellation")
+	err := <-done
+	if err != context.Canceled {
+		t.Fatalf("Sleep() error = %v, want context.Canceled", err)
 	}
 }

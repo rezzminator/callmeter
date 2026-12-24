@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -534,17 +533,21 @@ type ioPanic struct {
 
 func (p ioPanic) String() string { return fmt.Sprintf("%v\n%s", p.value, p.stack) }
 
-func readDirNames(dir string) (names []string, isDir bool) {
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return nil, false
+func readDirNames(dir string) (names []string, isDir bool, err error) {
+	fi, err := os.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || (err == nil && !fi.IsDir()) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
 	}
 	d, err := os.Open(dir)
 	if err != nil {
-		return nil, true
+		return nil, true, err
 	}
-	names, _ = d.Readdirnames(-1)
+	names, err = d.Readdirnames(-1)
 	_ = d.Close()
-	return names, true
+	return names, true, err
 }
 
 // globBounded is filepath.Glob with every directory stat and read counted
@@ -603,8 +606,13 @@ func (p *callParser) globPattern(pattern string) ([]string, error) {
 func (p *callParser) globDir(dir, pattern string, matches []string) ([]string, error) {
 	var names []string
 	var isDir bool
-	if err := p.globIO(2, func() { names, isDir = globReadDir(dir) }); err != nil {
+	var readErr error
+	if err := p.globIO(2, func() { names, isDir, readErr = globReadDir(dir) }); err != nil {
 		return nil, err
+	}
+	if readErr != nil {
+		// Matches nothing, as in filepath.Glob, and says so.
+		p.notes = append(p.notes, fmt.Sprintf("read %s: %v", dir, readErr))
 	}
 	if !isDir || len(names) == 0 {
 		return matches, nil
@@ -641,12 +649,13 @@ func (p *callParser) globIO(lookups int, io func()) error {
 // parser, or to stderr when the parser has already left.
 func (p *callParser) ioWithin(io func()) error {
 	if p.globDeadline.IsZero() {
-		p.globDeadline = time.Now().Add(maxGlobTime)
+		p.globDeadline = GlobClock.Now().Add(maxGlobTime)
 	}
-	left := time.Until(p.globDeadline)
+	left := p.globDeadline.Sub(GlobClock.Now())
 	if left <= 0 {
 		return errGlobTime()
 	}
+	expired := GlobClock.After(left) // armed before the IO, which a test's IO may rely on
 	done := make(chan struct{})
 	var mu sync.Mutex
 	waiting := true
@@ -671,12 +680,10 @@ func (p *callParser) ioWithin(io func()) error {
 		}()
 		io()
 	}()
-	timer := time.NewTimer(left)
-	defer timer.Stop()
 	var waitErr error
 	select {
 	case <-done:
-	case <-timer.C:
+	case <-expired:
 		waitErr = errGlobTime()
 	}
 	mu.Lock()

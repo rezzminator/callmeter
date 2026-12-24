@@ -10,7 +10,7 @@ Thank you for helping. callmeter runs on every hook of every Claude Code session
 
 ## Set up
 
-- Go 1.27.1 (the version in `go.mod`), with CGO off.
+- Go 1.27.5 (the version in `go.mod`), with CGO off.
 - `python3` on your `PATH`: the Python parser's tests need it, and its absence fails them.
 - The Claude Code CLI, for `claude plugin validate`.
 
@@ -51,7 +51,7 @@ CI (`.github/workflows/ci.yml`) runs on every pull request to `main`: `make chec
 
 To run it yourself, put your own username and host name in `scripts/leak-terms.txt` (gitignored), one lowercase regex per line, then run `scripts/leak-check.sh`.
 
-The end-to-end suite (`CALLMETER_E2E=1 go test ./e2e/... -count=1`) runs a real `claude -p` and costs tokens; you don't need to run it, a maintainer does.
+The end-to-end suite (`CALLMETER_E2E=1 go test ./e2e/... -count=1 -timeout 0`) runs a real `claude -p` and costs tokens; you don't need to run it, a maintainer does.
 
 ## Commits
 

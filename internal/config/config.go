@@ -11,9 +11,11 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/rezzminator/callmeter/internal/paths"
 )
@@ -28,6 +30,42 @@ type Config struct {
 	// first prunes older rows, archiving them to archive.db. 0, and a missing
 	// file, keep every row forever.
 	RetentionDays int `json:"retention_days"`
+	// Hosts are the other machines the weekly-limit report reads over ssh, as
+	// ssh names them. None, the default, reads this machine alone.
+	Hosts []string `json:"hosts"`
+	// UnhookedRoots are directories the weekly-limit report searches for config
+	// homes the hooks do not cover, beside the user's home and the temp
+	// directories. Each is an absolute path.
+	UnhookedRoots []string `json:"unhooked_roots"`
+}
+
+// validate refuses a value out of an option's range.
+func (c Config) validate() error {
+	if c.RetentionDays < 0 || c.RetentionDays > MaxRetentionDays {
+		return fmt.Errorf("retention_days %d is outside 0 (keep forever) to %d", c.RetentionDays, MaxRetentionDays)
+	}
+	for _, host := range c.Hosts {
+		if err := ValidHost(host); err != nil {
+			return fmt.Errorf("hosts: %w", err)
+		}
+	}
+	for _, root := range c.UnhookedRoots {
+		if !filepath.IsAbs(root) {
+			return fmt.Errorf("unhooked_roots: %q is not an absolute path", root)
+		}
+	}
+	return nil
+}
+
+// ValidHost refuses a name ssh would read as an option, that is no one word, or
+// that holds a character OpenSSH refuses in a host name since a ProxyCommand's
+// shell would read it: the name is handed to ssh as its destination.
+func ValidHost(host string) error {
+	if host == "" || strings.HasPrefix(host, "-") || strings.ContainsAny(host, "'`\"$\\;&<>|(){}") ||
+		strings.ContainsFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return fmt.Errorf("%q is not an ssh host name", host)
+	}
+	return nil
 }
 
 // Retention is RetentionDays as a duration; 0 keeps every row forever.
@@ -59,36 +97,57 @@ func Load(path string) (Config, error) {
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
 		return Config{}, fmt.Errorf("callmeter config %s: more than one JSON value in the file", path)
 	}
-	if cfg.RetentionDays < 0 || cfg.RetentionDays > MaxRetentionDays {
-		return Config{}, fmt.Errorf("callmeter config %s: retention_days %d is outside 0 (keep forever) to %d",
-			path, cfg.RetentionDays, MaxRetentionDays)
+	if err := cfg.validate(); err != nil {
+		return Config{}, fmt.Errorf("callmeter config %s: %w", path, err)
 	}
 	return cfg, nil
 }
 
 // Resolve is the settings a report runs under: the file at path (Load), then
-// CALLMETER_RETENTION_DAYS over its retention_days. The variable is absent when
+// each option's variable over its key. A variable is absent when
 // unset or blank; its grammar is the file's, one JSON integer from 0 to
 // MaxRetentionDays, save that a JSON null, which the file's key takes as 0, is
-// a bad value here. A bad value is envErr, naming the variable, and the default
-// (keep every row) stands, neither the file's value nor an error that stops the
-// report. err is Load's: a file the report cannot trust stays an error whatever
-// the variable says.
+// a bad value here; a list is the file's JSON array of strings. A bad value is
+// joined into envErr, naming the variable and the default that stands instead,
+// neither the file's value nor an error that stops the report. err is Load's: a
+// file the report cannot trust stays an error whatever a variable says.
 func Resolve(path string, getenv paths.Getenv) (cfg Config, envErr error, err error) {
 	cfg, err = Load(path)
 	if err != nil {
 		return Config{}, nil, err
 	}
-	raw := strings.TrimSpace(getenv(paths.EnvRetentionDays))
-	if raw == "" {
-		return cfg, nil, nil
+	if raw := strings.TrimSpace(getenv(paths.EnvRetentionDays)); raw != "" {
+		days, err := parseRetentionDays(raw)
+		if err != nil {
+			envErr = fmt.Errorf("%s %q: %w; using the default, keeping every row", paths.EnvRetentionDays, raw, err)
+		}
+		cfg.RetentionDays = days
 	}
-	days, err := parseRetentionDays(raw)
-	if err != nil {
-		return Config{}, fmt.Errorf("%s %q: %w", paths.EnvRetentionDays, raw, err), nil
+	for _, list := range []struct {
+		name, fallback string
+		value          *[]string
+	}{
+		{paths.EnvHosts, "this machine alone", &cfg.Hosts},
+		{paths.EnvUnhookedRoots, "no added root", &cfg.UnhookedRoots},
+	} {
+		raw := strings.TrimSpace(getenv(list.name))
+		if raw == "" {
+			continue
+		}
+		*list.value = nil
+		err := json.Unmarshal([]byte(raw), list.value)
+		if err == nil && *list.value == nil {
+			err = errors.New("want a JSON array of strings")
+		}
+		if err == nil {
+			err = cfg.validate()
+		}
+		if err != nil {
+			*list.value = nil
+			envErr = errors.Join(envErr, fmt.Errorf("%s %q: %w; using the default, %s", list.name, raw, err, list.fallback))
+		}
 	}
-	cfg.RetentionDays = days
-	return cfg, nil, nil
+	return cfg, envErr, nil
 }
 
 // parseRetentionDays reads raw as the file reads the key: one JSON integer in

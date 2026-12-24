@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rezzminator/callmeter/internal/clock"
+
 	"github.com/rezzminator/callmeter/internal/runner"
 )
 
@@ -253,19 +255,16 @@ func TestPython3TimeoutIsAPythonError(t *testing.T) {
 	go func() {
 		done <- parseOne(t, cwd, `python3 -c "print(1)"`, Python3{Program: program, Timeout: 300 * time.Millisecond})
 	}()
-	select {
-	case parts := <-done:
-		if len(parts) != 1 || parts[0].Status != StatusPythonError || !strings.Contains(parts[0].Error, "timed out after 300ms") || len(parts[0].Files) != 0 {
-			t.Fatalf("part = %+v, want python-error \"timed out after 300ms\" and no files", parts)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("ParseBatch still running 10s after a 300ms python timeout")
+	parts := <-done
+	if len(parts) != 1 || parts[0].Status != StatusPythonError || !strings.Contains(parts[0].Error, "timed out after 300ms") || len(parts[0].Files) != 0 {
+		t.Fatalf("part = %+v, want python-error \"timed out after 300ms\" and no files", parts)
 	}
 }
 
 func TestPython3TimeoutDefaults(t *testing.T) {
-	t.Parallel()
-	if got := (Python3{}).timeout(); got != DefaultPythonTimeout {
+	raised := clock.SetBoundFloor(0) // the shipped bound is the subject
+	t.Cleanup(func() { clock.SetBoundFloor(raised) })
+	if got := (Python3{}).timeout(); got != 2*time.Minute {
 		t.Errorf("zero Timeout = %s, want %s", got, DefaultPythonTimeout)
 	}
 	if got := (Python3{Timeout: time.Second}).timeout(); got != time.Second {
