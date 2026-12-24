@@ -1218,8 +1218,34 @@ func TestIngestLedgerSessionWaitsForTheLockNoLongerThanItsDeadline(t *testing.T)
 	if !errors.Is(err, context.DeadlineExceeded) || IsBusy(err) {
 		t.Errorf("an ingest at a busy store with a %v deadline = %v, want its deadline exceeded", budget, err)
 	}
+	// SQLite counts its wait in whole milliseconds, so it can give up just short of
+	// a deadline between two of them: that too is the deadline, not a busy store.
+	const uneven = 20*time.Millisecond + 900*time.Microsecond
+	for run := range 40 {
+		short, done := context.WithTimeout(context.Background(), uneven)
+		_, err = e.store.IngestLedgerSession(short, e.dir, ledgerSession, e.now)
+		done()
+		if !errors.Is(err, context.DeadlineExceeded) || IsBusy(err) {
+			t.Fatalf("run %d: an ingest at a busy store with a %v deadline = %v, want its deadline exceeded", run, uneven, err)
+		}
+	}
+	// A busy answer that leaves the budget unspent stays a busy store's.
+	other, err := sqlitedb.OpenReadWrite(e.store.path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	_, busy := other.Exec("BEGIN IMMEDIATE")
+	if !IsBusy(busy) {
+		t.Fatalf("a second writer at a held store = %v, want busy", busy)
+	}
 	if _, err := probe.Exec("ROLLBACK"); err != nil {
 		t.Fatal(err)
+	}
+	long, done := context.WithTimeout(context.Background(), time.Hour)
+	defer done()
+	if err := e.store.batchWithin(long, func(*Tx) error { return busy }); !IsBusy(err) || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a busy answer with the budget unspent = %v, want it to stay busy", err)
 	}
 	if e.offset() != -1 {
 		t.Errorf("offset after the busy run = %d, want it unmoved (-1: NULL)", e.offset())

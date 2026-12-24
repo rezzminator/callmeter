@@ -50,6 +50,7 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ### Fixed
 
+- A `SessionEnd` that waited its whole budget for a busy store says its deadline passed, never `store busy`: SQLite could give up its wait early, so the wait is now asked again until the budget is spent.
 - `callmeter doctor` no longer counts a chat as running unrecorded when only its file changed, as a copy or a sync leaves it: its own latest entry decides. The `coverage` topic names such a chat `before-window`.
 - `callmeter backfill`, and so the weekly self check, also settles the quiet chats from their transcripts, which only a report did, for its own window: a chat older than any report's window kept its lost calls and requests missing. A chat whose request called a tool and has no call stored is read again too.
 - Recovery no longer writes the same chats again at every run: a sub-agent's meta file that names no parent, or a transcript cost older than the stored one, changed nothing and counted the chat as `done` on every backfill.

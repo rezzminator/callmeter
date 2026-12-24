@@ -233,13 +233,23 @@ func (s *Store) ingestLedgerSession(ctx context.Context, dir, session string, no
 
 // batchWithin is Batch for a ctx that may carry a deadline (SessionEnd's
 // budget): the wait for a busy store's write lock ends at that deadline, since
-// the store's own busy wait does not stop at it. A lock not free by then is a
-// busy store (IsBusy) and nothing is written.
+// the store's own busy wait does not stop at it. A lock not free by then ends in
+// ctx's deadline error, not IsBusy, and nothing is written; a busy answer that
+// leaves the budget unspent stays IsBusy.
 func (s *Store) batchWithin(ctx context.Context, fn func(*Tx) error) (err error) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		return s.Batch(ctx, fn)
 	}
+	// Deferred first, so it judges the run's whole error once the connection is
+	// back. SQLite counts its wait in whole milliseconds and can give up within
+	// the last one: that wait was the budget's, so it ends as ctx's deadline.
+	defer func() {
+		if IsBusy(err) && time.Until(deadline) <= time.Millisecond {
+			<-ctx.Done()
+			err = fmt.Errorf("callmeter store %s: the budget ran out waiting for the busy store (%v): %w", s.path, err, ctx.Err())
+		}
+	}()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("callmeter store %s: take its connection: %w", s.path, err)
@@ -254,7 +264,17 @@ func (s *Store) batchWithin(ctx context.Context, fn func(*Tx) error) (err error)
 		return err
 	}
 	defer func() { err = errors.Join(err, restore()) }()
+	// BeginTx is the wait for the write lock. SQLite counts the sleeps it asked
+	// for, not the time they took, and an interrupted sleep ends early: ask again,
+	// with what is left, until the budget is spent.
 	tx, err := conn.BeginTx(ctx, nil)
+	for IsBusy(err) && time.Until(deadline) > time.Millisecond {
+		// The first restore puts the store's own wait back.
+		if _, err := s.shortenBusyWait(ctx, conn, time.Until(deadline).Milliseconds()); err != nil {
+			return err
+		}
+		tx, err = conn.BeginTx(ctx, nil)
+	}
 	if err != nil {
 		return fmt.Errorf("callmeter store %s: begin transaction: %w", s.path, err)
 	}
