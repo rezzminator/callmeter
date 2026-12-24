@@ -9,9 +9,10 @@ import (
 	"github.com/rezzminator/callmeter/internal/clock"
 )
 
-// The kinds a backfill reports, each the old-row side of a column a hook now
-// writes.
+// The kinds a backfill reports: transcript counts the chats settled from their
+// transcripts, each other one the old-row side of a column a hook now writes.
 const (
+	BackfillTranscript   = "transcript"
 	BackfillInterrupt    = "is_interrupt"
 	BackfillRunStop      = "run_stop"
 	BackfillAccount      = "account"
@@ -19,12 +20,21 @@ const (
 	BackfillCompaction   = "compaction"
 )
 
-// backfillBatch is how many rows one write of a backfill changes, so a hook
+// backfillBatch is how many rows one write of a redaction changes, so a hook
 // waits for one short transaction at most.
 const backfillBatch = 500
 
+// backfillRows is backfillBatch for the columns a backfill fills: a row there
+// updates an index or reads its run's requests too, spread over a large store.
+const backfillRows = 100
+
+// backfillLoops is backfillRows for the compactions: each loop is read whole,
+// thousands of requests in a long one, under the write lock.
+const backfillLoops = 10
+
 // BackfillCount is one kind's rows: changed by this run, still to change, and
-// never to be changed (nothing stored says what they held).
+// never to be changed (nothing stored says what they held) or, for transcript,
+// not read by this run.
 type BackfillCount struct {
 	Kind     string `json:"kind"`
 	Done     int64  `json:"done"`
@@ -84,9 +94,8 @@ func (b *Backfiller) keys(ctx context.Context, what, query string, args ...any) 
 	return found, nil
 }
 
-// each runs one over the rows, Limit of them at most, backfillBatch to a
-// write, adding what it changed to count.
-func (b *Backfiller) each(ctx context.Context, count *BackfillCount, rows [][]string,
+// each runs one over the rows, Limit of them at most, size to a write, adding what it changed to count.
+func (b *Backfiller) each(ctx context.Context, count *BackfillCount, rows [][]string, size int,
 	one func(*Tx, []string) (int64, error),
 ) error {
 	todo := rows
@@ -94,7 +103,7 @@ func (b *Backfiller) each(ctx context.Context, count *BackfillCount, rows [][]st
 		todo = todo[:b.Limit]
 	}
 	count.Left = int64(len(rows) - len(todo))
-	done, _, err := writeBatches(ctx, b, todo, func(tx *Tx, row []string) (int64, int64, error) {
+	done, _, err := writeBatches(ctx, b, todo, size, func(tx *Tx, row []string) (int64, int64, error) {
 		n, err := one(tx, row)
 		return n, 0, err
 	})
@@ -105,13 +114,13 @@ func (b *Backfiller) each(ctx context.Context, count *BackfillCount, rows [][]st
 	return nil
 }
 
-// writeBatches runs one over rows, backfillBatch to a write, and returns the
+// writeBatches runs one over rows, size to a write, and returns the
 // two sums one reported over the writes that committed; it stops at the first
 // write that fails.
-func writeBatches[T any](ctx context.Context, b *Backfiller, rows []T,
+func writeBatches[T any](ctx context.Context, b *Backfiller, rows []T, size int,
 	one func(*Tx, T) (changed, also int64, err error),
 ) (changed, also int64, err error) {
-	for batch := range slices.Chunk(rows, backfillBatch) {
+	for batch := range slices.Chunk(rows, size) {
 		var n, m int64
 		if err := b.Write(ctx, func(tx *Tx) error {
 			n, m = 0, 0
@@ -131,6 +140,21 @@ func writeBatches[T any](ctx context.Context, b *Backfiller, rows []T,
 	return changed, also, nil
 }
 
+// Transcripts settles the quiet chats from their transcripts (RecoverScoped),
+// those with a lost call included, and returns why each unread one was skipped.
+// The limit counts the chats it changed, CouldNot the chats with a skipped read.
+func (b *Backfiller) Transcripts(ctx context.Context) (BackfillCount, []error, error) {
+	summary, err := b.Store.RecoverScoped(ctx, clock.Real.Now(), QuietAfter, RecoverScope{LostCalls: true, Chats: b.Limit})
+	unread := map[string]bool{}
+	for _, skipped := range summary.Skipped {
+		var read *SkippedRead
+		if errors.As(skipped, &read) {
+			unread[read.Session] = true
+		}
+	}
+	return BackfillCount{Kind: BackfillTranscript, Done: int64(summary.Sessions), Left: int64(summary.Left), CouldNot: int64(len(unread))}, summary.Skipped, err
+}
+
 // Interrupts sets is_interrupt on the stored calls the user rejected.
 func (b *Backfiller) Interrupts(ctx context.Context) (BackfillCount, error) {
 	count := BackfillCount{Kind: BackfillInterrupt}
@@ -139,7 +163,7 @@ func (b *Backfiller) Interrupts(ctx context.Context) (BackfillCount, error) {
 	if err != nil {
 		return count, err
 	}
-	return count, b.each(ctx, &count, rows, func(tx *Tx, row []string) (int64, error) {
+	return count, b.each(ctx, &count, rows, backfillRows, func(tx *Tx, row []string) (int64, error) {
 		return tx.exec(ctx, "flag an interrupted call", "UPDATE calls SET is_interrupt = 1 WHERE tool_use_id = ?", row[0])
 	})
 }
@@ -160,7 +184,7 @@ func (b *Backfiller) RunStops(ctx context.Context) (BackfillCount, error) {
 		return count, err
 	}
 	count.CouldNot = int64(len(untimed))
-	return count, b.each(ctx, &count, rows, func(tx *Tx, row []string) (int64, error) {
+	return count, b.each(ctx, &count, rows, backfillRows, func(tx *Tx, row []string) (int64, error) {
 		closed, err := tx.CloseRun(ctx, row[0])
 		if closed {
 			return 1, err
@@ -185,7 +209,7 @@ func (b *Backfiller) Accounts(ctx context.Context) (BackfillCount, error) {
 		return count, fmt.Errorf("callmeter store %s: count requests without an account: %w", b.Store.path, err)
 	}
 	count.CouldNot = without - int64(len(rows))
-	return count, b.each(ctx, &count, rows, func(tx *Tx, row []string) (int64, error) {
+	return count, b.each(ctx, &count, rows, backfillRows, func(tx *Tx, row []string) (int64, error) {
 		return tx.exec(ctx, "set a request's account",
 			"UPDATE requests SET account_uuid = ? WHERE request_id = ? AND account_uuid IS NULL", row[1], row[0])
 	})
@@ -209,7 +233,7 @@ func (b *Backfiller) Compactions(ctx context.Context) (BackfillCount, error) {
 		return count, err
 	}
 	// each's Limit and Left count loops; Done counts the rows added.
-	return count, b.each(ctx, &count, rows, func(tx *Tx, row []string) (int64, error) {
+	return count, b.each(ctx, &count, rows, backfillLoops, func(tx *Tx, row []string) (int64, error) {
 		return tx.InferCompactions(ctx, row[0], row[1], "", -1)
 	})
 }

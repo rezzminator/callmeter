@@ -918,6 +918,7 @@ func TestRecoverQuietFillsAgentMetaWithoutWaiting(t *testing.T) {
 		// No stored path: the transcript is found under the seat, as recovery finds it.
 		{name: "transcript NULL", meta: `{"agentType":"Explore","toolUseId":"toolu_meta"}`, transcript: Ptr("NULL"), wantParent: "toolu_meta", wantType: "Explore", wantCount: 1},
 		{name: "transcript empty", meta: `{"agentType":"Explore","toolUseId":"toolu_meta"}`, transcript: Ptr(""), wantParent: "toolu_meta", wantType: "Explore", wantCount: 1},
+		{name: "type kept no parent named", meta: `{"agentType":"Explore"}`, agentType: "general-purpose", wantType: "general-purpose"},
 		{name: "moved transcript", meta: `{"agentType":"Explore","toolUseId":"toolu_meta"}`, moved: true, wantParent: "toolu_meta", wantType: "Explore", wantCount: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -2525,13 +2526,22 @@ func TestRecoverQuietWritesTheMarksOfAQuietSession(t *testing.T) {
 		t.Errorf("no compaction row of the real numbers")
 	}
 
-	// Read again, the same marks write nothing and the stored cost stands.
-	again, err := q.store.RecoverQuiet(context.Background(), q.now.Add(time.Hour), QuietAfter)
+	// Read again, the same marks write nothing and the stored cost stands, one a
+	// hook stored later, of a longer wall time, too.
+	if _, err := q.store.DB().Exec("UPDATE session_costs SET wall_ms = wall_ms + 1"); err != nil {
+		t.Fatal(err)
+	}
+	// A lost call with none in the transcript keeps the chat a candidate.
+	if _, err := q.store.DB().Exec(`INSERT INTO requests (request_id, session_id, ts, stop_reason, calls, pending)
+		VALUES ('msg_uncalled', 'sess-1', 1, 'tool_use', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	again, err := q.store.RecoverScoped(context.Background(), q.now.Add(time.Hour), QuietAfter, RecoverScope{LostCalls: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if again.Sessions != 0 {
-		t.Errorf("second RecoverQuiet = %+v, want nothing written", again)
+		t.Errorf("second RecoverScoped = %+v, want nothing written", again)
 	}
 	for table, want := range map[string]int{"compactions": 1, "stop_hooks": 1, "stop_hook_runs": 4, "turn_durations": 2, "session_costs": 1} {
 		if got := count(t, q.store, table); got != want {
@@ -2697,9 +2707,9 @@ func TestUnfilledTurnIgnoresLedgerRows(t *testing.T) {
 func TestRecoveryLookupsReadOneSessionByIndex(t *testing.T) {
 	store := openTestStore(t)
 	const sessionScan = "requests_session_agent_ts (session_id=?)"
-	perSession, perSessionArgs := stillCandidateQuery(true, 0, "s")
+	perSession, perSessionArgs := stillCandidateQuery(true, 0, quietSession{id: "s", lostCalls: true})
 	for _, step := range queryPlan(t, store, perSession, perSessionArgs...) {
-		if step.detail == "SCAN t" || strings.HasPrefix(step.detail, "SCAN t ") {
+		if step.detail == "SCAN t" || step.detail == "SCAN r" || strings.HasPrefix(step.detail, "SCAN t ") || strings.HasPrefix(step.detail, "SCAN r ") {
 			t.Errorf("the check after each batch walks every chat's rows: %s", step.detail)
 		}
 	}
@@ -2708,7 +2718,7 @@ func TestRecoveryLookupsReadOneSessionByIndex(t *testing.T) {
 		args        []any
 		want        []string // indexes the plan must search, proving it reads what the test guards
 	}{
-		{"quietCandidates", quietCandidatesSQL(nil), []any{int64(0)}, []string{"events_session_ts", "faults_session_stage", "LIST SUBQUERY"}},
+		{"quietCandidates", quietCandidatesSQL(nil, false), []any{int64(0)}, []string{"events_session_ts", "faults_session_stage", "LIST SUBQUERY"}},
 		{"turnEndUnmarked", "SELECT " + turnEndUnmarked("?1"), []any{"s"}, []string{"events_session_ts"}},
 		{"endMissing", "SELECT " + endMissing("?1"), []any{"s"}, []string{"events_session_ts", "faults_session_stage"}},
 		{"endLost", "SELECT " + endLost("?1"), []any{"s"}, []string{"events_session_ts"}},

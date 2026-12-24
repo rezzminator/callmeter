@@ -1,6 +1,7 @@
 package reconcile
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -318,6 +320,7 @@ func compareChat(ctx context.Context, db *sql.DB, c chat, index map[string]strin
 // CLI alone (other entrypoints write no turn_duration), its turns.
 func comparePrompts(d *diffs, st *storeData, w *world, main *transcript) {
 	prompts := map[string]int64{}
+	var submits []sEvent
 	var stops int
 	for _, e := range st.events {
 		if e.agent != "" || !w.inWindow(e.ts) {
@@ -326,12 +329,14 @@ func comparePrompts(d *diffs, st *storeData, w *world, main *transcript) {
 		switch {
 		case e.event == "UserPromptSubmit" && e.promptID != "":
 			prompts[e.promptID] = e.ts
+			submits = append(submits, e)
 		case e.event == "Stop" && !e.stopHookActive:
 			stops++
 		}
 	}
+	early := recordedEarly(main, submits)
 	for p := range main.prompts {
-		if _, ok := prompts[p]; !ok {
+		if _, ok := prompts[p]; !ok && !early[p] {
 			d.add("prompts missing from the store", 1)
 		}
 	}
@@ -344,6 +349,49 @@ func comparePrompts(d *diffs, st *storeData, w *world, main *transcript) {
 		d.add("turns recorded but not in the transcript", int64(max(stops-turns, 0)))
 		d.add("turns in the transcript but not recorded", int64(max(turns-stops, 0)))
 	}
+}
+
+// recordedEarly is the ids of main's queued prompts the store holds under
+// another prompt's id: Claude Code runs UserPromptSubmit when a prompt is typed,
+// with the id of the turn then running, and gives the prompt its own id once
+// the turn ends. submits are the main chat's UserPromptSubmit rows. Each
+// row past its id's first answers one prompt at most, of the same size, sent no
+// earlier than blockedWindow before the row; a queued_command the model took
+// mid-turn uses up its row the same way. A queued prompt whose row is lost stays
+// missing.
+func recordedEarly(main *transcript, submits []sEvent) map[string]bool {
+	submits = slices.Clone(submits)
+	slices.SortStableFunc(submits, func(a, b sEvent) int { return cmp.Compare(a.ts, b.ts) })
+	own := map[string]bool{}
+	var spare []sEvent
+	for _, e := range submits {
+		if own[e.promptID] {
+			spare = append(spare, e)
+		}
+		own[e.promptID] = true
+	}
+	early := map[string]bool{}
+	running := "" // the latest prompt recorded under its own id
+	for _, p := range main.sent {
+		if own[p.id] {
+			running = p.id
+			continue
+		}
+		if !p.queued || early[p.id] {
+			continue
+		}
+		for i, e := range slices.Backward(spare) {
+			if e.promptBytes != p.bytes || e.ts > p.ts+blockedWindow || (p.id != "" && e.promptID != running) {
+				continue
+			}
+			spare = slices.Delete(spare, i, i+1)
+			if p.id != "" {
+				early[p.id] = true
+			}
+			break
+		}
+	}
+	return early
 }
 
 // loadChat reads one chat's rows, and the stored price of each request the
@@ -379,10 +427,10 @@ func loadChat(ctx context.Context, db *sql.DB, session string) (*storeData, map[
 				st.calls[c.id] = c
 				return nil
 			}},
-		{"events", `SELECT COALESCE(e.event,''), COALESCE(e.agent_id,''), COALESCE(e.prompt_id,''), COALESCE(e.ts,0), COALESCE(t.stop_hook_active,0) = 1 FROM events e LEFT JOIN turns t ON t.event_id = e.event_id WHERE e.session_id = ?`,
+		{"events", `SELECT COALESCE(e.event,''), COALESCE(e.agent_id,''), COALESCE(e.prompt_id,''), COALESCE(e.ts,0), COALESCE(t.stop_hook_active,0) = 1, COALESCE(e.prompt_bytes,-1) FROM events e LEFT JOIN turns t ON t.event_id = e.event_id WHERE e.session_id = ?`,
 			func(r *sql.Rows) error {
 				e := sEvent{session: session}
-				if err := r.Scan(&e.event, &e.agent, &e.promptID, &e.ts, &e.stopHookActive); err != nil {
+				if err := r.Scan(&e.event, &e.agent, &e.promptID, &e.ts, &e.stopHookActive, &e.promptBytes); err != nil {
 					return err
 				}
 				st.events = append(st.events, e)

@@ -47,6 +47,11 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ### Fixed
 
+- `callmeter doctor` no longer counts a chat as running unrecorded when only its file changed, as a copy or a sync leaves it: its own latest entry decides. The `coverage` topic names such a chat `before-window`.
+- `callmeter backfill`, and so the weekly self check, also settles the quiet chats from their transcripts, which only a report did, for its own window: a chat older than any report's window kept its lost calls and requests missing. A chat whose request called a tool and has no call stored is read again too.
+- Recovery no longer writes the same chats again at every run: a sub-agent's meta file that names no parent, or a transcript cost older than the stored one, changed nothing and counted the chat as `done` on every backfill.
+- `callmeter reconcile` no longer calls a prompt missing that was typed while a turn ran: it is stored under the running prompt's id.
+- `callmeter backfill` holds the store for less: 100 rows to a write (was 500), 50 calls' command parts (was 200) or 10 loops' compactions (was 500), and it and `callmeter redact` pause 100 ms between two writes, not 20.
 - A long chat no longer locks the other chats out of the store. Every `Stop`, `SubagentStop` and `SessionEnd` wrote every request of the whole transcript again in one transaction, which on a busy machine held the store for up to 20 seconds; the hooks with a short wait then gave up (`store-busy-gave-up`) and a usage-meter reading was lost (`meter-failed`). Now only the requests that changed are written, a few at a time.
 - A report no longer holds the store while it brings in a large cost ledger (over a minute with a million calls, even when none had changed): it writes only the calls that changed, 500 at a time, and leaves the store to the hooks between two batches. Recovering a long quiet chat and reading the transcripts of homes no hook covers do the same, and a recovery cut at its time limit keeps what it had stored; a prune now leaves a gap a waiting hook can see.
 - `callmeter redact` and `redact --check` also cover `archive.db`, its figures named apart; the archive's `command_parts` rows cannot be parsed again and stay as stored.

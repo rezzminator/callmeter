@@ -1666,11 +1666,13 @@ func compareParts(rep *report, st *storeData, w *world) {
 // a Stop with stop_hook_active false (a Stop hook that blocks the turn's end
 // makes Claude Code fire Stop again in the same turn, stop_hook_active true);
 // every API error message a StopFailure; every model-bound prompt a
-// UserPromptSubmit carrying its promptId, repeated once per queued command.
+// UserPromptSubmit carrying its promptId (or, typed mid-turn, under the running
+// prompt's: recordedEarly), repeated once per queued command.
 func compareEvents(rep *report, st *storeData, w *world, compared []*sSession) {
 	type tally struct {
 		n        map[string]int
 		prompts  map[string]bool
+		submits  []sEvent
 		promptTS map[string]int64 // a prompt's first UserPromptSubmit (unix ms)
 	}
 	per := map[string]*tally{}
@@ -1700,6 +1702,7 @@ func compareEvents(rep *report, st *storeData, w *world, compared []*sSession) {
 		}
 		if e.event == "UserPromptSubmit" && e.promptID != "" {
 			t.prompts[e.promptID] = true
+			t.submits = append(t.submits, e)
 			if ts, ok := t.promptTS[e.promptID]; !ok || e.ts < ts {
 				t.promptTS[e.promptID] = e.ts
 			}
@@ -1789,9 +1792,10 @@ func compareEvents(rep *report, st *storeData, w *world, compared []*sSession) {
 		if c.n["StopFailure"] != t.apiErrors {
 			rep.add("event-stopfailure", s.id, 0, fmt.Sprintf("transcript_api_errors=%d store=%d", t.apiErrors, c.n["StopFailure"]))
 		}
+		early := recordedEarly(t, c.submits)
 		var missing, extra []string
 		for p := range t.prompts {
-			if !c.prompts[p] {
+			if !c.prompts[p] && !early[p] {
 				missing = append(missing, p)
 			}
 		}
@@ -1821,7 +1825,7 @@ func compareEvents(rep *report, st *storeData, w *world, compared []*sSession) {
 		if len(unblocked) > 0 {
 			rep.add("event-prompt-extra", s.id, 0, fmt.Sprintf("store_prompts=%d", len(c.prompts)), unblocked...)
 		}
-		if repeats := c.n["UserPromptSubmit"] - len(c.prompts); repeats != t.queued {
+		if repeats := c.n["UserPromptSubmit"] - len(c.prompts) - len(early); repeats != t.queued {
 			rep.add("event-prompt-repeat", s.id, 0, fmt.Sprintf("store_repeats=%d transcript_queued=%d", repeats, t.queued))
 		}
 	}

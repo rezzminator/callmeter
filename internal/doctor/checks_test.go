@@ -109,6 +109,19 @@ func TestAnnounceSaysEachCauseOnceAndItsEndOnce(t *testing.T) {
 	}
 }
 
+// chatOnDisk writes the transcript of an unrecorded chat, modified a minute ago,
+// whose latest entry is at last, beside a store that is days older.
+func chatOnDisk(t *testing.T, lab *doctorLab, store *callmeter.Store, session, last string) {
+	t.Helper()
+	if _, err := store.DB().Exec(`INSERT OR IGNORE INTO sessions(session_id, first_ts, last_ts) VALUES ('older', ?1, ?1)`,
+		now.Add(-240*time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	path := lab.write(filepath.Join(filepath.Dir(lab.logs), "user", ".claude", "projects", "-demo", session+".jsonl"),
+		`{"type":"user","timestamp":"2026-11-29T11:00:00Z"}`+"\n"+`{"type":"assistant","timestamp":"`+last+`"}`+"\n")
+	lab.age(path, now.Add(-time.Minute))
+}
+
 func TestWatchLines(t *testing.T) {
 	ms := now.UnixMilli()
 	for _, tc := range []struct {
@@ -151,6 +164,17 @@ func TestWatchLines(t *testing.T) {
 		}, []string{
 			"ok coverage: since 2026-11-30T12:00:00Z: 0 transcripts modified in window, 0 recorded, 0 unrecorded",
 		}},
+		{"a chat whose file alone changed did not run", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			chatOnDisk(t, lab, store, "touched", "2026-11-30T11:59:59.999Z")
+		}, []string{
+			"ok coverage: since 2026-11-30T12:00:00Z: 1 transcripts modified in window, 0 recorded, 1 unrecorded",
+		}},
+		{"a chat that ran unrecorded", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			chatOnDisk(t, lab, store, "touched", "2026-11-30T11:59:59.999Z")
+			chatOnDisk(t, lab, store, "ran", "2026-11-30T12:00:00Z")
+		}, []string{
+			"WARN coverage: 1 chat changed since 2026-11-30T12:00:00Z never recorded, the latest ran in {home}/../user/.claude (no-hook) — fix: check that the plugin is on for that seat, then reload the chat",
+		}},
 		{"everything wrong", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
 			if _, err := store.DB().Exec(`INSERT INTO run_counts VALUES (?1, 'hook.Stop', 'failed', 'store-full', 2, 0, 0, 2501, ?1, ?1)`, ms-60_000); err != nil {
 				t.Fatal(err)
@@ -192,7 +216,7 @@ func TestWatchLines(t *testing.T) {
 			}
 			tc.setup(t, lab, store)
 			checks := []string{"modes", "last-event", "lost-events", "write-hold", "self-check", "redact-check"}
-			if tc.want[0][:len("ok coverage")] == "ok coverage" {
+			if strings.Contains(tc.want[0], " coverage: ") {
 				checks = []string{"coverage"}
 			}
 			var got []string

@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/paths"
@@ -458,10 +459,10 @@ func TestBackfillFillsOldRowsOnceAndCountsThem(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	for run, want := range []string{
-		`{"kinds":[{"kind":"is_interrupt","done":1,"left":0,"could_not":0},{"kind":"run_stop","done":0,"left":0,"could_not":0},` +
+		`{"kinds":[{"kind":"transcript","done":0,"left":0,"could_not":0},{"kind":"is_interrupt","done":1,"left":0,"could_not":0},{"kind":"run_stop","done":0,"left":0,"could_not":0},` +
 			`{"kind":"account","done":0,"left":0,"could_not":0},{"kind":"command_parts","done":1,"left":0,"could_not":0},` +
 			`{"kind":"compaction","done":0,"left":0,"could_not":0}]`,
-		`{"kinds":[{"kind":"is_interrupt","done":0,"left":0,"could_not":0},{"kind":"run_stop","done":0,"left":0,"could_not":0},` +
+		`{"kinds":[{"kind":"transcript","done":0,"left":0,"could_not":0},{"kind":"is_interrupt","done":0,"left":0,"could_not":0},{"kind":"run_stop","done":0,"left":0,"could_not":0},` +
 			`{"kind":"account","done":0,"left":0,"could_not":0},{"kind":"command_parts","done":0,"left":0,"could_not":0},` +
 			`{"kind":"compaction","done":0,"left":0,"could_not":0}]`,
 	} {
@@ -472,5 +473,63 @@ func TestBackfillFillsOldRowsOnceAndCountsThem(t *testing.T) {
 	}
 	if n := c.count("SELECT count(*) FROM command_parts WHERE tool_use_id = 'old-bash'"); n != 2 {
 		t.Errorf("command_parts = %d, want 2", n)
+	}
+}
+
+// TestBackfillReadsALostCallFromItsTranscript: a request that ended to call a
+// tool with no call stored has its chat read again, though every hook of the
+// chat landed and it ended; --limit counts chats and the next run goes on.
+func TestBackfillReadsALostCallFromItsTranscript(t *testing.T) {
+	c := newCLI(t)
+	c.seed()
+	old := time.Now().Add(-3 * time.Hour)
+	store, err := callmeter.OpenDB(context.Background(), c.store())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, chat := range []string{"s-1", "s-2", "s-bare"} {
+		stamp := func(sec int) string { return old.Add(time.Duration(sec) * time.Second).UTC().Format(time.RFC3339Nano) }
+		block := `{"type":"tool_use","id":"toolu_` + chat + `","name":"Read","input":{"file_path":"/tmp/a"}}`
+		if chat == "s-bare" { // its transcript holds no call either: read once for its usage, then never changed again
+			block = `{"type":"text","text":"x"}`
+		}
+		transcript := filepath.Join(c.user, ".claude", "projects", "-demo", chat+".jsonl")
+		lines := `{"type":"assistant","timestamp":"` + stamp(1) + `","cwd":"/tmp","message":{"id":"msg_` + chat + `","model":"claude-demo","stop_reason":"tool_use",` +
+			`"usage":{"input_tokens":3,"output_tokens":5},"content":[` + block + `]}}` + "\n" +
+			`{"type":"user","timestamp":"` + stamp(2) + `","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_` + chat + `","is_error":true,` +
+			`"content":"The user doesn't want to proceed with this tool use. The tool use was rejected"}]}}` + "\n"
+		if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(transcript, []byte(lines), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(transcript, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().Exec(`INSERT INTO sessions (session_id, first_ts, last_ts, transcript_path, end_reason) VALUES (?1, ?2, ?2 + 5000, ?3, 'other');
+			INSERT INTO events (event_id, event, ts, session_id) VALUES ('start-' || ?1, 'SessionStart', ?2, ?1), ('end-' || ?1, 'SessionEnd', ?2 + 5000, ?1);
+			INSERT INTO requests (request_id, session_id, ts, model, stop_reason, input_tokens, output_tokens, calls, pending, source)
+				VALUES ('msg_' || ?1, ?1, ?2 + 1000, 'claude-demo', 'tool_use', 3, 5, 0, 0, 'hook')`, chat, old.UnixMilli(), transcript); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for run, want := range []string{`"done":1,"left":2,`, `"done":1,"left":1,`, `"done":1,"left":0,`, `"done":0,"left":0,`} {
+		code, stdout, stderr := c.run("", "backfill", "--json", "--limit", "1")
+		if want = `{"kinds":[{"kind":"transcript",` + want + `"could_not":0}`; code != 0 || !strings.HasPrefix(stdout, want) {
+			t.Fatalf("backfill run %d = %d\nstdout: %s\nstderr: %s\nwant prefix %s", run+1, code, stdout, stderr, want)
+		}
+	}
+	for query, want := range map[string]int{
+		"SELECT count(*) FROM calls WHERE tool_use_id IN ('toolu_s-1', 'toolu_s-2') AND failed = 1 AND is_interrupt = 1 AND source = 'transcript'": 2,
+		"SELECT count(*) FROM requests WHERE request_id IN ('msg_s-1', 'msg_s-2') AND calls = 1":                                                   2,
+		"SELECT count(*) FROM calls": 3,
+	} {
+		if n := c.count(query); n != want {
+			t.Errorf("%s = %d, want %d", query, n, want)
+		}
 	}
 }

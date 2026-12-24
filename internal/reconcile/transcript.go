@@ -90,7 +90,16 @@ type transcript struct {
 	earlyToolUses        map[string]bool      // an agent transcript's tool uses before --since
 	failedDurations      int                  // turn_duration lines ending a turn an API error ended
 	afterAPIError        bool                 // the latest assistant line is an API error
+	sent                 []sentPrompt         // each prompt and queued_command, in file order
 	blocks               []int64              // system lines with preventContinuation (unix ms)
+}
+
+// sentPrompt is one prompt the transcript holds: its promptId ("" for a
+// queued_command, taken mid-turn), size and time, never its text.
+type sentPrompt struct {
+	id        string
+	ts, bytes int64
+	queued    bool
 }
 
 // preCount is one message's lines before its session's first store row.
@@ -257,6 +266,8 @@ type line struct {
 	PromptID   string `json:"promptId"`
 	IsMeta     bool   `json:"isMeta"`
 	TurnOrigin string `json:"turnOrigin"`
+	// PromptSource is "queued" for a prompt typed while a turn ran.
+	PromptSource string `json:"promptSource"`
 	// QueueTranscriptOnly: a queued line written to the transcript and never
 	// submitted (a pending task notification on resume); no UserPromptSubmit.
 	QueueTranscriptOnly bool `json:"queueTranscriptOnly"`
@@ -458,6 +469,7 @@ func (w *world) readFile(path, session, agent string) (*transcript, error) {
 			}
 			if l.PromptID != "" && isPrompt(l.Message.Content, blocks) {
 				t.prompts[l.PromptID] = true
+				t.sent = append(t.sent, sentPrompt{id: l.PromptID, ts: ms, bytes: int64(len(promptText(l.Message.Content))), queued: l.PromptSource == "queued"})
 				t.afterAPIError = false
 				// The hook's SubagentStop ends the turn whatever the stop_reason.
 				if t.lastMsg != "" && t.lastStop == "" {
@@ -470,6 +482,7 @@ func (w *world) readFile(path, session, agent string) (*transcript, error) {
 			}
 			if l.Attachment != nil && l.Attachment.Type == "queued_command" {
 				t.queued++
+				t.sent = append(t.sent, sentPrompt{ts: ms, bytes: int64(len(promptText(l.Attachment.Prompt))), queued: true})
 			}
 		case "system":
 			if l.PreventContinuation {

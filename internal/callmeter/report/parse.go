@@ -16,6 +16,11 @@ import (
 // process) takes.
 const ParseBatchSize = 200
 
+// writeBatchSize is how many parsed calls a backfill writes at once: a call is
+// some ten statements over the store's largest table, so a whole parse batch
+// held the write lock for seconds on a loaded machine.
+const writeBatchSize = 50
+
 const statusOK = cmdparse.StatusOK
 
 // ParseSummary counts what one EnsureParsed run did.
@@ -76,7 +81,7 @@ type parseScope struct {
 	limit   int    // 0 no limit
 	write   func(context.Context, func(*callmeter.Tx) error) error
 	left    *int // set to the calls the limit left
-	// grouped writes a parse batch in one transaction.
+	// grouped writes writeBatchSize calls in one transaction.
 	grouped bool
 }
 
@@ -165,11 +170,11 @@ func parseCalls(
 				err,
 			)
 		}
-		// A report writes each call alone; a backfill writes a parse batch at
-		// once and pauses after it.
+		// A report writes each call alone; a backfill, which pauses between two
+		// writes, several.
 		together := 1
 		if narrow.grouped {
-			together = len(batch)
+			together = writeBatchSize
 		}
 		for group := range slices.Chunk(batch, together) {
 			written := 0

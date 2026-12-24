@@ -9,27 +9,27 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"time"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/callmeter/report"
 	"github.com/rezzminator/callmeter/internal/clock"
+	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
 // BackfillUsage is the backfill action's usage text.
 const BackfillUsage = `usage: callmeter backfill [--limit N] [--json]
-  fill, in the rows stored before them, the columns a hook now writes, in small
-  writes with a pause between them; --limit changes N rows of each kind at most
-  (compaction: N loops); running it again goes on where it stopped`
-
-// backfillPause lets the hooks waiting on the write lock in between two writes.
-const backfillPause = 20 * time.Millisecond
+  settle the quiet chats from their transcripts, and fill, in the rows stored
+  before them, the columns a hook now writes, in small writes with a pause
+  between them; --limit changes N rows of each kind at most (transcript: N
+  chats, compaction: N loops); running it again goes on where it stopped`
 
 type backfillResult struct {
 	Kinds          []callmeter.BackfillCount `json:"kinds"`
 	LongestWriteMS int64                     `json:"longest_write_ms"`
 	MS             int64                     `json:"ms"`
+	skipped        []error                   // the transcript reads recovery skipped
 }
 
 // Backfill is `callmeter backfill` over the store under CALLMETER_HOME; args
@@ -68,7 +68,13 @@ func Backfill(args []string, stdout, stderr io.Writer, getenv paths.Getenv) int 
 	} else if err != nil {
 		return fail(fmt.Errorf("store %s: %w", path, err))
 	}
-	result, err := backfill(context.Background(), path, getenv("HOME"), *limit)
+	ctx := pluginlog.With(context.Background(), pluginlog.Open("", getenv, stderr).Bind(""))
+	result, err := backfill(ctx, path, getenv("HOME"), *limit)
+	for _, skipped := range result.skipped {
+		row := skippedRow(skipped)
+		row.Where = where
+		pluginLogRow(stderr, getenv, row)
+	}
 	if err != nil {
 		return fail(err)
 	}
@@ -108,8 +114,13 @@ func backfill(ctx context.Context, path, userHome string, limit int) (result bac
 		count.CouldNot = int64(summary.SkippedNoInput + summary.SkippedRelative)
 		return count, err
 	}
-	// Interrupts and run stops first: they are the cheap ones.
-	steps := []func(context.Context) (callmeter.BackfillCount, error){b.Interrupts, b.RunStops, b.Accounts, parts, b.Compactions}
+	transcripts := func(ctx context.Context) (count callmeter.BackfillCount, err error) {
+		count, result.skipped, err = b.Transcripts(ctx)
+		return count, err
+	}
+	// The transcripts first: a call or request they give back is a row the
+	// other steps fill.
+	steps := []func(context.Context) (callmeter.BackfillCount, error){transcripts, b.Interrupts, b.RunStops, b.Accounts, parts, b.Compactions}
 	for _, step := range steps {
 		count, err := step(ctx)
 		if err != nil {
@@ -117,7 +128,7 @@ func backfill(ctx context.Context, path, userHome string, limit int) (result bac
 		}
 		result.Kinds = append(result.Kinds, count)
 	}
-	result.LongestWriteMS = b.LongestMS
+	result.LongestWriteMS = max(b.LongestMS, outcome.LongestHold().Milliseconds()) // recovery writes past b
 	result.MS = clock.Real.Now().Sub(started).Milliseconds()
 	return result, *pauseErr
 }
@@ -127,6 +138,6 @@ func backfill(ctx context.Context, path, userHome string, limit int) (result bac
 func pausingBackfiller(ctx context.Context, store *callmeter.Store, limit int) (*callmeter.Backfiller, *error) {
 	b := &callmeter.Backfiller{Store: store, Limit: limit}
 	pauseErr := new(error)
-	b.Pause = func() { *pauseErr = errors.Join(*pauseErr, clock.Real.Sleep(ctx, backfillPause)) }
+	b.Pause = func() { *pauseErr = errors.Join(*pauseErr, clock.Real.Sleep(ctx, callmeter.WritePause)) }
 	return b, pauseErr
 }

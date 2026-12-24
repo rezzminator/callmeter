@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -397,8 +398,8 @@ func holdLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 }
 
 // coverageLine counts the chats seen on disk since Since that the store never
-// recorded, but for those it could not have: from before the store, or with no
-// turn run.
+// recorded, but for those it could not have: from before the store, with no turn
+// run, or whose file alone changed since.
 func coverageLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 	own, _ := paths.SeatDir(env.Getenv) // none: the report's note says so
 	table, err := report.Coverage(ctx, store, report.Filter{Since: env.Since, Limit: 1 << 30, OwnSeat: own},
@@ -418,7 +419,7 @@ func coverageLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 	}
 	missing, first := 0, ""
 	for _, row := range table.Rows {
-		if why := row[len(row)-1]; why != "before-store" && why != "no-turn" {
+		if why := row[len(row)-1]; !slices.Contains([]string{"before-store", "no-turn", "before-window"}, why) {
 			if missing == 0 {
 				first = fmt.Sprintf("%s in %s (%s)", row[2], row[0], why)
 			}

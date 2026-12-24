@@ -31,8 +31,8 @@ func Locked() (released func()) {
 	}
 }
 
-// longestHold counts the lock still held: End runs inside its transaction.
-func longestHold() time.Duration {
+// LongestHold counts the lock still held: End runs inside its transaction.
+func LongestHold() time.Duration {
 	hold.Lock()
 	defer hold.Unlock()
 	if hold.since.IsZero() {

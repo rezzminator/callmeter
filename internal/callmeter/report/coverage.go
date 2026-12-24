@@ -36,14 +36,15 @@ type transcript struct {
 // The classes of an unrecorded transcript, read from the transcript itself, in
 // the order their notes print.
 const (
-	whyBeforeStore = "before-store" // its first entry predates the store's earliest record
-	whyNoTurn      = "no-turn"      // no timestamped entry: no turn ran
-	whyNoHook      = "no-hook"      // no stop-hook summary names callmeter's hook
-	whyHookRan     = "hook-ran"     // callmeter's hook ran, yet the store holds nothing
-	whyUnreadable  = "unreadable"   // the transcript could not be read; a note names it
+	whyBeforeStore = "before-store"  // its first entry predates the store's earliest record
+	whyNoTurn      = "no-turn"       // no timestamped entry: no turn ran
+	whyNotRun      = "before-window" // its latest entry predates the window: the file alone changed
+	whyNoHook      = "no-hook"       // no stop-hook summary names callmeter's hook
+	whyHookRan     = "hook-ran"      // callmeter's hook ran, yet the store holds nothing
+	whyUnreadable  = "unreadable"    // the transcript could not be read; a note names it
 )
 
-var whyOrder = []string{whyBeforeStore, whyNoTurn, whyNoHook, whyHookRan, whyUnreadable}
+var whyOrder = []string{whyBeforeStore, whyNoTurn, whyNotRun, whyNoHook, whyHookRan, whyUnreadable}
 
 // hookBinary ends the command plugins/callmeter/hooks/hooks.json registers for
 // every hook event, Stop included, as a stop-hook summary names it.
@@ -100,7 +101,7 @@ func Coverage(ctx context.Context, store *callmeter.Store, f Filter, nameOf Name
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("callmeter report: classify transcripts: %w", err)
 		}
-		at, class, err := classify(found.path, earliest)
+		at, class, err := classify(found.path, earliest, f.Since)
 		if err != nil {
 			readNotes = append(readNotes, fmt.Sprintf("cannot read %s: %v", found.path, err))
 		}
@@ -262,6 +263,8 @@ func whyMeaning(class string, earliest time.Time) string {
 		return "started before the store's earliest record, " + earliest.UTC().Format("2006-01-02 15:04") + " UTC"
 	case whyNoTurn:
 		return "no timestamped entry, so no turn ran"
+	case whyNotRun:
+		return "its latest entry is older than the window: something changed the file, the chat did not run"
 	case whyNoHook:
 		return "no stop-hook summary names callmeter's hook: the plugin was not loaded for that launch, or no turn ended"
 	case whyHookRan:
@@ -278,11 +281,13 @@ var openTranscript = os.Open
 // classify reads a transcript line by line for when it started (its first
 // top-level timestamp) and why the store holds none of it: before-store when
 // it started before earliest (a non-zero store's first record), no-turn when no
-// entry carries a timestamp, hook-ran once a stop_hook_summary names callmeter's
-// hook, no-hook otherwise. Only the timestamp and the hook commands are decoded;
+// entry carries a timestamp, before-window when its latest is older than since
+// (a copy, a sync or a touch moves a file's modified time), hook-ran when a
+// stop_hook_summary names callmeter's hook, no-hook otherwise. Only the
+// timestamp and the hook commands are decoded;
 // nothing of the transcript leaves this function but the time and the class. A
 // read failure is the unreadable class and the error.
-func classify(path string, earliest time.Time) (time.Time, string, error) {
+func classify(path string, earliest, since time.Time) (time.Time, string, error) {
 	file, err := openTranscript(path)
 	if err != nil {
 		return time.Time{}, whyUnreadable, err
@@ -290,24 +295,29 @@ func classify(path string, earliest time.Time) (time.Time, string, error) {
 	defer file.Close()
 	reader := bufio.NewReaderSize(file, 64<<10)
 	var started time.Time
+	var ran, hookRan bool // an entry at or after since; callmeter's hook named
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		if len(line) > 0 {
-			if started.IsZero() {
+			if !ran {
 				var head struct {
 					Timestamp string `json:"timestamp"`
 				}
 				if json.Unmarshal(line, &head) == nil && head.Timestamp != "" {
 					if at, err := time.Parse(time.RFC3339Nano, head.Timestamp); err == nil {
-						started = at
-						if !earliest.IsZero() && at.Before(earliest) {
+						ran = !at.Before(since)
+						if started.IsZero() {
+							started = at
+						}
+						if started.Equal(at) && !earliest.IsZero() && at.Before(earliest) {
 							return started, whyBeforeStore, nil
 						}
 					}
 				}
 			}
-			if bytes.Contains(line, []byte(`"stop_hook_summary"`)) && namesCallmeterHook(line) {
-				return started, whyHookRan, nil
+			hookRan = hookRan || bytes.Contains(line, []byte(`"stop_hook_summary"`)) && namesCallmeterHook(line)
+			if ran && hookRan {
+				break
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -317,8 +327,13 @@ func classify(path string, earliest time.Time) (time.Time, string, error) {
 			return started, whyUnreadable, readErr
 		}
 	}
-	if started.IsZero() {
+	switch {
+	case started.IsZero():
 		return started, whyNoTurn, nil
+	case !ran:
+		return started, whyNotRun, nil
+	case hookRan:
+		return started, whyHookRan, nil
 	}
 	return started, whyNoHook, nil
 }

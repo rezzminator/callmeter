@@ -166,7 +166,7 @@ func (r *Run) End(ctx context.Context, tx Tx, word Word, cause Cause) error {
 			return err
 		}
 	}
-	if err := count(ctx, tx, next, n, ms, now.UnixMilli(), longestHold().Milliseconds()); err != nil {
+	if err := count(ctx, tx, next, n, ms, now.UnixMilli(), LongestHold().Milliseconds()); err != nil {
 		return err
 	}
 	r.open = &next

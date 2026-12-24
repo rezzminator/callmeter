@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -626,5 +627,28 @@ func TestEnsureParsedReparsesAnOlderParsersParts(t *testing.T) {
 	}
 	if faults != 0 {
 		t.Errorf("%d parse faults left from the stale parse, want 0", faults)
+	}
+}
+
+// TestParseOldWritesShortBatches: an old store's calls are written 50 to a
+// transaction, so a hook never waits for a whole parse batch.
+func TestParseOldWritesShortBatches(t *testing.T) {
+	ctx, store := context.Background(), openStore(t)
+	if _, err := store.DB().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 101)
+		INSERT INTO calls (tool_use_id, session_id, ts, tool, input, cwd) SELECT 'c' || i, 's', i, 'Bash', '{"command":"ls"}', '/tmp' FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	var stored []int
+	summary, left, err := ParseOld(ctx, store, "/tmp/demo-home", 0, func(ctx context.Context, fn func(*callmeter.Tx) error) error {
+		err := store.Batch(ctx, fn)
+		var n int
+		if scanErr := store.DB().QueryRow("SELECT COUNT(DISTINCT tool_use_id) FROM command_parts").Scan(&n); scanErr != nil {
+			t.Fatal(scanErr)
+		}
+		stored = append(stored, n)
+		return err
+	})
+	if err != nil || left != 0 || summary.Parsed != 101 || !slices.Equal(stored, []int{50, 100, 101}) {
+		t.Errorf("parsed %d, left %d, %v, stored after each write %v; want 101, 0, no error, [50 100 101]", summary.Parsed, left, err, stored)
 	}
 }

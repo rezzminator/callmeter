@@ -97,7 +97,7 @@ func (b *Backfiller) redactColumn(ctx context.Context, r redaction) (count Redac
 			return count, parts, err
 		}
 		missed := int64(math.MaxInt64) // the first row changed under this pass
-		rows, deleted, err := writeBatches(ctx, b, todo, func(tx *Tx, w rewritten) (int64, int64, error) {
+		rows, deleted, err := writeBatches(ctx, b, todo, backfillBatch, func(tx *Tx, w rewritten) (int64, int64, error) {
 			n, err := tx.exec(ctx, "rewrite "+r.column, update, w.value, w.rowid, w.old)
 			if err == nil && n == 0 {
 				missed = min(missed, w.rowid)

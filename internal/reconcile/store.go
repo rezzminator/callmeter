@@ -78,7 +78,8 @@ const rebuiltDetail = `{"from_transcript":true}`
 type sEvent struct {
 	session, event, agent, source, promptID string
 	ts                                      int64
-	stopHookActive                          bool // a Stop's turns row: stop_hook_active true
+	promptBytes                             int64 // a UserPromptSubmit's; -1 when not stored
+	stopHookActive                          bool  // a Stop's turns row: stop_hook_active true
 }
 
 type sFault struct {
@@ -201,10 +202,10 @@ func loadStore(ctx context.Context, path string) (*storeData, error) {
 				return nil
 			}},
 		// A Stop's stop_hook_active lives on its turns row, keyed by the same event_id.
-		{"events", `SELECT COALESCE(e.session_id,''), COALESCE(e.event,''), COALESCE(e.agent_id,''), COALESCE(e.source,''), COALESCE(e.prompt_id,''), COALESCE(e.ts,0), COALESCE(t.stop_hook_active,0) = 1 FROM events e LEFT JOIN turns t ON t.event_id = e.event_id`,
+		{"events", `SELECT COALESCE(e.session_id,''), COALESCE(e.event,''), COALESCE(e.agent_id,''), COALESCE(e.source,''), COALESCE(e.prompt_id,''), COALESCE(e.ts,0), COALESCE(t.stop_hook_active,0) = 1, COALESCE(e.prompt_bytes,-1) FROM events e LEFT JOIN turns t ON t.event_id = e.event_id`,
 			func(r *sql.Rows) error {
 				var e sEvent
-				if err := r.Scan(&e.session, &e.event, &e.agent, &e.source, &e.promptID, &e.ts, &e.stopHookActive); err != nil {
+				if err := r.Scan(&e.session, &e.event, &e.agent, &e.source, &e.promptID, &e.ts, &e.stopHookActive, &e.promptBytes); err != nil {
 					return err
 				}
 				d.events = append(d.events, e)

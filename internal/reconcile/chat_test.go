@@ -27,6 +27,33 @@ func exec1(t *testing.T, db, query string) {
 	}
 }
 
+const missingPrompt = "differs: prompts missing from the store 1"
+
+// queuedLine is a prompt typed while a turn ran and sent after it.
+func queuedLine(t *testing.T, sec float64, source string) string {
+	return jsonLine(t, map[string]any{"type": "user", "timestamp": fxTS(sec), "sessionId": fxSession, "entrypoint": "cli",
+		"promptId": fxPrompt2, "promptSource": source, "message": map[string]any{"role": "user", "content": fxSecret}})
+}
+
+// early is the UserPromptSubmit row of a prompt typed at sec, under the prompt
+// running then, off bytes longer than queuedLine's.
+func early(sec float64, off int) string {
+	return fmt.Sprintf(`INSERT INTO events(event_id, event, ts, session_id, prompt_id, prompt_bytes) VALUES('early%d', 'UserPromptSubmit', %d, '%s', '%s', %d)`,
+		fxMS(sec), fxMS(sec), fxSession, fxPrompt, len(fxSecret)+off)
+}
+
+func queuedSetup(sec float64, source string, rows ...string) func(*testing.T, fixture) {
+	return func(t *testing.T, f fixture) {
+		if source == "" {
+			source = "queued"
+		}
+		writeLines(t, f.main, append(mainLines(t), queuedLine(t, sec, source)))
+		for _, row := range rows {
+			exec1(t, f.db, row)
+		}
+	}
+}
+
 func TestCommandJudgesEachChat(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -52,6 +79,19 @@ func TestCommandJudgesEachChat(t *testing.T) {
 		{name: "a chat that may still run", setup: func(t *testing.T, f fixture) {
 			exec1(t, f.db, fmt.Sprintf(`UPDATE sessions SET last_ts = %d`, fxBase.Add(2*3600e9).UnixMilli()-1))
 		}, want: "equal: the chat may still be running: rows not landed yet read as missing"},
+		{name: "a queued prompt recorded when it was typed", setup: queuedSetup(22, "", early(21.5, 0)), want: "equal"},
+		{name: "a queued prompt whose hook landed 2 s after it", setup: queuedSetup(22, "", early(24, 0)), want: "equal"},
+		{name: "a hook landing later than that", setup: queuedSetup(22, "", early(24.001, 0)), want: missingPrompt},
+		{name: "a queued prompt never recorded", setup: queuedSetup(22, ""), want: missingPrompt},
+		{name: "a recorded prompt of another size", setup: queuedSetup(22, "", early(21.5, 1)), want: missingPrompt},
+		{name: "a recorded prompt under a prompt not running", setup: queuedSetup(22, "", strings.ReplaceAll(early(21.4, 0), fxPrompt, "gone"),
+			strings.ReplaceAll(early(21.5, 0), fxPrompt, "gone")), want: missingPrompt + "; prompts the transcript does not hold 1"},
+		{name: "a prompt that was not queued", setup: queuedSetup(22, "typed", early(21.5, 0)), want: missingPrompt},
+		{name: "one record for a queued prompt and one the model took mid-turn", setup: func(t *testing.T, f fixture) {
+			queuedSetup(22, "", early(20.5, 0))(t, f)
+			writeLines(t, f.main, append(mainLines(t), jsonLine(t, map[string]any{"type": "attachment", "timestamp": fxTS(20.8), "sessionId": fxSession,
+				"attachment": map[string]any{"type": "queued_command", "prompt": fxSecret}}), queuedLine(t, 22, "queued")))
+		}, want: missingPrompt},
 		{name: "no transcript", setup: func(t *testing.T, f fixture) {
 			if err := os.Remove(f.main); err != nil {
 				t.Fatal(err)
