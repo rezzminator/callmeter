@@ -366,6 +366,21 @@ func inBatches[T any](ctx context.Context, s *Store, items []T, write func(*Tx, 
 	return nil
 }
 
+// spacedBatch is Batch for one WriteBatches: WritePause before each of its
+// writes but the first.
+func (s *Store) spacedBatch() func(context.Context, func(*Tx) error) error {
+	written := false
+	return func(ctx context.Context, fn func(*Tx) error) error {
+		if written {
+			if err := pauseClock.Sleep(ctx, WritePause); err != nil {
+				return fmt.Errorf("callmeter store %s: pause between two short writes: %w", s.path, err)
+			}
+		}
+		written = true
+		return s.Batch(ctx, fn)
+	}
+}
+
 // UpsertCall writes c's provided columns in its own transaction.
 func (s *Store) UpsertCall(ctx context.Context, c Call, mode Mode) error {
 	return s.Batch(ctx, func(tx *Tx) error { return tx.UpsertCall(ctx, c, mode) })

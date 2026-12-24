@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -43,6 +44,11 @@ func TestLookedAt(t *testing.T) {
 			run(`INSERT INTO faults (ts, stage, error) VALUES (?, 'terminated', 'terminated by SIGTERM')`, ms(time.Hour))
 			run(`INSERT INTO faults (ts, stage, error) VALUES (?, 'parse', 'no loss')`, ms(time.Hour))
 		}, "looked at: all time, 0 hook runs counted yet, last event 2 h ago; lost 1 (signal); 0 chats without cost; not yet compared with transcripts", ""},
+		{"losses from before counting, each labelled by its fault's text", time.Time{}, func(run func(string, ...any)) {
+			run(`INSERT INTO sessions (session_id, first_ts, last_ts) VALUES ('s1', ?, ?)`, ms(time.Hour), ms(2*time.Hour))
+			run(`INSERT INTO faults (ts, stage, error) VALUES (?1, 'terminated', 'Stop: terminated by store busy (pid 7)'),
+				(?1, 'terminated', 'PostToolUse: terminated by store busy (pid 8)'), (?1, 'terminated', 'Stop: terminated by SIGTERM (pid 9)')`, ms(time.Hour))
+		}, "looked at: all time, 0 hook runs counted yet, last event 2 h ago; lost 3 (most: store-busy); 0 chats without cost; not yet compared with transcripts", ""},
 		{"an empty store", time.Time{}, func(func(string, ...any)) {}, "", "could not look: no hook run was ever recorded here"},
 		{"the last event before the window", day, func(run func(string, ...any)) {
 			run(`INSERT INTO sessions (session_id, first_ts, last_ts) VALUES ('s1', ?, ?)`, ms(80*time.Hour), ms(72*time.Hour))
@@ -89,5 +95,30 @@ func TestComparedSaysHowOldTheLastComparisonIs(t *testing.T) {
 		if got := compared(home, now); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// TestRecordingLossNamesTheCauseCountLossesDoes: the view recording_loss and
+// the reports label a loss from before runs were counted alike.
+func TestRecordingLossNamesTheCauseCountLossesDoes(t *testing.T) {
+	for _, tc := range []struct{ stage, fault, want string }{
+		{"binary", "Stop: binary missing", "binary-missing"},
+		{"binary", "Stop: terminated by store busy", "binary-missing"},
+		{"terminated", "Stop: terminated by store busy (pid 7)", "store-busy"},
+		{"terminated", "Stop: terminated by SIGTERM (pid 9)", "signal"},
+		{"terminated", "terminated by store busy", "signal"},
+	} {
+		t.Run(tc.stage+" "+tc.fault, func(t *testing.T) {
+			store := openStore(t)
+			exec(t, store, "INSERT INTO faults (ts, stage, error) VALUES (?, ?, ?)", ms(time.Hour), tc.stage, tc.fault)
+			losses, err := CountLosses(context.Background(), store, 0)
+			if err != nil || !slices.Equal(losses.causes, []string{tc.want}) {
+				t.Errorf("CountLosses causes = %q, %v; want %q", losses.causes, err, tc.want)
+			}
+			var cause string
+			if err := store.DB().QueryRow("SELECT cause FROM recording_loss").Scan(&cause); err != nil || cause != tc.want {
+				t.Errorf("recording_loss cause = %q, %v; want %q", cause, err, tc.want)
+			}
+		})
 	}
 }

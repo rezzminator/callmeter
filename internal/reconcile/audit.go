@@ -123,7 +123,19 @@ func refuseLiveStore(db string) error {
 	if err != nil {
 		return fmt.Errorf("resolve --db directory %s: %w", filepath.Dir(abs), err)
 	}
-	if slices.Contains(live, dir) {
+	// A link to the store's file from another directory is the store too.
+	file := filepath.Join(dir, filepath.Base(abs))
+	if real, err := filepath.EvalSymlinks(file); err == nil { // else no file yet
+		file = real
+	}
+	linked := false
+	if named, err := os.Stat(file); err == nil {
+		linked = slices.ContainsFunc(live, func(store string) bool {
+			held, err := os.Stat(paths.Store(store))
+			return err == nil && os.SameFile(named, held)
+		})
+	}
+	if linked || slices.Contains(live, dir) || slices.Contains(live, filepath.Dir(file)) {
 		return fmt.Errorf("--db %s is in the live store's directory: snapshot it first and pass the copy", db)
 	}
 	return nil

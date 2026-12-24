@@ -719,6 +719,7 @@ func quietCandidatesQuery(complete bool, beforeMS int64, scope RecoverScope) (st
 // recoverBatch is how many rows one transaction of a chat's recovery settles
 // ahead of its last: a request is a dozen statements, up to 20 ms on a loaded
 // machine, and a recovery cut at its time limit keeps the batches committed.
+// A transaction takes no more of them once ShortWrite is up.
 const recoverBatch = 50
 
 // errLastReason rolls a batch of settleAhead back: it would leave the chat no
@@ -738,7 +739,12 @@ func (s *Store) settleAhead(ctx context.Context, session quietSession, cutoffMS 
 	for len(steps) > 0 && len(steps)+len(held) > recoverBatch && refused < recoverBatch {
 		batch := steps[:min(size, len(steps))]
 		err := s.Batch(ctx, func(tx *Tx) error {
-			for _, step := range batch {
+			started := clock.Real.Now()
+			for i, step := range batch {
+				if i > 0 && clock.Real.Now().Sub(started) >= ShortWrite {
+					batch = batch[:i]
+					break
+				}
 				if err := step(tx); err != nil {
 					return err
 				}
@@ -1015,6 +1021,24 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 	var markReads []markWrite // the marks of each transcript read, before filtering
 	var markWrites []markWrite
 	if haveSince {
+		type fileRead struct {
+			TranscriptRead
+			err error
+		}
+		reads := eachParallel(files, func(file string) fileRead {
+			read, err := ReadTranscript(file, "")
+			return fileRead{read, err}
+		})
+		var useIDs []string
+		for _, read := range reads {
+			for _, request := range read.Requests {
+				useIDs = append(useIDs, request.ToolUseIDs...)
+			}
+		}
+		noRequest, err := s.unnamedCalls(ctx, useIDs)
+		if err != nil {
+			return err
+		}
 		for i, file := range files {
 			agentID := agents[i]
 			if agentID != "" {
@@ -1024,7 +1048,7 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 				}
 				metas[agentID] = subagentMeta{agentType: agentType, parent: parent}
 			}
-			read, err := ReadTranscript(file, "")
+			read, err := reads[i].TranscriptRead, reads[i].err
 			if errors.Is(err, fs.ErrNotExist) {
 				complete = false
 				continue
@@ -1074,7 +1098,8 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 				}
 				ApplyUsage(&request, read.RequestUsage)
 				built[read.MessageID] = requestWrite{request: request, ids: read.ToolUseIDs}
-				fills, err := s.requestUnsettled(ctx, s.db, request, read.ToolUseIDs, since, FillEmpty)
+				unnamed := slices.DeleteFunc(slices.Clone(read.ToolUseIDs), func(id string) bool { return !noRequest[id] })
+				fills, err := s.requestUnsettled(ctx, s.db, request, unnamed, since, FillEmpty)
 				if err != nil {
 					return err
 				}
@@ -1714,13 +1739,8 @@ func (s *Store) fillAgentMeta(ctx context.Context, scope RecoverScope, summary *
 			fills = append(fills, fill)
 		}
 	}
-	if err := inBatches(ctx, s, fills, func(tx *Tx, fills []Agent) error {
-		for _, fill := range fills {
-			if err := tx.UpsertAgent(ctx, fill, FillEmpty); err != nil {
-				return err
-			}
-		}
-		return nil
+	if _, _, err := WriteBatches(ctx, s.spacedBatch(), fills, func(tx *Tx, fill Agent) (int64, int64, error) {
+		return 1, 0, tx.UpsertAgent(ctx, fill, FillEmpty)
 	}); err != nil {
 		return err
 	}
@@ -2086,4 +2106,17 @@ func (s *Store) requestUnsettled(ctx context.Context, q rowQuerier, r Request, t
 		}
 	}
 	return false, nil
+}
+
+// unnamedCalls is which of the calls ids name no request.
+func (s *Store) unnamedCalls(ctx context.Context, ids []string) (map[string]bool, error) {
+	unnamed := map[string]bool{}
+	err := s.eachOf(ctx, "find the calls with no request", "SELECT tool_use_id FROM calls WHERE request_id IS NULL AND tool_use_id IN (%s)",
+		nil, ids, func(scan func(...any) error) error {
+			var id string
+			err := scan(&id)
+			unnamed[id] = true
+			return err
+		})
+	return unnamed, err
 }

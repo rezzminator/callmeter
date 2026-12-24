@@ -73,6 +73,12 @@ const (
 	StageRecovered  = "recovered" // work a transcript shows whose hook left nothing, rebuilt from it (RecoverQuiet)
 )
 
+// LossCause is the cause, in SQL, of a loss from before runs were counted: its
+// fault row names none. A busy store stops a run under the same stage as a
+// signal: its text tells.
+const LossCause = `CASE WHEN stage = '` + StageBinary + `' THEN '` + string(outcome.BinaryMissing) + `'
+	WHEN instr(error, ': ` + outcome.TerminatedByStoreBusy + `') > 0 THEN '` + string(outcome.StoreBusy) + `' ELSE '` + string(outcome.Signal) + `' END`
+
 // ArchiveFile is the archive database's name, kept in the store file's own
 // directory.
 const ArchiveFile = "archive.db"
@@ -424,11 +430,37 @@ CREATE TABLE IF NOT EXISTS missed_counters (
 	read INTEGER NOT NULL,
 	unnamed INTEGER NOT NULL
 );
-CREATE VIEW IF NOT EXISTS recording_loss AS -- version 1
+CREATE TABLE IF NOT EXISTS ledger_files (
+	file_id INTEGER PRIMARY KEY,
+	path TEXT NOT NULL UNIQUE,
+	kind TEXT NOT NULL,
+	size INTEGER NOT NULL,
+	mtime INTEGER NOT NULL,
+	read_to INTEGER NOT NULL,
+	tail INTEGER NOT NULL,
+	calls INTEGER NOT NULL,
+	faults INTEGER NOT NULL,
+	partial INTEGER NOT NULL,
+	skipped_ts INTEGER NOT NULL,
+	hours TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ledger_calls (
+	request_id TEXT PRIMARY KEY,
+	file_id INTEGER NOT NULL,
+	line_start INTEGER NOT NULL,
+	state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ledger_holds (
+	request_id TEXT NOT NULL,
+	file_id INTEGER NOT NULL,
+	message_id TEXT NOT NULL,
+	PRIMARY KEY (request_id, file_id)
+);
+CREATE VIEW IF NOT EXISTS recording_loss AS -- version 2
   WITH counted AS (
     SELECT hour - hour % 86400000 AS day, op, outcome, cause, n, last_ts FROM run_counts WHERE op LIKE 'hook.%'
     UNION ALL
-    SELECT ts - ts % 86400000, NULL, 'failed', CASE stage WHEN 'binary' THEN 'binary-missing' ELSE 'signal' END, 1, ts
+    SELECT ts - ts % 86400000, NULL, 'failed', ` + LossCause + `, 1, ts
     FROM faults WHERE op IS NULL AND stage IN ('binary', 'terminated') AND ts IS NOT NULL
   ),
   days AS (
@@ -997,7 +1029,9 @@ const callsExpired = "COALESCE(ts, (SELECT r.ts FROM requests r WHERE r.request_
 
 // pruneTables lists, in prune order, each table with its predicates (see
 // pruneTable); any row with no timestamp has no age and stays. missed_counters
-// is not one of them: it says how far missed.count was read, and never ages.
+// is not one of them: it says how far missed.count was read, and never ages;
+// nor are ledger_files, ledger_calls and ledger_holds, which say how far the
+// cost ledger and its transcripts were read, and go with their file.
 // request_iterations follows requests, its rows aging with their request, the
 // way command_parts ages with its call. command_parts goes last: its rows age
 // with their call. Phase 1 copies a part whose call

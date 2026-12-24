@@ -2,6 +2,7 @@ package command
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -514,6 +515,7 @@ func belowLooked(text string) []string {
 type jsonReport struct {
 	Topic   string     `json:"topic"`
 	Store   string     `json:"store"`
+	Looked  string     `json:"looked_at"`
 	Title   string     `json:"title"`
 	Path    string     `json:"path"`
 	Columns []string   `json:"columns"`
@@ -898,6 +900,7 @@ func TestCallmeterCLIReportUpkeepFailureIsANote(t *testing.T) {
 	now := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	for _, c := range []struct {
 		name, stderr, note string
+		topic, cell        string // the topic, "files" when empty, and a cell of a row it prints
 		setup              func(*testing.T, lab)
 	}{
 		{
@@ -955,7 +958,8 @@ func TestCallmeterCLIReportUpkeepFailureIsANote(t *testing.T) {
 			},
 		},
 		{
-			name: "pricing", stderr: "callmeter: price requests: ",
+			// files prices nothing: it prints no request.
+			name: "pricing", topic: "cost", cell: "sess-1", stderr: "callmeter: price requests: ",
 			note: "prices not refreshed: requests priced since the last report show no cost",
 			setup: func(t *testing.T, fixture lab) {
 				exec(t, fixture,
@@ -968,13 +972,14 @@ func TestCallmeterCLIReportUpkeepFailureIsANote(t *testing.T) {
 			fixture := newLab(t)
 			fixture.seedRead(t, "toolu_1", "sess-1", "/work/one.md", fixture.seat)
 			c.setup(t, fixture)
-			code, stdout, stderr := fixture.run("report", "files", "--json")
+			topic, cell := cmp.Or(c.topic, "files"), cmp.Or(c.cell, "/work/one.md")
+			code, stdout, stderr := fixture.run("report", topic, "--json")
 			if code != 0 || !strings.HasPrefix(stderr, c.stderr) {
-				t.Fatalf("report files = %d, want 0 and stderr opening %q\nstdout:\n%s\nstderr:\n%s", code, c.stderr, stdout, stderr)
+				t.Fatalf("report "+topic+" = %d, want 0 and stderr opening %q\nstdout:\n%s\nstderr:\n%s", code, c.stderr, stdout, stderr)
 			}
 			got := decodeReport(t, stdout)
-			if !slices.ContainsFunc(got.Rows, func(row []string) bool { return slices.Contains(row, "/work/one.md") }) {
-				t.Errorf("rows = %q, want the seeded file: the topic ran", got.Rows)
+			if !slices.ContainsFunc(got.Rows, func(row []string) bool { return slices.Contains(row, cell) }) {
+				t.Errorf("rows = %q, want one of %s: the topic ran", got.Rows, cell)
 			}
 			if !slices.Contains(got.Notes, c.note) {
 				t.Errorf("notes = %q, want %q", got.Notes, c.note)
@@ -1496,6 +1501,118 @@ func TestCallmeterCLIReportCostIngestsTheLedgerInEveryView(t *testing.T) {
 	if code != 0 || !strings.Contains(stdout, "note: --view does not apply to tokens") {
 		t.Errorf("report tokens --view agent = %d, want a note that --view does not apply\n%s", code, stdout)
 	}
+}
+
+// TestCallmeterCLIReportReadsTheLedgerOnlyForATopicThatPrintsRequests: a topic
+// of requestlessTopics leaves the ledger unread, and prints the same once
+// another topic has read it; every other topic reads it.
+func TestCallmeterCLIReportReadsTheLedgerOnlyForATopicThatPrintsRequests(t *testing.T) {
+	sideCalls := func(t *testing.T, fixture lab) (n int) {
+		t.Helper()
+		store, err := callmeter.OpenDB(context.Background(), fixture.storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = store.DB().QueryRow("SELECT COUNT(*) FROM requests WHERE source = 'ledger'").Scan(&n)
+		if err := errors.Join(err, store.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for topic := range topics {
+		t.Run(topic, func(t *testing.T) {
+			fixture, session := ledgerLab(t)
+			fixture.seedSession(t, session)
+			table := func() string {
+				_, stdout, _ := fixture.run("report", topic)
+				_, table, _ := strings.Cut(stdout, "\n")
+				return table
+			}
+			before := table()
+			if !slices.Contains(requestlessTopics, topic) {
+				if n := sideCalls(t, fixture); n != 3 {
+					t.Errorf("side calls = %d, want the ledger's 3 read", n)
+				}
+				return
+			}
+			if n := sideCalls(t, fixture); n != 0 {
+				t.Errorf("side calls = %d, want the ledger unread", n)
+			}
+			fixture.run("report", "cost")
+			if n := sideCalls(t, fixture); n != 3 {
+				t.Fatalf("side calls = %d after report cost, want 3", n)
+			}
+			if after := table(); before == "" || after != before {
+				t.Errorf("the table changed once the ledger was read:\nbefore %s\nafter  %s", before, after)
+			}
+		})
+	}
+}
+
+// TestCallmeterCLIReportNamesTheLedgerItHadNoTimeToRead: a report past its time
+// names what is left of the ledger in its first line and in a note, the next
+// one goes on from there, and backfill reads all the rest.
+func TestCallmeterCLIReportNamesTheLedgerItHadNoTimeToRead(t *testing.T) {
+	saved := ledgerBudget
+	t.Cleanup(func() { ledgerBudget = saved })
+	ledgerBudget = time.Nanosecond
+	fixture, session := ledgerLab(t)
+	dir := fixture.getenv(paths.EnvCostLedgerDir)
+	text, err := os.ReadFile(filepath.Join(dir, session+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The file read last, by backfill, also holds a call older than the retention.
+	fixture.writeConfig(t, `{"retention_days": 30}`)
+	first, _, _ := strings.Cut(string(text), "\n")
+	old := regexp.MustCompile(`"ts":"\d{4}`).ReplaceAllString(strings.Replace(first, "Fixture0", "Fixture9", 1), `"ts":"2001`)
+	if err := os.WriteFile(filepath.Join(dir, session+".jsonl"), []byte(string(text)+old+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldest := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, session+".jsonl"), oldest, oldest); err != nil {
+		t.Fatal(err)
+	}
+	for _, digit := range []string{"2", "3", "4"} {
+		other := strings.TrimSuffix(session, "1") + digit
+		lines := strings.NewReplacer(session, other, "Fixture0", "Fixture"+digit).Replace(string(text))
+		if err := os.WriteFile(filepath.Join(dir, other+".jsonl"), []byte(lines), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	look := func(left string, calls int) {
+		t.Helper()
+		code, stdout, stderr := fixture.run("report", "cost", "--json")
+		got := decodeReport(t, stdout)
+		if _, tail, found := strings.Cut(got.Looked, "; cost ledger: "); code != 0 || found != (left != "") || found && "; cost ledger: "+tail != left {
+			t.Errorf("report cost = %d, first line %q, want it to end %q\n%s", code, got.Looked, left, stderr)
+		}
+		if noted := slices.Contains(got.Notes, noteLedgerStopped); noted != (left != "") {
+			t.Errorf("notes = %q, want the stopped ledger named: %t", got.Notes, left != "")
+		}
+		if want := fmt.Sprintf("cost ledger %s: %d calls in the window, 0 held by a transcript, %d side calls", dir, calls, calls); !slices.Contains(got.Notes, want) {
+			t.Errorf("notes = %q, want %q", got.Notes, want)
+		}
+	}
+	look("; cost ledger: 3 files not read yet", 3)
+	look("; cost ledger: 2 files not read yet", 6)
+	for run, want := range []string{`{"kind":"ledger","done":1,"left":1,"could_not":0}]`, `{"kind":"ledger","done":1,"left":0,"could_not":0}]`, `{"kind":"ledger","done":0,"left":0,"could_not":0}]`} {
+		var stdout, stderr bytes.Buffer
+		if code := Backfill([]string{"backfill", "--json", "--limit", "1"}, &stdout, &stderr, fixture.getenv); code != 0 || !strings.Contains(stdout.String(), want) {
+			t.Fatalf("backfill run %d = %d, want %s\n%s\n%s", run+1, code, want, stdout.String(), stderr.String())
+		}
+	}
+	store, err := callmeter.OpenDB(context.Background(), fixture.storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var older, stored int
+	err = store.DB().QueryRow("SELECT COALESCE(SUM(ts < ?), 0), COUNT(*) FROM requests WHERE source = 'ledger'",
+		time.Now().Add(-30*24*time.Hour).UnixMilli()).Scan(&older, &stored)
+	if err = errors.Join(err, store.Close()); err != nil || older != 0 || stored != 12 {
+		t.Errorf("backfill stored %d side calls, %d older than the retention, %v; want 12, none older", stored, older, err)
+	}
+	look("", 12)
 }
 
 // TestCallmeterCLIReportCostWithoutALedgerSaysSideCallsAreNotCounted: no ledger

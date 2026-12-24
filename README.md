@@ -235,7 +235,7 @@ Every hook but `SessionStart`, `SessionEnd` and `StopFailure` is async: nothing 
 
 You are told at a chat's start, once, when callmeter records nothing on this machine or its disk has under 5 GB free, and once when that ends. `callmeter doctor` says what is healthy, what is not and what it could not look at.
 
-Once a week a finished turn starts a self check in the background: it fills old rows (`backfill`), compares 20 chats with their transcripts (`reconcile --sample 20`) and searches the store and logs for a secret or an email address, commands and paths excepted for the address (`redact --check`). Reports and `doctor` show the result.
+Once a week a finished turn starts a self check in the background: it fills old rows and reads the rest of the cost ledger (`backfill`), compares 20 chats with their transcripts (`reconcile --sample 20`) and searches the store and logs for a secret or an email address, commands and paths excepted for the address (`redact --check`). Reports and `doctor` show the result.
 
 ## ⚙️ Configuration
 

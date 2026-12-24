@@ -16,8 +16,6 @@ const listedRuns = 10
 // name no operation, counted as LookedAt counts them.
 const lossesWithoutOp = `FROM faults WHERE op IS NULL AND stage IN ('binary', 'terminated')`
 
-const causeOfStage = `CASE stage WHEN 'binary' THEN 'binary-missing' ELSE 'signal' END`
-
 // Recording is what was lost and why: the runs of the window by operation,
 // outcome and cause, then the latest that did not end done, with the ids
 // `callmeter trace` takes. --session narrows the listed runs alone: the counts
@@ -43,7 +41,7 @@ func Recording(ctx context.Context, store *callmeter.Store, f Filter, nameOf Nam
 	var notDone int64
 	err := query(ctx, store, "runs by outcome", `SELECT op, outcome, cause, SUM(n), MAX(last_ts) FROM (
 			SELECT op, outcome, cause, n, last_ts FROM run_counts WHERE last_ts >= ?1
-			UNION ALL SELECT '-', 'failed', `+causeOfStage+`, 1, COALESCE(ts, 0) `+lossesWithoutOp+` AND COALESCE(ts, 0) >= ?1)
+			UNION ALL SELECT '-', 'failed', `+callmeter.LossCause+`, 1, COALESCE(ts, 0) `+lossesWithoutOp+` AND COALESCE(ts, 0) >= ?1)
 		WHERE ?2 = '' OR op = ?2 GROUP BY op, outcome, cause ORDER BY op, outcome, cause`, []any{since, f.Op}, func(r rowSource) error {
 		var op, word, cause string
 		var n, last int64
@@ -63,7 +61,7 @@ func Recording(ctx context.Context, store *callmeter.Store, f Filter, nameOf Nam
 	err = query(ctx, store, "latest runs not done", `SELECT ts, op, outcome, cause, session_id, agent_id, tool_use_id FROM (
 			SELECT fault_id, COALESCE(ts, 0) AS ts, op, outcome, COALESCE(cause, '-') AS cause, session_id, agent_id, tool_use_id
 				FROM faults WHERE op IS NOT NULL AND outcome IS NOT NULL AND outcome <> 'done'
-			UNION ALL SELECT fault_id, COALESCE(ts, 0), '-', 'failed', `+causeOfStage+`, session_id, agent_id, tool_use_id `+lossesWithoutOp+`)
+			UNION ALL SELECT fault_id, COALESCE(ts, 0), '-', 'failed', `+callmeter.LossCause+`, session_id, agent_id, tool_use_id `+lossesWithoutOp+`)
 		WHERE ts >= ?1 AND (?2 = '' OR op = ?2) AND (?3 = '' OR session_id = ?3)
 		ORDER BY ts DESC, fault_id DESC LIMIT ?4`, []any{since, f.Op, f.Session, min(listedRuns, f.limit())}, func(r rowSource) error {
 		var ts int64

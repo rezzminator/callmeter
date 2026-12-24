@@ -9,10 +9,12 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"time"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/callmeter/report"
 	"github.com/rezzminator/callmeter/internal/clock"
+	"github.com/rezzminator/callmeter/internal/config"
 	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
@@ -20,10 +22,11 @@ import (
 
 // BackfillUsage is the backfill action's usage text.
 const BackfillUsage = `usage: callmeter backfill [--limit N] [--json]
-  settle the quiet chats from their transcripts, and fill, in the rows stored
-  before them, the columns a hook now writes, in small writes with a pause
-  between them; --limit changes N rows of each kind at most (transcript: N
-  chats, compaction: N loops); running it again goes on where it stopped`
+  settle the quiet chats from their transcripts, fill, in the rows stored
+  before them, the columns a hook now writes, and read all of the cost ledger
+  no report has read yet, in small writes with a pause between them; --limit
+  changes N rows of each kind at most (transcript: N chats, compaction: N
+  loops, ledger: N files); running it again goes on where it stopped`
 
 type backfillResult struct {
 	Kinds          []callmeter.BackfillCount `json:"kinds"`
@@ -68,8 +71,15 @@ func Backfill(args []string, stdout, stderr io.Writer, getenv paths.Getenv) int 
 	} else if err != nil {
 		return fail(fmt.Errorf("store %s: %w", path, err))
 	}
+	cfg, envErr, err := config.Resolve(paths.Config(home), getenv)
+	if err != nil {
+		return fail(err)
+	}
+	if envErr != nil { // the default, keep every row, stands
+		sayFailed(stderr, getenv, "error", "config-env-invalid", where, envErr, "callmeter backfill")
+	}
 	ctx := pluginlog.With(context.Background(), pluginlog.Open("", getenv, stderr).Bind(""))
-	result, err := backfill(ctx, path, getenv("HOME"), *limit)
+	result, err := backfill(ctx, path, getenv("HOME"), paths.CostLedger(getenv), cfg.Retention(), *limit)
 	for _, skipped := range result.skipped {
 		row := skippedRow(skipped)
 		row.Where = where
@@ -92,7 +102,7 @@ func Backfill(args []string, stdout, stderr io.Writer, getenv paths.Getenv) int 
 	return 0
 }
 
-func backfill(ctx context.Context, path, userHome string, limit int) (result backfillResult, err error) {
+func backfill(ctx context.Context, path, userHome, ledger string, retention time.Duration, limit int) (result backfillResult, err error) {
 	started := clock.Real.Now()
 	store, err := callmeter.OpenDB(ctx, path)
 	if err != nil {
@@ -106,6 +116,7 @@ func backfill(ctx context.Context, path, userHome string, limit int) (result bac
 	if !store.SchemaComplete() {
 		return result, fmt.Errorf("store %s has not gained its new columns yet: run it again", path)
 	}
+	store.SetRetention(retention)
 	b, pauseErr := pausingBackfiller(ctx, store, limit)
 	parts := func(ctx context.Context) (callmeter.BackfillCount, error) {
 		count := callmeter.BackfillCount{Kind: callmeter.BackfillCommandParts}
@@ -120,7 +131,8 @@ func backfill(ctx context.Context, path, userHome string, limit int) (result bac
 	}
 	// The transcripts first: a call or request they give back is a row the
 	// other steps fill.
-	steps := []func(context.Context) (callmeter.BackfillCount, error){transcripts, b.Interrupts, b.RunStops, b.Accounts, parts, b.Compactions}
+	steps := []func(context.Context) (callmeter.BackfillCount, error){transcripts, b.Interrupts, b.RunStops, b.Accounts, parts, b.Compactions,
+		func(ctx context.Context) (callmeter.BackfillCount, error) { return b.Ledger(ctx, ledger) }}
 	for _, step := range steps {
 		count, err := step(ctx)
 		if err != nil {

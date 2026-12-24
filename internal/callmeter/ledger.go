@@ -1,7 +1,6 @@
 package callmeter
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -11,13 +10,10 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
-	"runtime"
-	"runtime/debug"
-	"sort"
-	"strings"
-	"sync"
 	"time"
+
+	"github.com/rezzminator/callmeter/internal/clock"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
 // The cost ledger is another tool's optional data: a directory of
@@ -54,7 +50,9 @@ type ledgerRow struct {
 	session string
 	at      time.Time
 	rank    int
-	partial bool // a field of the line was unknown (parseLedgerLine)
+	partial bool  // a field of the line was unknown (parseLedgerLine)
+	file    int64 // the ledger_files row of its file
+	start   int64 // the byte its line starts at
 }
 
 // keeps reports whether r takes the place of prior, an earlier line of the same
@@ -100,7 +98,8 @@ func joinRank(join string) int {
 	return 0
 }
 
-// LedgerSummary is what one IngestLedger run found, for the report to name.
+// LedgerSummary is what the ledger holds after one IngestLedger run, for the
+// report to name: its counts cover the whole ledger, not what this run read.
 type LedgerSummary struct {
 	Dir     string // the directory read; "" when none could be resolved
 	Present bool   // the directory exists
@@ -109,7 +108,7 @@ type LedgerSummary struct {
 	Err string
 	// SchemaIncomplete: the store lacks the cost columns, so nothing was ingested.
 	SchemaIncomplete bool
-	Files            int   // ledger files read
+	Files            int   // ledger files in the directory; touched inside the retention window when one is set
 	Rows             int   // distinct calls read; inside the retention window when one is set
 	Faults           int   // lines skipped: not a JSON object, or naming no request_id
 	Partial          int   // lines kept with a field unknown: absent, of another JSON type, past its bound, or a ts that does not parse
@@ -119,25 +118,34 @@ type LedgerSummary struct {
 	HeldUnrecorded   int   // of Held, those the store has no request for yet: their cost is unwritten until a hook or recovery writes the request
 	Side             int   // calls no transcript records: ingested as source 'ledger' requests
 	Unreadable       int   // sessions whose transcripts could not be read whole (none named, a file unread, a requestId line not JSON): their unknown calls count as side calls
+	// What the scope's bound left for the next run: ledger files with lines not
+	// read, transcripts not read, and calls not decided for want of either.
+	FilesLeft, TranscriptsLeft, CallsLeft int
+	FilesRead                             int   // ledger files this run read to their end
+	BytesRead                             int64 // bytes of ledger files this run read
 }
 
-// IngestLedger brings the cost ledger in dir into the store, idempotently:
-//  1. the requestIds of the transcripts of every session holding a ledger call the
-//     store does not know are read, and a stored request is given its requestId;
-//  2. a ledger row whose call a stored transcript request now holds is dropped;
-//  3. each call no transcript holds is written as a 'ledger' request, at the
-//     ledger's price (the table's when its cost has not arrived yet);
-//  4. the ledger's price is copied onto the requests transcripts hold.
+// IngestLedger is IngestLedgerScoped with no bound.
+func (s *Store) IngestLedger(ctx context.Context, dir string, now time.Time) (LedgerSummary, error) {
+	return s.IngestLedgerScoped(ctx, dir, now, LedgerScope{})
+}
+
+// IngestLedgerScoped brings what is new in the cost ledger in dir into the
+// store within scope, idempotently, each ledger line and each transcript read
+// once (ledgerRun):
+//  1. the lines added since the last run are read: a call a stored transcript
+//     request holds takes the ledger's price, and a ledger row it holds is
+//     dropped; a call the store does not know waits;
+//  2. the transcripts, new or changed since they were read, of every session
+//     with a call no transcript request holds are read for their requestIds;
+//  3. a call they hold for a stored request gives it its requestId and price;
+//     one no transcript holds is written as a 'ledger' request, at the ledger's
+//     price (the table's when its cost has not arrived yet).
 //
-// The calls the store already holds as the ledger states them are left out
-// before the write, and the rest are written in batches (inBatches): the ledger
-// holds every call of the machine, and one transaction over all of them kept
-// every hook waiting. A run cut short is finished by the next.
-//
-// With a retention set (SetRetention) only calls inside its window are read, so
+// With a retention set (SetRetention) only calls inside its window are taken, so
 // the prune never takes one out for the next run to bring back. dir "" and a
 // missing dir are "no ledger"; a dir that cannot be read is an error.
-func (s *Store) IngestLedger(ctx context.Context, dir string, now time.Time) (LedgerSummary, error) {
+func (s *Store) IngestLedgerScoped(ctx context.Context, dir string, now time.Time, scope LedgerScope) (LedgerSummary, error) {
 	sum := LedgerSummary{Dir: dir}
 	if dir == "" {
 		return sum, nil
@@ -157,122 +165,35 @@ func (s *Store) IngestLedger(ctx context.Context, dir string, now time.Time) (Le
 		sum.SchemaIncomplete = true
 		return sum, nil
 	}
-	cutoff := s.retentionFloor(now)
-	rows, err := readLedger(dir, cutoff, &sum)
-	if err != nil {
+	bounded, cancel := ctx, context.CancelFunc(func() {})
+	if scope.Limit > 0 {
+		bounded, cancel = context.WithTimeout(ctx, scope.Limit)
+	}
+	defer cancel()
+	r := &ledgerRun{s: s, dir: dir, cutoff: s.retentionFloor(now), scope: scope, sum: &sum, bounded: bounded, started: clock.Real.Now(),
+		unscanned: map[int64]bool{}}
+	if err := r.run(ctx); err != nil {
 		return sum, err
 	}
-	sum.Rows = len(rows)
-	if len(rows) == 0 {
-		return sum, nil
+	left := sum.FilesLeft + sum.TranscriptsLeft + sum.CallsLeft
+	if sum.BytesRead > 0 || left > 0 {
+		pluginlog.From(ctx).Record(pluginlog.Row{Level: "info", Event: "ledger-end", Msg: "the cost ledger was brought in as far as this run came",
+			Where: "internal/callmeter/ledger.go#IngestLedgerScoped",
+			Detail: pluginlog.Fields{pluginlog.FieldBytes: sum.BytesRead, pluginlog.FieldLeft: left,
+				pluginlog.FieldDurMS: clock.Real.Now().Sub(r.started).Milliseconds()}})
 	}
-	known, err := s.knownAPIRequests(ctx)
-	if err != nil {
-		return sum, err
-	}
-	scanned, err := s.scanUnknownSessions(ctx, rows, known, &sum)
-	if err != nil {
-		return sum, err
-	}
-	var side []ledgerRow
-	var overlay []ledgerRow
-	var fills []ledgerFill
-	for _, r := range rows {
-		stored, isKnown := known[r.id]
-		switch {
-		case isKnown && stored.source != SourceLedger:
-			// A held call with a write to do is counted when its batch commits.
-			if stored.holds(r) {
-				sum.Held++
-			} else {
-				overlay = append(overlay, r)
-			}
-		case isKnown:
-			if _, held := scanned.held[r.id]; held && scanned.twin(r.id) {
-				overlay = append(overlay, r)
-				fills = append(fills, ledgerFill{r.id, scanned.held[r.id]})
-				continue
-			}
-			side = append(side, r)
-		default:
-			messageID, held := scanned.held[r.id]
-			if !held {
-				side = append(side, r)
-				continue
-			}
-			if scanned.stored[messageID] {
-				overlay = append(overlay, r)
-				fills = append(fills, ledgerFill{r.id, messageID})
-			} else {
-				sum.Held++
-				sum.HeldUnrecorded++
-			}
-		}
-	}
-	decided := len(side)
-	if side, err = s.unstoredSideCalls(ctx, side); err != nil {
-		return sum, err
-	}
-	sum.Side = decided - len(side)
-	// A request takes its requestId in the batch that drops the ledger row of the
-	// same call, so no batch leaves the call counted twice.
-	fillOf := map[string]ledgerFill{}
-	for _, fill := range fills {
-		fillOf[fill.apiID] = fill
-	}
-	if err := inBatches(ctx, s, overlay, func(tx *Tx, batch []ledgerRow) error {
-		var fills []ledgerFill
-		for _, r := range batch {
-			if fill, ok := fillOf[r.id]; ok {
-				fills = append(fills, fill)
-			}
-		}
-		tx.OnCommit(func() { sum.Held += len(batch) })
-		return tx.applyLedger(ctx, fills, batch, nil)
-	}); err != nil {
-		return sum, err
-	}
-	err = inBatches(ctx, s, side, func(tx *Tx, batch []ledgerRow) error { return tx.applyReportSideCalls(ctx, batch, &sum) })
-	return sum, err
+	return sum, nil
 }
 
-// unstoredSideCalls is the rows of side the store does not hold as they are.
-func (s *Store) unstoredSideCalls(ctx context.Context, side []ledgerRow) (unstored []ledgerRow, err error) {
-	if len(side) == 0 {
-		return nil, nil
-	}
-	stmt, err := s.db.PrepareContext(ctx, `SELECT COUNT(*) FROM requests WHERE request_id = ?1 AND source = ?11 AND NOT `+sideCallDiffers)
-	if err != nil {
-		return nil, fmt.Errorf("callmeter store %s: prepare to read ledger requests: %w", s.path, err)
-	}
-	defer func() {
-		if closeErr := stmt.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("callmeter store %s: close a ledger statement: %w", s.path, closeErr))
-		}
-	}()
-	for _, r := range side {
-		var stored int
-		if err := stmt.QueryRowContext(ctx, r.sideCallArgs()...).Scan(&stored); err != nil {
-			return nil, fmt.Errorf("callmeter store %s: read ledger request %q: %w", s.path, r.id, err)
-		}
-		if stored == 0 {
-			unstored = append(unstored, r)
-		}
-	}
-	return unstored, nil
-}
-
-// applyReportSideCalls is a report run's applyLedger of side calls. They were
-// decided before the write lock, so they are decided again under it: a call a
-// request of another source holds by now (a hook wrote it in between) is held,
-// priced like any held call. sum's Side and Held count the batch once it
-// commits.
-func (t *Tx) applyReportSideCalls(ctx context.Context, side []ledgerRow, sum *LedgerSummary) error {
+// applyReportLedger is a report run's applyLedger, and keeps where each call
+// stands. Its side calls were decided before the write lock, so they are
+// decided again under it: a call a request of another source holds by now (a
+// hook wrote it in between) is held, priced like any held call.
+func (t *Tx) applyReportLedger(ctx context.Context, fills []ledgerFill, overlay, side []ledgerRow) error {
 	known, err := t.knownLedgerRequests(ctx, side)
 	if err != nil {
 		return err
 	}
-	var overlay []ledgerRow
 	stillSide := side[:0:0]
 	for _, r := range side {
 		if stored, isKnown := known[r.id]; isKnown && stored.source != SourceLedger {
@@ -281,11 +202,30 @@ func (t *Tx) applyReportSideCalls(ctx context.Context, side []ledgerRow, sum *Le
 		}
 		stillSide = append(stillSide, r)
 	}
-	t.OnCommit(func() {
-		sum.Side += len(stillSide)
-		sum.Held += len(overlay)
-	})
-	return t.applyLedger(ctx, nil, overlay, stillSide)
+	if err := t.applyLedger(ctx, fills, overlay, stillSide); err != nil {
+		return err
+	}
+	for _, r := range stillSide {
+		if err := t.keepLedgerCall(ctx, r, callSide); err != nil {
+			return err
+		}
+	}
+	for _, r := range overlay {
+		if r.lesser() {
+			err = t.keepLedgerCall(ctx, r, callHeld)
+		} else {
+			_, err = t.exec(ctx, "forget a held ledger call", "DELETE FROM ledger_calls WHERE request_id = ?", r.id)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	for _, f := range fills {
+		if _, err := t.exec(ctx, "forget a requestId a request now has", "DELETE FROM ledger_holds WHERE request_id = ?", f.apiID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ledgerFill gives the stored transcript request messageID the requestId apiID.
@@ -295,8 +235,9 @@ type ledgerFill struct{ apiID, messageID string }
 // settled on: the requestIds of the transcript requests that lack theirs, the
 // ledger price (and the drop of a ledger row a transcript request now holds)
 // for each held call, and each side call as a 'ledger' request. Each statement
-// is prepared once a call, however many rows it writes: a report run applies hundreds of thousands of calls, and
-// parsing each statement again for each call was most of the step's time.
+// is prepared once per applyLedger, however many rows it writes: a report run
+// applies hundreds of thousands of calls, and parsing each statement again for
+// each row was most of the step's time.
 func (t *Tx) applyLedger(ctx context.Context, fills []ledgerFill, overlay, side []ledgerRow) (err error) {
 	prepare := func(query, what string) *sql.Stmt {
 		if err != nil {
@@ -442,84 +383,6 @@ func (sum *LedgerSummary) skip(err error) {
 	}
 }
 
-// readLedger reads every ledger file of dir touched at or after cutoff and
-// returns its distinct calls in the window (inWindow; all of them when cutoff
-// is the zero time), the best join of each request id (a later line among
-// equals), in a stable order. A line that is not a JSON object, or names no
-// request id, is counted in sum.Faults; one kept with a field unknown in
-// sum.Partial. A file that cannot be read whole is counted in
-// sum.FilesSkipped, keeping the lines read before the failure; the other
-// files are still read.
-func readLedger(dir string, cutoff time.Time, sum *LedgerSummary) ([]ledgerRow, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("callmeter ledger: read %s: %w", dir, err)
-	}
-	best := map[string]ledgerRow{}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") {
-			continue
-		}
-		path := filepath.Join(dir, name)
-		info, err := os.Stat(path)
-		if err != nil {
-			sum.skip(err)
-			continue
-		}
-		if info.ModTime().Before(cutoff) {
-			continue
-		}
-		sum.Files++
-		if err := readLedgerFile(path, strings.TrimSuffix(name, ".jsonl"), best, sum); err != nil {
-			sum.skip(err) // the lines read before the failure stand
-		}
-	}
-	rows := make([]ledgerRow, 0, len(best))
-	for _, r := range best {
-		if r.inWindow(cutoff) {
-			rows = append(rows, r)
-		}
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		if !rows[i].at.Equal(rows[j].at) {
-			return rows[i].at.Before(rows[j].at)
-		}
-		return rows[i].id < rows[j].id
-	})
-	return rows, nil
-}
-
-func readLedgerFile(path, session string, best map[string]ledgerRow, sum *LedgerSummary) error {
-	file, err := openRegular(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	reader := bufio.NewReader(file)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if len(bytes.TrimSpace(line)) > 0 {
-			row, partial, ok := parseLedgerLine(line, session)
-			switch {
-			case !ok:
-				sum.Faults++
-			case partial:
-				sum.Partial++
-			}
-			if prior, seen := best[row.id]; ok && (!seen || row.keeps(prior)) {
-				best[row.id] = row
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("callmeter ledger: read %s: %w", path, err)
-		}
-	}
-}
-
 // parseLedgerLine reads one ledger line; ok is false only for a line that is
 // not a JSON object or names no request_id, the one field a row is keyed by.
 // Every other field is read on its own: one absent where the contract requires
@@ -584,284 +447,75 @@ func ledgerField[T any](raw map[string]json.RawMessage, key string, required boo
 	return out
 }
 
-// storedAPIRequest is a stored request holding a requestId.
-type storedAPIRequest struct {
-	messageID   string
-	source      string
-	micros      sql.NullInt64
-	costSource  string
-	querySource string
-	several     bool // more than one stored request holds the requestId
-}
-
-// holds reports whether the ledger's r would leave the stored transcript
-// request as it stands (applyLedger): its price and query source are r's, and
-// no ledger row of the same call is left to drop. A row with no cost changes
-// nothing, whatever is stored.
-func (stored storedAPIRequest) holds(r ledgerRow) bool {
-	if stored.several {
-		return false
-	}
-	if r.Cost == nil {
-		return true
-	}
-	querySource := ""
-	if r.QuerySource != nil {
-		querySource = *r.QuerySource
-	}
-	return stored.costSource == SourceLedger && stored.micros.Valid && stored.micros.Int64 == *r.Cost && stored.querySource == querySource
-}
-
-// knownAPIRequests maps each requestId the store holds to its request, a
-// transcript's request before a ledger row's.
-func (s *Store) knownAPIRequests(ctx context.Context) (map[string]storedAPIRequest, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT api_request_id, request_id, COALESCE(source, ''), cost_usd_micros, COALESCE(cost_source, ''), COALESCE(query_source, '') FROM requests
-		WHERE api_request_id IS NOT NULL AND api_request_id != ''`)
-	if err != nil {
-		return nil, fmt.Errorf("callmeter store %s: list stored requestIds: %w", s.path, err)
-	}
-	known := map[string]storedAPIRequest{}
-	for rows.Next() {
-		var apiID string
-		var stored storedAPIRequest
-		if err := rows.Scan(&apiID, &stored.messageID, &stored.source, &stored.micros, &stored.costSource, &stored.querySource); err != nil {
-			return nil, errors.Join(fmt.Errorf("callmeter store %s: read stored requestId: %w", s.path, err), rows.Close())
-		}
-		prior, ok := known[apiID]
-		if ok && prior.source != SourceLedger {
-			stored = prior
-		}
-		stored.several = ok
-		known[apiID] = stored
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return nil, fmt.Errorf("callmeter store %s: list stored requestIds: %w", s.path, err)
-	}
-	return known, nil
-}
-
-// transcriptHold is what the transcripts of the sessions with unknown ledger
-// calls hold: the requestIds they record, each with its message id, and which
-// of those message ids the store has a request for.
-type transcriptHold struct {
-	held   map[string]string
-	stored map[string]bool
-}
-
-// twin reports whether the transcript request holding requestID is in the store.
-func (h transcriptHold) twin(requestID string) bool { return h.stored[h.held[requestID]] }
-
-// scanUnknownSessions reads the transcripts of every session that holds a
-// ledger call the store has no request for, and notes the sessions whose
-// transcripts could not be read whole: no main transcript named, a file
-// unread, or a line naming a requestId that is not JSON. What was read still holds its calls.
-func (s *Store) scanUnknownSessions(ctx context.Context, rows []ledgerRow, known map[string]storedAPIRequest, sum *LedgerSummary) (transcriptHold, error) {
-	hold := transcriptHold{held: map[string]string{}, stored: map[string]bool{}}
-	sessions := map[string]bool{} // of each call the store does not know, or holds only as a ledger row
-	for _, r := range rows {
-		if _, isKnown := known[r.id]; !isKnown {
-			sessions[r.session] = true
-		} else if known[r.id].source == SourceLedger {
-			sessions[r.session] = true
-		}
-	}
-	ids := make([]string, 0, len(sessions))
-	for session := range sessions {
-		ids = append(ids, session)
-	}
-	sort.Strings(ids)
-	// The store's one connection names the files; the files are read on every
-	// CPU, and what each holds is taken in the order a sequential read would.
-	transcripts := make([]transcriptFiles, len(ids))
-	var scans []transcriptScan
-	for i, session := range ids {
-		paths, err := s.sessionTranscripts(ctx, session)
-		if err != nil {
-			return hold, err
-		}
-		transcripts[i] = paths
-		for _, path := range paths.files {
-			scans = append(scans, transcriptScan{path: path})
-		}
-	}
-	scanAll(scans)
-	next := 0
-	for _, paths := range transcripts {
-		readable := paths.main != ""
-		for _, path := range paths.files {
-			scan := scans[next]
-			next++
-			switch {
-			case scan.err == nil:
-				for apiID, messageID := range scan.found {
-					hold.held[apiID] = messageID
-				}
-				readable = readable && scan.whole
-			case errors.Is(scan.err, fs.ErrNotExist) && path != paths.main:
-				// A sub-agent that wrote no transcript holds no request.
-			default:
-				readable = false
-			}
-		}
-		if !readable {
-			sum.Unreadable++
-		}
-	}
-	messageIDs := make([]string, 0, len(hold.held))
-	for _, messageID := range hold.held {
-		messageIDs = append(messageIDs, messageID)
-	}
-	for start := 0; start < len(messageIDs); start += 500 {
-		end := min(start+500, len(messageIDs))
-		marks := strings.TrimSuffix(strings.Repeat("?,", end-start), ",")
-		args := make([]any, 0, end-start)
-		for _, id := range messageIDs[start:end] {
-			args = append(args, id)
-		}
-		stored, err := s.db.QueryContext(ctx, "SELECT request_id FROM requests WHERE request_id IN ("+marks+")", args...)
-		if err != nil {
-			return hold, fmt.Errorf("callmeter store %s: find the requests of transcript messages: %w", s.path, err)
-		}
-		for stored.Next() {
-			var id string
-			if err := stored.Scan(&id); err != nil {
-				return hold, errors.Join(fmt.Errorf("callmeter store %s: read a request id: %w", s.path, err), stored.Close())
-			}
-			hold.stored[id] = true
-		}
-		if err := errors.Join(stored.Err(), stored.Close()); err != nil {
-			return hold, fmt.Errorf("callmeter store %s: find the requests of transcript messages: %w", s.path, err)
-		}
-	}
-	return hold, nil
-}
-
-// transcriptFiles are the transcripts of one session: its main chat's and each
-// sub-agent's the store or the disk names.
-type transcriptFiles struct {
-	main  string
-	files []string
-}
-
-func (s *Store) sessionTranscripts(ctx context.Context, session string) (transcriptFiles, error) {
-	var out transcriptFiles
-	seen := map[string]bool{}
-	add := func(path string) {
-		if path != "" && !seen[path] {
-			seen[path] = true
-			out.files = append(out.files, path)
-		}
-	}
-	var main sql.NullString
-	err := s.db.QueryRowContext(ctx, "SELECT transcript_path FROM sessions WHERE session_id = ?", session).Scan(&main)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return out, fmt.Errorf("callmeter store %s: read the transcript of session %q: %w", s.path, session, err)
-	}
-	if main.String != "" {
-		out.main = main.String
-		add(main.String)
-		for _, id := range SubagentTranscripts(main.String) {
-			add(SubagentTranscriptPath(main.String, id))
-		}
-	}
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT transcript_path FROM agents WHERE session_id = ? AND transcript_path IS NOT NULL AND transcript_path != ''", session)
-	if err != nil {
-		return out, fmt.Errorf("callmeter store %s: list the sub-agent transcripts of session %q: %w", s.path, session, err)
-	}
-	for rows.Next() {
-		var path string
-		if err := rows.Scan(&path); err != nil {
-			return out, errors.Join(fmt.Errorf("callmeter store %s: read a sub-agent transcript path: %w", s.path, err), rows.Close())
-		}
-		add(path)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return out, fmt.Errorf("callmeter store %s: list the sub-agent transcripts of session %q: %w", s.path, session, err)
-	}
-	return out, nil
-}
-
-// transcriptScan is one transcript's scanRequestIDs: its path, then what the
-// scan returned.
+// transcriptScan is one transcript's scanRequestIDs: what to read, then what
+// the scan found.
 type transcriptScan struct {
-	path  string
+	path string
+	info fs.FileInfo // taken before the read
+	kept *ledgerFile // what an earlier run kept of it; nil for none
+
 	found map[string]string
-	whole bool
+	next  ledgerFile // its row after this scan
+	fresh bool       // read from its start
+	done  bool       // read to its end, or never will be (err)
+	cut   bool       // the run's time ended first: next says how far it came
 	err   error
 }
 
-// scanAll runs scanRequestIDs over every scan's path, on every CPU the process
-// may use: a report reads the transcripts of thousands of sessions, and the
-// JSON of their lines, not the disk, is the cost.
-func scanAll(scans []transcriptScan) {
-	work := make(chan *transcriptScan)
-	var wg sync.WaitGroup
-	var crash workerPanic
-	for range runtime.GOMAXPROCS(0) {
-		wg.Go(func() {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					crash.keep(recovered)
-					for range work {
-					}
-				}
-			}()
-			for scan := range work {
-				scan.found, scan.whole, scan.err = scanRequestIDs(scan.path)
-			}
-		})
-	}
-	for i := range scans {
-		work <- &scans[i]
-	}
-	close(work)
-	wg.Wait()
-	crash.rethrow()
-}
-
-// workerPanic carries the first panic of a worker goroutine to the goroutine
-// that waited on it, so the panic net of the report (runReport) still catches
-// it: a panic left in a worker would end the process past that net. A worker
-// that panicked keeps draining its work channel, so the sender never blocks.
-type workerPanic struct {
-	mu    sync.Mutex
-	value any
-}
-
-// keep records recovered, a worker's recover() value, with the worker's stack;
-// only the first is kept.
-func (p *workerPanic) keep(recovered any) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.value == nil {
-		p.value = fmt.Sprintf("%v (in a worker goroutine)\n%s", recovered, debug.Stack())
-	}
-}
-
-// rethrow panics with the kept value, if a worker panicked; called once every
-// worker has ended.
-func (p *workerPanic) rethrow() {
-	if p.value != nil {
-		panic(p.value)
-	}
-}
-
-// scanRequestIDs reads a transcript for the requestId of each assistant message
-// it records, mapped to the message's id. Nothing else of a line is kept.
-// whole is false when a line naming a requestId is not JSON (a torn or
-// malformed line): its call, if any, is not among found. A final line with no
-// newline is a writer mid-append (readLines), never a torn one.
-func scanRequestIDs(path string) (found map[string]string, whole bool, err error) {
-	file, err := openRegular(path)
+// scan reads the transcript's lines past the ones read before, all of them
+// when it was replaced.
+func (scan *transcriptScan) scan(ctx context.Context) {
+	scan.next = ledgerFile{path: scan.path, kind: transcriptKind, size: -1}
+	file, err := openRegular(scan.path)
 	if err != nil {
-		return nil, false, err
+		scan.err, scan.done = err, true
+		return
 	}
 	defer file.Close()
-	found = map[string]string{}
+	scan.fresh = true
+	if scan.kept != nil {
+		same, err := scan.kept.continues(file, scan.info)
+		if err != nil {
+			scan.err, scan.done = err, true
+			return
+		}
+		if same {
+			scan.fresh, scan.next.readTo, scan.next.faults = false, scan.kept.readTo, scan.kept.faults
+		}
+	}
+	var bad int
+	scan.found, scan.next.readTo, bad, scan.err = scanRequestIDs(ctx, file, scan.next.readTo)
+	scan.next.faults += int64(bad)
+	if scan.cut = scan.err != nil && ctx.Err() != nil; scan.err != nil && !scan.cut {
+		scan.done = true
+		return
+	}
+	tail, err := keptHash(file, scan.next.readTo)
+	if err != nil {
+		scan.err, scan.cut, scan.done = err, false, true
+		return
+	}
+	scan.next.tail = tail
+	if !scan.cut {
+		scan.done = true
+		scan.next.size, scan.next.mtime = scan.info.Size(), scan.info.ModTime().UnixNano()
+	}
+}
+
+// scanRequestIDs reads a transcript from byte from, the start of a line, for
+// the requestId of each assistant message it records, mapped to the message's
+// id. Nothing else of a line is kept. bad counts the lines naming a requestId
+// that are not JSON (a torn or malformed line): their calls, if any, are not
+// among found. A final line with no newline is a writer mid-append (readLines),
+// never a torn one, and lies past readTo, the end of the last complete line.
+// ctx's end stops the read with its error; what was read until then stands.
+func scanRequestIDs(ctx context.Context, file *os.File, from int64) (found map[string]string, readTo int64, bad int, err error) {
+	found, readTo = map[string]string{}, from
 	marker := []byte(`"requestId"`)
-	bad, err := readLines(file, path, 0, false, func(line []byte) error {
+	lines, err := readLines(ctxReader{ctx, io.NewSectionReader(file, from, 1<<62)}, file.Name(), from, false, func(line []byte) error {
+		if bytes.HasSuffix(line, []byte("\n")) {
+			readTo += int64(len(line))
+		}
 		if !bytes.Contains(line, marker) {
 			return nil
 		}
@@ -880,10 +534,26 @@ func scanRequestIDs(path string) (found map[string]string, whole bool, err error
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, false, fmt.Errorf("callmeter ledger: %w", err)
+	if lines != nil {
+		bad = lines.Count
 	}
-	return found, bad == nil, nil
+	if err != nil {
+		return found, readTo, bad, fmt.Errorf("callmeter ledger: %w", err)
+	}
+	return found, readTo, bad, nil
+}
+
+// ctxReader reads r until ctx ends, then fails with ctx's error.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // PriceUnpriced prices from the table every settled request that has no price

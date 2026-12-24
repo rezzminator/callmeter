@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -178,24 +180,31 @@ func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, 
 }
 
 // eachParallel runs fn over items on a few goroutines, results in item order.
+// A panic of fn is raised again in the caller, with the worker's stack, once
+// every worker has ended: left in a goroutine it would end the process past
+// the panic net of the report (runReport).
 func eachParallel[T, R any](items []T, fn func(T) R) []R {
 	results := make([]R, len(items))
-	next := make(chan int)
+	var next atomic.Int64
+	var crash atomic.Pointer[string]
 	var wait sync.WaitGroup
 	for range min(len(items), 2*runtime.NumCPU()) {
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			for i := range next {
+		wait.Go(func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					said := fmt.Sprintf("%v (in a worker goroutine)\n%s", recovered, debug.Stack())
+					crash.CompareAndSwap(nil, &said)
+				}
+			}()
+			for i := next.Add(1) - 1; i < int64(len(items)); i = next.Add(1) - 1 {
 				results[i] = fn(items[i])
 			}
-		}()
+		})
 	}
-	for i := range items {
-		next <- i
-	}
-	close(next)
 	wait.Wait()
+	if said := crash.Load(); said != nil {
+		panic(*said)
+	}
 	return results
 }
 

@@ -3,6 +3,7 @@ package doctor
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -109,17 +110,13 @@ func TestAnnounceSaysEachCauseOnceAndItsEndOnce(t *testing.T) {
 	}
 }
 
-// chatOnDisk writes the transcript of an unrecorded chat, modified a minute ago,
-// whose latest entry is at last, beside a store that is days older.
-func chatOnDisk(t *testing.T, lab *doctorLab, store *callmeter.Store, session, last string) {
-	t.Helper()
-	if _, err := store.DB().Exec(`INSERT OR IGNORE INTO sessions(session_id, first_ts, last_ts) VALUES ('older', ?1, ?1)`,
-		now.Add(-240*time.Hour).UnixMilli()); err != nil {
-		t.Fatal(err)
-	}
+// chat writes one unrecorded transcript changed age ago, its one entry a turn
+// run in cwd at last.
+func (lab *doctorLab) chat(session, cwd, last string, age time.Duration) {
+	lab.t.Helper()
 	path := lab.write(filepath.Join(filepath.Dir(lab.logs), "user", ".claude", "projects", "-demo", session+".jsonl"),
-		`{"type":"user","timestamp":"2026-11-29T11:00:00Z"}`+"\n"+`{"type":"assistant","timestamp":"`+last+`"}`+"\n")
-	lab.age(path, now.Add(-time.Minute))
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"cwd":%q}`+"\n", last, cwd))
+	lab.age(path, now.Add(-age))
 }
 
 func TestWatchLines(t *testing.T) {
@@ -140,7 +137,7 @@ func TestWatchLines(t *testing.T) {
 		}, []string{
 			"ok modes: the store and its folder are the owner's alone",
 			"ok last-event: the last event was recorded 5m0s ago",
-			"ok lost-events: none lost since 2026-11-30T12:00:00Z",
+			"ok lost-events: none lost since 2026-11-30T12:00:00Z (counted since 2026-12-01 11:58 UTC)",
 			"ok write-hold: the longest write since 2026-11-30T12:00:00Z held the lock 2500 ms, the limit 2500 ms",
 			"ok self-check: 1h0m0s ago: 20 chats compared with transcripts, 0 differ, 0 unknowable (seed 5)",
 			"ok redact-check: 1h0m0s ago: 0 values that must not be stored or logged",
@@ -151,7 +148,7 @@ func TestWatchLines(t *testing.T) {
 		}, []string{
 			"ok modes: the store and its folder are the owner's alone",
 			"ok last-event: the last event was recorded 5m0s ago",
-			"ok lost-events: none lost since 2026-11-30T12:00:00Z",
+			"ok lost-events: none lost since 2026-11-30T12:00:00Z (counted since 2026-12-01 11:58 UTC)",
 			"ok write-hold: the longest write since 2026-11-30T12:00:00Z held the lock 2500 ms, the limit 2500 ms",
 			"WARN self-check: not yet compared with transcripts — fix: run `callmeter selfcheck`",
 			"WARN redact-check: 1h0m0s ago: 2 values that must not be stored or logged — fix: run `callmeter redact`, then `callmeter redact --check`",
@@ -164,16 +161,47 @@ func TestWatchLines(t *testing.T) {
 		}, []string{
 			"ok coverage: since 2026-11-30T12:00:00Z: 0 transcripts modified in window, 0 recorded, 0 unrecorded",
 		}},
-		{"a chat whose file alone changed did not run", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
-			chatOnDisk(t, lab, store, "touched", "2026-11-30T11:59:59.999Z")
+		{"losses known by their fault rows alone", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			if _, err := store.DB().Exec(`INSERT INTO faults (ts, stage, error) VALUES (?1, 'terminated', 'Stop: terminated by store busy (pid 7)'),
+				(?1, 'terminated', 'Stop: terminated by store busy (pid 8)'), (?1, 'terminated', 'Stop: terminated by SIGTERM (pid 9)')`, ms-60_000); err != nil {
+				t.Fatal(err)
+			}
 		}, []string{
-			"ok coverage: since 2026-11-30T12:00:00Z: 1 transcripts modified in window, 0 recorded, 1 unrecorded",
+			"ok modes: the store and its folder are the owner's alone",
+			"ok last-event: the last event was recorded 5m0s ago",
+			"WARN lost-events: 3 lost since 2026-11-30T12:00:00Z, the first at 2026-12-01T11:59:00Z (most: store-busy) — fix: `callmeter report recording` names each run",
+			"ok write-hold: the longest write since 2026-11-30T12:00:00Z held the lock 2500 ms, the limit 2500 ms",
+			"WARN self-check: not yet compared with transcripts — fix: run `callmeter selfcheck`",
+			"WARN redact-check: the store and logs were never checked — fix: run `callmeter selfcheck`",
 		}},
-		{"a chat that ran unrecorded", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
-			chatOnDisk(t, lab, store, "touched", "2026-11-30T11:59:59.999Z")
-			chatOnDisk(t, lab, store, "ran", "2026-11-30T12:00:00Z")
+		{"runs counted since the window opened", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			if _, err := store.DB().Exec(`INSERT INTO run_counts VALUES (?1, 'hook.Stop', 'done', 'stored', 1, 0, 0, 0, ?1, ?2)`, since.UnixMilli(), ms-60_000); err != nil {
+				t.Fatal(err)
+			}
 		}, []string{
-			"WARN coverage: 1 chat changed since 2026-11-30T12:00:00Z never recorded, the latest ran in {home}/../user/.claude (no-hook) — fix: check that the plugin is on for that seat, then reload the chat",
+			"ok modes: the store and its folder are the owner's alone",
+			"ok last-event: the last event was recorded 5m0s ago",
+			"ok lost-events: none lost since 2026-11-30T12:00:00Z",
+			"ok write-hold: the longest write since 2026-11-30T12:00:00Z held the lock 2500 ms, the limit 2500 ms",
+			"WARN self-check: not yet compared with transcripts — fix: run `callmeter selfcheck`",
+			"WARN redact-check: the store and logs were never checked — fix: run `callmeter selfcheck`",
+		}},
+		{"unrecorded chats under the temp folders alone", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			t.Setenv("TMPDIR", "/opt/demo-tmp")
+			lab.chat("s-own", "/opt/demo-tmp/work", "2026-12-01T11:59:30Z", 40*time.Minute)
+			lab.chat("s-slash", "/tmp/demo", "2026-12-01T11:59:30Z", 50*time.Minute)
+			// Only its file changed: its latest entry is older than the window.
+			lab.chat("s-touched", "", "2026-11-30T11:59:59.999Z", time.Minute)
+		}, []string{
+			"ok coverage: since 2026-11-30T12:00:00Z: 3 transcripts modified in window, 0 recorded, 3 unrecorded; 2 of them under the system temp folder, no warning",
+		}},
+		{"an unrecorded chat beside temp folder ones", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			lab.chat("s-touched", "", "2026-11-30T11:59:59.999Z", time.Minute)
+			lab.chat("s-temp", "/tmp/demo", "2026-12-01T11:59:30Z", 10*time.Minute)
+			lab.chat("s-beside", "/tmpfiles/demo", "2026-12-01T11:59:30Z", 20*time.Minute)
+			lab.chat("s-nowhere", "", "2026-12-01T11:59:30Z", 30*time.Minute)
+		}, []string{
+			"WARN coverage: 2 chats changed since 2026-11-30T12:00:00Z never recorded, the latest s-beside in {home}/../user/.claude (no-hook); 1 more under the system temp folder, not warned of — fix: check that the plugin is on for that seat, then reload the chat",
 		}},
 		{"everything wrong", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
 			if _, err := store.DB().Exec(`INSERT INTO run_counts VALUES (?1, 'hook.Stop', 'failed', 'store-full', 2, 0, 0, 2501, ?1, ?1)`, ms-60_000); err != nil {

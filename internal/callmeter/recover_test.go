@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -719,6 +720,16 @@ func TestRecoverQuietRebuildsAnUnrecordedCall(t *testing.T) {
 		}
 		if request := row(t, q.store, "requests", "request_id = 'msg_lost'"); request == nil || request["ts"] != nil || request["output_tokens"] != int64(9) {
 			t.Errorf("request msg_lost = %v, want it written with ts NULL and output 9", request)
+		}
+	})
+	t.Run("a stored call that names no request: its settled request fills it", func(t *testing.T) {
+		q := lost(t, true)
+		if _, err := q.store.DB().Exec("UPDATE calls SET request_id = NULL WHERE tool_use_id = 'toolu_lost'"); err != nil {
+			t.Fatal(err)
+		}
+		q.recover(t)
+		if got := row(t, q.store, "calls", "tool_use_id = 'toolu_lost'")["request_id"]; got != "msg_lost" {
+			t.Errorf("request of the call = %v, want msg_lost", got)
 		}
 	})
 	t.Run("no result: one call marker", func(t *testing.T) {
@@ -2577,6 +2588,20 @@ func TestRequestFillsAMissingIteration(t *testing.T) {
 	if fills, err = store.requestUnsettled(ctx, store.db, r, nil, 0, FillEmpty); err != nil || fills {
 		t.Fatalf("requestUnsettled with the iteration stored = %v, %v; want false", fills, err)
 	}
+	// A stored request still fills a call of it that names no request.
+	if _, err := store.DB().Exec(`INSERT INTO calls (tool_use_id, session_id, ts, tool, request_id)
+		VALUES ('toolu_named', 'sess-1', 1, 'Read', 'msg_other'), ('toolu_unnamed', 'sess-1', 1, 'Read', NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	unnamed, err := store.unnamedCalls(ctx, []string{"toolu_named", "toolu_unnamed", "toolu_unknown"})
+	if err != nil || !maps.Equal(unnamed, map[string]bool{"toolu_unnamed": true}) {
+		t.Errorf("unnamedCalls = %v, %v; want toolu_unnamed alone", unnamed, err)
+	}
+	for id, want := range map[string]bool{"toolu_named": false, "toolu_unnamed": true} {
+		if fills, err = store.requestUnsettled(ctx, store.db, r, []string{id}, 0, FillEmpty); err != nil || fills != want {
+			t.Errorf("requestUnsettled of %s = %v, %v; want %v", id, fills, err, want)
+		}
+	}
 	if got := count(t, store, "request_iterations"); got != 1 {
 		t.Errorf("request_iterations holds %d rows, want 1", got)
 	}
@@ -2762,11 +2787,17 @@ func TestRecoveryLookupsReadOneSessionByIndex(t *testing.T) {
 }
 
 // TestRecoverQuietHoldsTheStoreInShortBatches: recovery of a long chat commits
-// fifty rows at a time and leaves the store to the other writers between two
-// batches; one cut there is finished by the next. When a batch would take the
+// fifty rows at a time, or fewer once its time is up, and leaves the store to
+// the other writers between two batches; one cut there is finished by the next. When a batch would take the
 // chat's last reason to be read again, the rest is written with it.
 func TestRecoverQuietHoldsTheStoreInShortBatches(t *testing.T) {
 	const replies = 120
+	saved := ShortWrite
+	t.Cleanup(func() { ShortWrite = saved })
+	var upTo70 []int // the last fifty replies go with the chat's last write
+	for n := range 70 {
+		upTo70 = append(upTo70, n+1)
+	}
 	for _, tc := range []struct {
 		name  string
 		ended bool // a stored SessionEnd: the Stop's missing reply is the only thing to settle
@@ -2774,16 +2805,21 @@ func TestRecoverQuietHoldsTheStoreInShortBatches(t *testing.T) {
 		split bool // a second prompt follows msg_000, so only that reply can be the Stop's
 		lost  bool // msg_lost is stored before its call, which the recovery rebuilds
 		raced bool // a hook stores the last reply at the first pause
+		slow  bool // every row takes a batch's whole time
 		want  []int
 	}{
 		{name: "whole", want: []int{50, 100}},
 		{name: "cut", cut: true, want: []int{50}},
+		{name: "slow", slow: true, want: upTo70},
 		{name: "last reason in the first batch", ended: true, want: nil},
 		{name: "last reason held back alone", ended: true, split: true, want: []int{1, 3, 7, 15, 31, 63, 113}},
 		{name: "a hook stores a reply between batches", raced: true, want: []int{51, 101}},
 		{name: "cut after a rebuilt call", cut: true, lost: true, want: []int{50}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if ShortWrite = time.Hour; tc.slow {
+				ShortWrite = 0
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			store, now := openTestStore(t), time.Now()
@@ -2891,5 +2927,31 @@ func TestRecoverQuietHoldsTheStoreInShortBatches(t *testing.T) {
 				t.Errorf("session model = %q, want the replies' model", got)
 			}
 		})
+	}
+}
+
+// TestRecoverQuietAgentMetaWritesShortBatches: meta fills end a write by
+// ShortWrite like every other, with WritePause between two.
+func TestRecoverQuietAgentMetaWritesShortBatches(t *testing.T) {
+	q := newQuietStore(t, time.Minute, 0) // too fresh for the chat itself to be settled
+	if _, err := q.store.DB().Exec(`INSERT INTO agents(agent_id, session_id) VALUES('a1', 'sess-1'), ('a2', 'sess-1')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a1", "a2"} {
+		writeFile(t, filepath.Join(filepath.Dir(q.sub), "agent-"+id+".meta.json"), `{"agentType":"Explore","toolUseId":"toolu_`+id+`"}`)
+	}
+	savedWrite, savedClock := ShortWrite, pauseClock
+	t.Cleanup(func() { ShortWrite, pauseClock = savedWrite, savedClock })
+	var typed []int
+	ShortWrite, pauseClock = 0, steppedPause{Clock: clock.Real, onSleep: func(d time.Duration) {
+		if d == WritePause {
+			typed = append(typed, count(t, q.store, "agents WHERE agent_type = 'Explore'"))
+		}
+	}}
+	if summary := q.recover(t); summary.Parents != 2 || !slices.Equal(typed, []int{1}) {
+		t.Errorf("Parents = %d, agents filled at each pause = %v; want 2, [1]", summary.Parents, typed)
+	}
+	if n := count(t, q.store, "agents WHERE agent_type = 'Explore'"); n != 2 {
+		t.Errorf("agents filled after the recovery = %d, want 2", n)
 	}
 }

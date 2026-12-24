@@ -12,34 +12,61 @@ import (
 	"github.com/rezzminator/callmeter/internal/clock"
 )
 
-// TestBackfillCompactionsWritesShortBatches: each loop is read whole under the
-// write lock, so 10 of them make a write.
-func TestBackfillCompactionsWritesShortBatches(t *testing.T) {
-	store := openTestStore(t)
-	if _, err := store.DB().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 21)
-		INSERT INTO requests (request_id, session_id, ts, context_tokens) SELECT 'a' || i, 's' || i, 1, 100 FROM n
-		UNION ALL SELECT 'b' || i, 's' || i, 2, 50 FROM n`); err != nil {
-		t.Fatal(err)
-	}
-	var stored []int
-	b := &Backfiller{Store: store, Pause: func() { stored = append(stored, count(t, store, "compactions")) }}
-	got, err := b.Compactions(context.Background())
-	if want := (BackfillCount{Kind: BackfillCompaction, Done: 21}); err != nil || got != want || !slices.Equal(stored, []int{10, 20, 21}) {
-		t.Errorf("Compactions = %+v, %v, stored after each write %v; want %+v, [10 20 21]", got, err, stored, want)
+// TestWriteBatchesEndsAWriteByItsRowsAndItsTime: a write ends at 500 rows or
+// once its time is up, whichever comes first, always takes one row, and every
+// row is written once.
+func TestWriteBatchesEndsAWriteByItsRowsAndItsTime(t *testing.T) {
+	saved := ShortWrite
+	t.Cleanup(func() { ShortWrite = saved })
+	for _, tc := range []struct {
+		name  string
+		limit time.Duration
+		rows  int
+		want  []int // rows of each write
+	}{
+		{"no row", time.Hour, 0, nil},
+		{"a full write", time.Hour, 500, []int{500}},
+		{"a row more", time.Hour, 501, []int{500, 1}},
+		{"no time", 0, 3, []int{1, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ShortWrite = tc.limit
+			var got, seen []int
+			rows := make([]int, tc.rows)
+			for i := range rows {
+				rows[i] = i
+			}
+			written := 0
+			b := &Backfiller{Store: openTestStore(t), Pause: func() {
+				got = append(got, len(seen)-written)
+				written = len(seen)
+			}}
+			changed, also, err := WriteBatches(context.Background(), b.Write, rows, func(_ *Tx, row int) (int64, int64, error) {
+				seen = append(seen, row)
+				return 1, 2, nil
+			})
+			if err != nil || changed != int64(tc.rows) || also != int64(2*tc.rows) || !slices.Equal(got, tc.want) || !slices.Equal(seen, rows) {
+				t.Errorf("WriteBatches = %d, %d, %v; writes of %v rows, want %v, each row once", changed, also, err, got, tc.want)
+			}
+		})
 	}
 }
 
-func TestBackfillInterruptsWritesShortBatches(t *testing.T) {
+// TestBackfillStepsWriteThroughWriteBatches: a column's backfill ends its
+// writes as WriteBatches does, never all its rows in one.
+func TestBackfillStepsWriteThroughWriteBatches(t *testing.T) {
+	saved := ShortWrite
+	t.Cleanup(func() { ShortWrite = saved })
+	ShortWrite = 0
 	store := openTestStore(t)
-	if _, err := store.DB().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 101)
-		INSERT INTO calls (tool_use_id, error) SELECT 'c' || i, ? FROM n`, OutcomeRejectedByUser); err != nil {
+	if _, err := store.DB().Exec("INSERT INTO calls (tool_use_id, error) VALUES ('c1', ?1), ('c2', ?1)", OutcomeRejectedByUser); err != nil {
 		t.Fatal(err)
 	}
-	var stored []int
-	b := &Backfiller{Store: store, Pause: func() { stored = append(stored, count(t, store, "calls WHERE is_interrupt = 1")) }}
+	var flagged []int
+	b := &Backfiller{Store: store, Pause: func() { flagged = append(flagged, count(t, store, "calls WHERE is_interrupt = 1")) }}
 	got, err := b.Interrupts(context.Background())
-	if want := (BackfillCount{Kind: BackfillInterrupt, Done: 101}); err != nil || got != want || !slices.Equal(stored, []int{100, 101}) {
-		t.Errorf("Interrupts = %+v, %v, stored after each write %v; want %+v, [100 101]", got, err, stored, want)
+	if want := (BackfillCount{Kind: BackfillInterrupt, Done: 2}); err != nil || got != want || !slices.Equal(flagged, []int{1, 2}) {
+		t.Errorf("Interrupts = %+v, %v; flagged after each write %v; want %+v, [1 2]", got, err, flagged, want)
 	}
 }
 
