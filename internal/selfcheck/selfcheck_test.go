@@ -44,7 +44,7 @@ func script(t *testing.T, home string) (exe, ran, release string) {
 	t.Helper()
 	exe, ran, release = filepath.Join(home, "exe"), filepath.Join(home, "ran"), filepath.Join(home, "release")
 	body := "#!/bin/sh\necho \"$1\" >>" + ran + "\nwhile [ ! -e " + release + " ]; do sleep 0.05; done\n"
-	if err := os.WriteFile(exe, []byte(body), 0o700); err != nil {
+	if err := testjail.WriteExecutable(exe, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
@@ -128,7 +128,7 @@ func TestStartAfterTheClaimAndTheResults(t *testing.T) {
 func TestRunRunsEveryStepInOrderPastAFailedOne(t *testing.T) {
 	home := t.TempDir()
 	ran, exe := filepath.Join(home, "ran"), filepath.Join(home, "exe")
-	if err := os.WriteFile(exe, []byte("#!/bin/sh\necho \"$*\" >>"+ran+"\n[ \"$1\" != backfill ]\n"), 0o700); err != nil {
+	if err := testjail.WriteExecutable(exe, []byte("#!/bin/sh\necho \"$*\" >>"+ran+"\n[ \"$1\" != backfill ]\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if code := Run(context.Background(), exe); code != 1 {

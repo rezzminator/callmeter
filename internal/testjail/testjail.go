@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -107,6 +108,20 @@ func run(tests func() int, base string) int {
 		}
 	}
 	return tests()
+}
+
+// WriteExecutable writes content to path and leaves it exactly mode, a file
+// already there included. It holds syscall.ForkLock while the file is open for
+// writing: a child forked then keeps that descriptor until it execs, and running
+// the file meanwhile fails with "text file busy" (ETXTBSY).
+func WriteExecutable(path string, content []byte, mode os.FileMode) error {
+	syscall.ForkLock.RLock()
+	err := os.WriteFile(path, content, mode)
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
 }
 
 // refuseRealHome is an error when the jail's HOME is the user's real home,

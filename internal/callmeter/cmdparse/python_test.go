@@ -12,6 +12,7 @@ import (
 	"github.com/rezzminator/callmeter/internal/clock"
 
 	"github.com/rezzminator/callmeter/internal/runner"
+	"github.com/rezzminator/callmeter/internal/testjail"
 )
 
 func TestPythonHeredocAttributesOpenedFile(t *testing.T) {
@@ -134,7 +135,7 @@ func TestParseBatchPythonCrashIsPythonError(t *testing.T) {
 			var py PythonRunner = droppingPython{}
 			if tc.script != "" {
 				program := filepath.Join(cwd, "broken-python")
-				if err := os.WriteFile(program, []byte(tc.script), 0o700); err != nil {
+				if err := testjail.WriteExecutable(program, []byte(tc.script), 0o700); err != nil {
 					t.Fatal(err)
 				}
 				py = Python3{Program: program}
@@ -248,7 +249,7 @@ func TestPython3TimeoutIsAPythonError(t *testing.T) {
 	t.Parallel()
 	cwd := fixture(t)
 	program := filepath.Join(cwd, "hung-python")
-	if err := os.WriteFile(program, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700); err != nil {
+	if err := testjail.WriteExecutable(program, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan []Part, 1)

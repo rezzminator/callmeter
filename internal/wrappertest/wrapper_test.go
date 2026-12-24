@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rezzminator/callmeter/internal/testjail"
 )
 
 const version = "0.1.0"
@@ -195,11 +197,8 @@ func (r *rig) write(rel, content string, mode os.FileMode) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		r.t.Fatalf("mkdir for %s: %v", path, err)
 	}
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+	if err := testjail.WriteExecutable(path, []byte(content), mode); err != nil {
 		r.t.Fatalf("write %s: %v", path, err)
-	}
-	if err := os.Chmod(path, mode); err != nil {
-		r.t.Fatalf("chmod %s: %v", path, err)
 	}
 }
 
@@ -219,10 +218,7 @@ func seedFile(path, content string) error {
 		return err
 	}
 	tmp := path + ".seed"
-	if err := os.WriteFile(tmp, []byte(content), 0o755); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
+	if err := testjail.WriteExecutable(tmp, []byte(content), 0o755); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -536,11 +532,8 @@ func writeFile(t *testing.T, path, content string, mode os.FileMode) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatalf("mkdir for %s: %v", path, err)
 	}
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+	if err := testjail.WriteExecutable(path, []byte(content), mode); err != nil {
 		t.Fatalf("write %s: %v", path, err)
-	}
-	if err := os.Chmod(path, mode); err != nil {
-		t.Fatalf("chmod %s: %v", path, err)
 	}
 }
 

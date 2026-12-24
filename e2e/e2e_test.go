@@ -31,6 +31,7 @@ import (
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/runner"
 	"github.com/rezzminator/callmeter/internal/sqlitedb"
+	"github.com/rezzminator/callmeter/internal/testjail"
 )
 
 const (
@@ -1487,7 +1488,7 @@ func copyTree(t *testing.T, dir, dst string) {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(target, data, info.Mode().Perm())
+		return testjail.WriteExecutable(target, data, info.Mode().Perm())
 	})
 	if err != nil {
 		t.Fatalf("copy %s to %s: %v", dir, dst, err)
