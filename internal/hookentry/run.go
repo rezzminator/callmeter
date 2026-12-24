@@ -179,6 +179,9 @@ func (run *callmeterRun) say(stage, toolUseID string, cause error, row pluginlog
 		event = "store-failed"
 	case callmeter.StageParse, callmeter.StagePayload:
 		event = "payload-unparsable"
+		if errors.As(cause, new(*callmeter.MistypedInput)) {
+			level, event = "info", "tool-input-mistyped"
+		}
 	case callmeter.StageTranscript:
 		if errors.Is(cause, fs.ErrNotExist) {
 			return

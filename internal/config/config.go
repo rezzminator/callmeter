@@ -37,6 +37,10 @@ type Config struct {
 	// homes the hooks do not cover, beside the user's home and the temp
 	// directories. Each is an absolute path.
 	UnhookedRoots []string `json:"unhooked_roots"`
+	// CoverageSkipFolders are folders whose chats are unrecorded on purpose:
+	// doctor's coverage check counts a chat run in one, or anywhere under it,
+	// as skipped instead of missing. Each is an absolute path.
+	CoverageSkipFolders []string `json:"coverage_skip_folders"`
 }
 
 // validate refuses a value out of an option's range.
@@ -52,6 +56,11 @@ func (c Config) validate() error {
 	for _, root := range c.UnhookedRoots {
 		if !filepath.IsAbs(root) {
 			return fmt.Errorf("unhooked_roots: %q is not an absolute path", root)
+		}
+	}
+	for _, folder := range c.CoverageSkipFolders {
+		if !filepath.IsAbs(folder) {
+			return fmt.Errorf("coverage_skip_folders: %q is not an absolute path", folder)
 		}
 	}
 	return nil
@@ -129,6 +138,7 @@ func Resolve(path string, getenv paths.Getenv) (cfg Config, envErr error, err er
 	}{
 		{paths.EnvHosts, "this machine alone", &cfg.Hosts},
 		{paths.EnvUnhookedRoots, "no added root", &cfg.UnhookedRoots},
+		{paths.EnvCoverageSkipFolders, "no folder skipped", &cfg.CoverageSkipFolders},
 	} {
 		raw := strings.TrimSpace(getenv(list.name))
 		if raw == "" {

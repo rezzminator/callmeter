@@ -203,6 +203,47 @@ func TestWatchLines(t *testing.T) {
 		}, []string{
 			"WARN coverage: 2 chats changed since 2026-11-30T12:00:00Z never recorded, the latest s-beside in {home}/../user/.claude (no-hook); 1 more under the system temp folder, not warned of — fix: check that the plugin is on for that seat, then reload the chat",
 		}},
+		{"unrecorded chats in a skipped folder beside one outside it", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			lab.write(paths.Config(lab.home), `{"coverage_skip_folders": ["/srv/sched/"]}`)
+			lab.chat("s-at", "/srv/sched", "2026-12-01T11:59:30Z", 10*time.Minute)
+			lab.chat("s-under", "/srv/sched/a/b", "2026-12-01T11:59:30Z", 20*time.Minute)
+			lab.chat("s-sibling", "/srv/scheduled", "2026-12-01T11:59:30Z", 30*time.Minute)
+		}, []string{
+			"WARN coverage: 1 chat changed since 2026-11-30T12:00:00Z never recorded, the latest s-sibling in {home}/../user/.claude (no-hook); 2 more in coverage_skip_folders, not warned of — fix: check that the plugin is on for that seat, then reload the chat",
+		}},
+		{"unrecorded chats in skipped folders alone", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			lab.write(paths.Config(lab.home), `{"coverage_skip_folders": ["/"]}`)
+			lab.chat("s-at", "/srv/sched", "2026-12-01T11:59:30Z", 10*time.Minute)
+			lab.chat("s-temp", "/tmp/demo", "2026-12-01T11:59:30Z", 20*time.Minute)
+		}, []string{
+			"ok coverage: since 2026-11-30T12:00:00Z: 2 transcripts modified in window, 0 recorded, 2 unrecorded; 2 of them in coverage_skip_folders, no warning",
+		}},
+		{"a skipped folder named through a link", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			real, link := t.TempDir(), filepath.Join(t.TempDir(), "link")
+			if err := os.Symlink(real, link); err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := filepath.EvalSymlinks(real)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lab.write(paths.Config(lab.home), `{"coverage_skip_folders": ["`+link+`"]}`)
+			lab.chat("s-linked", resolved, "2026-12-01T11:59:30Z", 30*time.Minute)
+		}, []string{
+			"ok coverage: since 2026-11-30T12:00:00Z: 1 transcripts modified in window, 0 recorded, 1 unrecorded; 1 of them in coverage_skip_folders, no warning",
+		}},
+		{"a temp folder named as the root holds no chat", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			t.Setenv("TMPDIR", "/")
+			lab.chat("s-nowhere", "/srv/demo", "2026-12-01T11:59:30Z", 30*time.Minute)
+		}, []string{
+			"WARN coverage: 1 chat changed since 2026-11-30T12:00:00Z never recorded, the latest s-nowhere in {home}/../user/.claude (no-hook) — fix: check that the plugin is on for that seat, then reload the chat",
+		}},
+		{"a chat naming no folder is in none", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			lab.write(paths.Config(lab.home), `{"coverage_skip_folders": ["/"]}`)
+			lab.chat("s-nowhere", "", "2026-12-01T11:59:30Z", 30*time.Minute)
+		}, []string{
+			"WARN coverage: 1 chat changed since 2026-11-30T12:00:00Z never recorded, the latest s-nowhere in {home}/../user/.claude (no-hook) — fix: check that the plugin is on for that seat, then reload the chat",
+		}},
 		{"everything wrong", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
 			if _, err := store.DB().Exec(`INSERT INTO run_counts VALUES (?1, 'hook.Stop', 'failed', 'store-full', 2, 0, 0, 2501, ?1, ?1)`, ms-60_000); err != nil {
 				t.Fatal(err)

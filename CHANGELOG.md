@@ -2,6 +2,16 @@
 
 Every release of callmeter. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `v<version>`, with a GitHub release carrying the section below and the four platform binaries.
 
+## [Unreleased]
+
+### Added
+
+- `coverage_skip_folders` in `config.json` (or `CALLMETER_COVERAGE_SKIP_FOLDERS`): `doctor`'s `coverage` check does not warn of a chat run in one of these folders or under it, and says how many it skipped. Default none.
+
+### Fixed
+
+- A file tool call whose input the model sent wrongly (a Read `offset` that holds no number) is logged as `info` `tool-input-mistyped`, not as an error, so `doctor` no longer warns of it. The call is recorded as before; what only the input would have said stays empty.
+
 ## [0.9.0] — 2026-12-24
 
 ### Added

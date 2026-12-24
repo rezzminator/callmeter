@@ -511,8 +511,8 @@ func storeLine(home string, homeErr error) Line {
 }
 
 // envFix is the fix of an option variable a report refused.
-const envFix = "set " + paths.EnvRetentionDays + " to an integer from 0 to 36500, " + paths.EnvHosts + " and " +
-	paths.EnvUnhookedRoots + " to a JSON array of strings, or unset the one named"
+const envFix = "set " + paths.EnvRetentionDays + " to an integer from 0 to 36500, " + paths.EnvHosts + ", " +
+	paths.EnvUnhookedRoots + " and " + paths.EnvCoverageSkipFolders + " to a JSON array of strings, or unset the one named"
 
 // configLine is the config check: the settings file and option variable a
 // report runs under (config.Resolve).

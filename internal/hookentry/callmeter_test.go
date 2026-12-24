@@ -611,6 +611,7 @@ func TestCallmeterPayloadGapsKeepTheRest(t *testing.T) {
 		payload func(*testing.T, *callmeterLab) string
 		calls   map[string]map[string]any // tool_use_id → expected columns
 		faults  string
+		logged  string // the fault's log rows; "" is not looked at
 	}{
 		{
 			name: "mistyped fields",
@@ -663,6 +664,37 @@ func TestCallmeterPayloadGapsKeepTheRest(t *testing.T) {
 			},
 			calls:  map[string]map[string]any{"toolu_badoffset": {"tool": "Read", "file_bytes": 6}},
 			faults: "[payload toolu_badoffset decode Read input (35 bytes): offset: a string that holds no number]",
+			// The model's own wrong value: below what doctor counts.
+			logged: "info.jsonl=1 errors.jsonl=0",
+		},
+		{
+			name: "mistyped Read limit",
+			payload: func(t *testing.T, lab *callmeterLab) string {
+				lab.write(filepath.Join(lab.root, "short.txt"), []byte("a\nb\nc\n"))
+				return toolPayload(t, "PostToolUse", "toolu_badlimit", "Read", map[string]any{"file_path": filepath.Join(lab.root, "short.txt"), "limit": "ten"}, map[string]any{"cwd": lab.root})
+			},
+			calls:  map[string]map[string]any{"toolu_badlimit": {"tool": "Read", "file_bytes": 6}},
+			faults: "[payload toolu_badlimit decode Read input (113 bytes): limit: a string that holds no number]",
+			logged: "info.jsonl=1 errors.jsonl=0",
+		},
+		{
+			name: "mistyped file path",
+			payload: func(t *testing.T, lab *callmeterLab) string {
+				return toolPayload(t, "PostToolUse", "toolu_badpath", "Read", map[string]any{"file_path": 5}, map[string]any{"cwd": lab.root})
+			},
+			calls:  map[string]map[string]any{"toolu_badpath": {"tool": "Read", "file_path": "<nil>"}},
+			faults: "[payload toolu_badpath decode Read input (15 bytes): file_path: json: cannot unmarshal number into Go value of type string]",
+			logged: "info.jsonl=1 errors.jsonl=0",
+		},
+		{
+			name: "Read input that is no object",
+			payload: func(t *testing.T, lab *callmeterLab) string {
+				return toolPayload(t, "PostToolUse", "toolu_noobject", "Read", "ten", map[string]any{"cwd": lab.root})
+			},
+			calls: map[string]map[string]any{"toolu_noobject": {"tool": "Read", "file_path": "<nil>"}},
+			faults: "[payload toolu_noobject sanitize Read input: not a JSON object: json: cannot unmarshal string into Go value of type map[string]json.RawMessage] " +
+				"[payload toolu_noobject decode Read input (5 bytes): json: cannot unmarshal string into Go value of type map[string]json.RawMessage]",
+			logged: "info.jsonl=0 errors.jsonl=2",
 		},
 		{
 			name:    "batch entries without an id or with a mistyped name",
@@ -681,8 +713,17 @@ func TestCallmeterPayloadGapsKeepTheRest(t *testing.T) {
 			for id, want := range c.calls {
 				expect(t, id, lab.call(id), want)
 			}
-			if got := lab.faultsText(); got != c.faults {
+			// Newer Go names json.RawMessage by its alias in a decode error.
+			if got := strings.ReplaceAll(lab.faultsText(), "jsontext.Value", "json.RawMessage"); got != c.faults {
 				t.Errorf("faults = %s\nwant     %s", got, c.faults)
+			}
+			if c.logged == "" {
+				return
+			}
+			logged := fmt.Sprintf("info.jsonl=%d errors.jsonl=%d", len(rowsOf(t, lab.logDir, "info.jsonl", "tool-input-mistyped")),
+				len(rowsOf(t, lab.logDir, "errors.jsonl", "payload-unparsable")))
+			if logged != c.logged {
+				t.Errorf("log rows = %s, want %s", logged, c.logged)
 			}
 		})
 	}

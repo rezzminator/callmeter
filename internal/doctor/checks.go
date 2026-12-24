@@ -19,6 +19,7 @@ import (
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/callmeter/report"
+	"github.com/rezzminator/callmeter/internal/config"
 	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
@@ -224,7 +225,7 @@ func watchLines(env Env, home string, homeErr error) []Line {
 			lines = append(lines, couldNotLook(check, err.Error()))
 		}
 	} else {
-		lines = append(lines, lastEventLine(ctx, env, home, store), lostLine(ctx, env, store), holdLine(ctx, env, store), coverageLine(ctx, env, store))
+		lines = append(lines, lastEventLine(ctx, env, home, store), lostLine(ctx, env, store), holdLine(ctx, env, store), coverageLine(ctx, env, home, store))
 		if err := store.Close(); err != nil {
 			lines = append(lines, couldNotLook("store", err.Error()))
 		}
@@ -399,8 +400,8 @@ func holdLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 // recorded, but for those it could not have: from before the store, with no turn
 // run, or whose file alone changed since. A chat run under the system temp
 // folder (a test's, with its own store or without the plugin) is numbered apart
-// and never warns.
-func coverageLine(ctx context.Context, env Env, store *callmeter.Store) Line {
+// and never warns, as is one run in a folder of coverage_skip_folders.
+func coverageLine(ctx context.Context, env Env, home string, store *callmeter.Store) Line {
 	own, _ := paths.SeatDir(env.Getenv) // none: the report's note says so
 	table, folders, err := report.CoverageFolders(ctx, store, report.Filter{Since: env.Since, Limit: 1 << 30, OwnSeat: own},
 		func(string) (string, error) { return "", nil })
@@ -417,9 +418,20 @@ func coverageLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 			return couldNotLook("coverage", note)
 		}
 	}
-	missing, temporary, first := 0, 0, ""
+	// A file or variable Resolve cannot take skips nothing, so no chat is hidden;
+	// the config line reports it.
+	cfg, _, _ := config.Resolve(paths.Config(home), env.Getenv)
+	missing, skipped, temporary, first := 0, 0, 0, ""
+	var skip []string
+	for _, folder := range cfg.CoverageSkipFolders {
+		skip = append(skip, spellings(folder)...)
+	}
 	for i, row := range table.Rows {
 		if why := row[len(row)-1]; !slices.Contains([]string{"before-store", "no-turn", "before-window"}, why) {
+			if slices.ContainsFunc(skip, func(root string) bool { return under(folders[i], root) }) {
+				skipped++
+				continue
+			}
 			if underTemp(folders[i]) {
 				temporary++
 				continue
@@ -433,6 +445,9 @@ func coverageLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 	cut := env.Since.UTC().Format(time.RFC3339)
 	if missing > 0 {
 		text := fmt.Sprintf("%d %s changed since %s never recorded, the latest %s", missing, plural(missing, "chat", "chats"), cut, first)
+		if skipped > 0 {
+			text += fmt.Sprintf("; %d more in coverage_skip_folders, not warned of", skipped)
+		}
 		if temporary > 0 {
 			text += fmt.Sprintf("; %d more under the system temp folder, not warned of", temporary)
 		}
@@ -443,27 +458,42 @@ func coverageLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 	if len(notes) > 0 {
 		summary = notes[0]
 	}
+	if skipped > 0 {
+		summary += fmt.Sprintf("; %d of them in coverage_skip_folders, no warning", skipped)
+	}
 	if temporary > 0 {
 		summary += fmt.Sprintf("; %d of them under the system temp folder, no warning", temporary)
 	}
 	return Line{Status: OK, Check: "coverage", Text: "since " + cut + ": " + summary}
 }
 
+// under reports whether dir is the clean folder root or lies inside it.
+func under(dir, root string) bool {
+	return dir == root || strings.HasPrefix(dir, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator))
+}
+
 // underTemp reports whether dir lies in the system temp folder or /tmp, each
 // also by the path its links lead to; an unknown folder ("") does not.
 func underTemp(dir string) bool {
 	for _, root := range []string{os.TempDir(), "/tmp"} {
-		roots := []string{filepath.Clean(root)}
-		if real, err := filepath.EvalSymlinks(root); err == nil {
-			roots = append(roots, real)
-		}
-		for _, r := range roots {
-			if dir == r || strings.HasPrefix(dir, r+string(filepath.Separator)) {
+		for _, r := range spellings(root) {
+			// TMPDIR=/ names no temp folder: it would hide every chat.
+			if r != string(filepath.Separator) && under(dir, r) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// spellings are a folder as written, cleaned, and where it exists the path its
+// links lead to: a chat's folder is recorded as the latter.
+func spellings(folder string) []string {
+	out := []string{filepath.Clean(folder)}
+	if real, err := filepath.EvalSymlinks(folder); err == nil {
+		out = append(out, real)
+	}
+	return out
 }
 
 // selfCheckLines are the age and result of the weekly self check's two results.

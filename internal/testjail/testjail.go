@@ -19,7 +19,7 @@ import (
 
 // clearedEnv are the variables a jail empties: none belongs to a test unless
 // it sets one with t.Setenv.
-var clearedEnv = []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_EFFORT", "CALLMETER_BIN", "CALLMETER_COST_LEDGER_DIR", "PLUGIN_LOG_DIR", "CALLMETER_RETENTION_DAYS", "CALLMETER_HOSTS", "CALLMETER_UNHOOKED_ROOTS"}
+var clearedEnv = []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_EFFORT", "CALLMETER_BIN", "CALLMETER_COST_LEDGER_DIR", "PLUGIN_LOG_DIR", "CALLMETER_COVERAGE_SKIP_FOLDERS", "CALLMETER_RETENTION_DAYS", "CALLMETER_HOSTS", "CALLMETER_UNHOOKED_ROOTS"}
 
 // Run jails the process, runs the package's tests and removes the jail. It
 // returns a non-zero code, running no test, when the jail cannot be built:

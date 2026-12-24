@@ -250,7 +250,7 @@ Once a week a finished turn starts a self check in the background: it fills old 
 | `CALLMETER_ALARMS` | `off` silences the two alarms a `SessionStart` shows you: nothing is recorded, or under 5 GB is free |
 | `CALLMETER_SELF_CHECK` | `off` keeps the hooks from starting the weekly self check |
 | `CALLMETER_RETENTION_DAYS` | the environment form of the `retention_days` setting below; takes precedence over `config.json` |
-| `CALLMETER_HOSTS`, `CALLMETER_UNHOOKED_ROOTS` | the environment forms of the `hosts` and `unhooked_roots` settings below, each a JSON array of strings |
+| `CALLMETER_HOSTS`, `CALLMETER_UNHOOKED_ROOTS`, `CALLMETER_COVERAGE_SKIP_FOLDERS` | the environment forms of the `hosts`, `unhooked_roots` and `coverage_skip_folders` settings below, each a JSON array of strings |
 | `CALLMETER_E2E` | `1` enables the end-to-end tests (development) |
 
 Settings live in an optional `config.json` under `CALLMETER_HOME`. Without it every default applies.
@@ -260,14 +260,15 @@ Settings live in an optional `config.json` under `CALLMETER_HOME`. Without it ev
 | `retention_days` | `CALLMETER_RETENTION_DAYS` | how many days of rows the store keeps, an integer from `0` to `36500`. `0` or absent (the default) keeps every row forever. A positive value makes each report first move rows older than that to `archive.db`, which drops their `calls.input`, `calls.error`, `faults.error` and `events.detail` for good; `--since` then defaults to, and is clamped to, that window. |
 | `hosts` | `CALLMETER_HOSTS` | the ssh names of the other machines `weekly-limit` counts every time, beside those named on the command; default none |
 | `unhooked_roots` | `CALLMETER_UNHOOKED_ROOTS` | absolute directories `weekly-limit` searches for config homes the hooks do not cover, beside your home and temp directories; default none |
+| `coverage_skip_folders` | `CALLMETER_COVERAGE_SKIP_FOLDERS` | absolute folders whose chats are unrecorded on purpose (a scheduled chat run with plugins off): `doctor`'s `coverage` check does not warn of a chat run in one or anywhere under it, and says how many it skipped; `~` is not expanded; default none |
 
 ```json
-{ "retention_days": 90, "hosts": ["my-server"] }
+{ "retention_days": 90, "hosts": ["my-server"], "coverage_skip_folders": ["/srv/scheduled"] }
 ```
 
 The variable beats `config.json`, which beats the default; unset or blank counts as absent, and a value is read with the key's own grammar (for `retention_days` one integer from `0` to `36500`, whitespace around it trimmed; `0` overrides a file's window and keeps every row). A variable that is not such an integer is reported by its name on stderr and the default applies: the report runs and keeps every row, never falling back to the file's window.
 
-A `config.json` that cannot be read, is empty, is not one JSON object, names a key this version does not know or holds a value out of range stops the report with a line naming the file, before the store is touched: a misspelled key never silently keeps or drops rows. Only `callmeter report` reads it; the hooks never do, and never prune.
+A `config.json` that cannot be read, is empty, is not one JSON object, names a key this version does not know or holds a value out of range stops the report with a line naming the file, before the store is touched: a misspelled key never silently keeps or drops rows. Only `callmeter report` and `callmeter doctor` read it; the hooks never do, and never prune.
 
 Under `CALLMETER_HOME`: `callmeter.db` (the store), `config.json` (the optional settings), `archive.db` (rows a configured retention moved, or an earlier version's 30-day prune) `heartbeat` (when a hook last recorded something), `checks/` (the self check's results) and `bin/{version}/callmeter` (the cached binary). The directory is readable by you alone (700), the store files too (600).
 
