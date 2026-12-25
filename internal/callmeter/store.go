@@ -456,7 +456,7 @@ CREATE TABLE IF NOT EXISTS ledger_holds (
 	message_id TEXT NOT NULL,
 	PRIMARY KEY (request_id, file_id)
 );
-CREATE VIEW IF NOT EXISTS recording_loss AS -- version 2
+CREATE VIEW IF NOT EXISTS recording_loss AS -- version 3
   WITH counted AS (
     SELECT hour - hour % 86400000 AS day, op, outcome, cause, n, last_ts FROM run_counts WHERE op LIKE 'hook.%'
     UNION ALL
@@ -479,7 +479,7 @@ CREATE VIEW IF NOT EXISTS recording_loss AS -- version 2
   )
   SELECT date(d.day / 1000, 'unixepoch') AS day, SUM(d.runs) AS runs, SUM(d.failed) AS failed, SUM(d.cut) AS cut,
     SUM(d.lost) AS lost,
-    (SELECT c.cause FROM counted c WHERE c.day = d.day AND c.outcome IN ('failed', 'cut', 'lost')
+    (SELECT c.cause FROM counted c WHERE c.day = d.day AND c.outcome IN ('failed', 'cut')
       GROUP BY c.cause ORDER BY SUM(c.n) DESC, c.cause LIMIT 1) AS cause,
     SUM(d.chats) AS chats_without_cost, MAX(d.last_ts) AS last_ts
   FROM days d GROUP BY d.day;

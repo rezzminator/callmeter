@@ -1774,6 +1774,7 @@ func TestViewVersion(t *testing.T) {
 		"recording_loss": {
 			1: "e8edc5dc6fcfee88825eac0f3fd09dee4879b692a01cdea43fd9d165d3dc10c7",
 			2: "dea11119ccfe20ff9f32ca1f151d5fb43c24cb93906abd0b5cda731fe5c7fd06",
+			3: "10e5ed879e10f962853dcf88e364d4e314a5ebb538ac14656b7a07cf65b65d41",
 		},
 		"request_cache": {
 			1: "273afb523986dce2225859a17966c0f0c251f55f36fc23351d6120dfcc39fc6d",

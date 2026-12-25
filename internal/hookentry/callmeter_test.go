@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -3200,6 +3201,90 @@ func TestCallmeterSessionEndBudgetSpentIsNotAWarning(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(filepath.Join(lab.logs(), "warnings.jsonl")); err == nil {
 		t.Errorf("warnings.jsonl holds rows, want none:\n%s", raw)
+	}
+}
+
+// TestCallmeterSessionEndHandsOverWhatItsBudgetCut: a SessionEnd whose budget
+// ran out hands its event to a run of its own, which reads the transcripts
+// left, keeps the event's one row at its time and counts the two as one run
+// done; where that run cannot be started, the loss is counted. Serial: it sets
+// the package's budget and HandOver.
+func TestCallmeterSessionEndHandsOverWhatItsBudgetCut(t *testing.T) {
+	saved := sessionEndBudget
+	sessionEndBudget = 0
+	t.Cleanup(func() { sessionEndBudget, HandOver = saved, nil })
+	const at = 1790125140000
+	for name, tc := range map[string]struct {
+		refused error
+		counts  string
+	}{
+		"started":     {nil, "hook.SessionEnd done/stored 1"},
+		"not started": {errors.New("no process"), "hook.SessionEnd cut/budget-spent 1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab := newCallmeterLab(t)
+			lab.logDir = lab.logs()
+			main := lab.transcript(cmSessionA)
+			lab.write(main, []byte(sweepEntry("msg_budget00001", "01", `"end_turn"`, 5, `{"type":"text","text":"bye"}`)))
+			var handed []string
+			var lossPath, loss string
+			keptByChild := -1 // as the started run does: the same open file, so the same lock
+			HandOver = func(payload []byte, nowMS int64, file *os.File, path string) error {
+				if tc.refused == nil {
+					var err error
+					if keptByChild, err = syscall.Dup(int(file.Fd())); err != nil {
+						t.Fatalf("duplicate the held line: %v", err)
+					}
+					t.Cleanup(func() {
+						if err := syscall.Close(keptByChild); err != nil {
+							t.Errorf("close the held line: %v", err)
+						}
+					})
+				}
+				handed = append(handed, fmt.Sprintf("%d %s", nowMS, payload))
+				line, err := os.ReadFile(path)
+				if err != nil {
+					t.Errorf("read the held line: %v", err)
+				}
+				lossPath, loss = path, string(line)
+				return tc.refused
+			}
+			payload := hookPayload(t, callmeter.EventSessionEnd, map[string]any{"reason": "other", "transcript_path": main})
+			lab.feedAt(at, payload)
+			if want := []string{fmt.Sprintf("%d %s", at, payload)}; !slices.Equal(handed, want) {
+				t.Fatalf("handed over %q, want %q", handed, want)
+			}
+			held := regexp.MustCompile(fmt.Sprintf(`^\+\d+\tSessionEnd\tterminated by SIGKILL \(pid %d\)\t%s\t\t\n$`, os.Getpid(), cmSessionA))
+			if !held.MatchString(loss) {
+				t.Errorf("held line = %q, want %s", loss, held)
+			}
+			if tc.refused == nil {
+				if _, err := os.Stat(lossPath); err != nil {
+					t.Errorf("the held line of a started run: %v, want it kept until that run counts", err)
+				}
+				HandOver = nil
+				lab.env[HandedOverLossEnv] = lossPath
+				lab.env[HandedOverEnv] = strconv.Itoa(at)
+				lab.feedAt(at+5000, payload) // past callmeter.RedeliveryWindow
+				if n := lab.count("SELECT count(*) FROM requests WHERE request_id = 'msg_budget00001'"); n != 1 {
+					t.Errorf("requests of the main transcript = %d, want 1", n)
+				}
+			} else {
+				assertPluginEvent(t, lab.logs(), "warnings.jsonl", "warning", "hand-over-failed", "internal/hookentry/run.go#handOver")
+			}
+			if _, err := os.Stat(lossPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("held line left behind (stat err %v)", err)
+			}
+			if got := lab.counts(); got != tc.counts {
+				t.Errorf("counts = %s, want %s", got, tc.counts)
+			}
+			if n := lab.count("SELECT count(*) FROM events WHERE event = 'SessionEnd' AND ts = ?", at); n != 1 {
+				t.Errorf("SessionEnd events at its own time = %d, want 1", n)
+			}
+			if n := lab.count("SELECT count(*) FROM events WHERE event = 'SessionEnd'"); n != 1 {
+				t.Errorf("SessionEnd events = %d, want 1", n)
+			}
+		})
 	}
 }
 

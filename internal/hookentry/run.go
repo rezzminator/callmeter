@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
+	"strconv"
 	"sync"
 	"syscall"
 
@@ -27,6 +29,118 @@ import (
 type terminationState struct {
 	mu  sync.Mutex
 	run *outcome.Run
+	// payload, its time nowMS and its log are what handOver needs; payload is
+	// nil until it decoded, and stays nil for an event that ends nothing.
+	payload []byte
+	nowMS   int64
+	log     pluginlog.Bound
+	// stored: a write of this run committed, the event's rows with it.
+	stored bool
+	// handedOver: a stopped run started this one. loss is then the line held
+	// for it (outcome.Run.HoldLoss), removed once it is counted.
+	handedOver bool
+	loss       string
+}
+
+// HandedOverEnv marks a run a stopped run started (StartHandedOver): it holds
+// the time, in Unix ms, the event reached the stopped run.
+const HandedOverEnv = "CALLMETER_HANDED_OVER_AT"
+
+// HandedOverLossEnv names, in a run so started, the file it is given as
+// descriptor 3: the line that counts its event lost, locked while it runs.
+const HandedOverLossEnv = "CALLMETER_HANDED_OVER_LOSS"
+
+// HandOver starts the run that records payload, which reached this one at
+// nowMS, given loss, the line held at lossPath (both zero when none could be
+// written); nil hands nothing over. main sets it, but not in a run so started.
+var HandOver func(payload []byte, nowMS int64, loss *os.File, lossPath string) error
+
+// endsWork reports whether event ends a turn, a sub-agent or a chat: its run
+// reads transcripts, and Claude Code stops it when the chat closes before it is
+// through (SessionEnd after 1.5 s), so it hands over.
+func endsWork(event string) bool {
+	switch event {
+	case eventStop, callmeter.EventStopFailure, callmeter.EventSubagentStop, callmeter.EventSessionEnd:
+		return true
+	}
+	return false
+}
+
+// handOver gives the event of a run that must end before it is counted to a run
+// of its own, which counts it; false when the event ends nothing, the run is
+// counted already or none could be started. The caller holds the lock.
+func (state *terminationState) handOver() bool {
+	if HandOver == nil || state.payload == nil || state.run.Counted() {
+		return false
+	}
+	const where = "internal/hookentry/run.go#handOver"
+	// The run started counts the event; should it end without doing so (killed,
+	// out of memory, a shutdown), this line does.
+	loss, lossPath, err := state.run.HoldLoss(outcome.TerminatedReason + "SIGKILL")
+	if err != nil {
+		state.log.Failed(pluginlog.Row{Level: "warning", Event: "hand-over-unguarded", Where: where}, err, nil)
+	}
+	err = HandOver(state.payload, state.nowMS, loss, lossPath)
+	if err != nil {
+		state.log.Failed(pluginlog.Row{Level: "warning", Event: "hand-over-failed", Where: where}, err, nil)
+		state.removeLoss(state.log, lossPath)
+	}
+	if loss != nil {
+		if closeErr := loss.Close(); closeErr != nil {
+			state.log.Failed(pluginlog.Row{Level: "warning", Event: "hand-over-unguarded", Where: where}, closeErr, nil)
+		}
+	}
+	if err != nil {
+		return false
+	}
+	state.log.Record(pluginlog.Row{Level: "info", Event: "hand-over", Msg: "a run of its own records the event", Where: where,
+		Detail: pluginlog.Fields{pluginlog.FieldOp: state.run.Op(), pluginlog.FieldBytes: len(state.payload)}})
+	state.run.Kept()
+	return true
+}
+
+// removeLoss removes a held line that is no loss; one that stays is counted by
+// a later ingest, a second time.
+func (state *terminationState) removeLoss(log pluginlog.Bound, path string) {
+	if path == "" {
+		return
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Failed(pluginlog.Row{Level: "warning", Event: "hand-over-line-kept", Where: "internal/hookentry/run.go#removeLoss"}, err, nil)
+	}
+}
+
+// settleLoss removes the line held for this run once it is counted. The caller
+// holds the lock.
+func (state *terminationState) settleLoss() {
+	if state.loss != "" && state.run.Counted() {
+		state.removeLoss(state.log, state.loss)
+		state.loss = ""
+	}
+}
+
+// StartHandedOver starts `{exe} hook` on payload in a session of its own, so
+// neither Claude Code's signals nor a closing terminal's reach it, with none of
+// this run's pipes, which Claude Code would wait on.
+func StartHandedOver(exe string, payload []byte, nowMS int64, loss *os.File, lossPath string) error {
+	cmd := exec.Command(exe, "hook")
+	cmd.Env = append(os.Environ(), HandedOverEnv+"="+strconv.FormatInt(nowMS, 10), HandedOverLossEnv+"="+lossPath)
+	if loss != nil {
+		cmd.ExtraFiles = []*os.File{loss} // descriptor 3: its lock lasts as long as that run
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("hand over: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return errors.Join(fmt.Errorf("hand over: start %s: %w", exe, err), stdin.Close())
+	}
+	_, err = stdin.Write(payload)
+	if err = errors.Join(err, stdin.Close(), cmd.Process.Release()); err != nil {
+		return fmt.Errorf("hand over: %w", err)
+	}
+	return nil
 }
 
 // terminationKey carries the terminationState in the ctx runCallmeter gets;
@@ -75,6 +189,7 @@ func (state *terminationState) panicked(ctx context.Context, where string, recov
 	pluginlog.From(ctx).Failed(pluginlog.Row{Event: "hook-panic", Where: "internal/hookentry/" + where,
 		Detail: pluginlog.Fields{pluginlog.FieldOp: state.run.Op()}}, fmt.Errorf("%v", recovered), stack)
 	_ = state.run.Missed(outcome.Failed, outcome.Panic) // said by Missed
+	state.settleLoss()
 }
 
 // signalName is the conventional name of a signal callmeter handles.

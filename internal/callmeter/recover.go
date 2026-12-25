@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -116,6 +117,9 @@ type RecoverSummary struct {
 	AgentStops int
 	NoEnds     int // sessions whose latest run got end_reason EndReasonNever (MarkNoSessionEnd)
 	LostEnds   int // sessions whose latest run got end_reason EndReasonLost (MarkLostSessionEnd)
+	// CutRuns counts the runs a signal or the budget cut that lost nothing in the
+	// end: their event is stored, their transcripts read here (settleCut).
+	CutRuns int
 	// Unfillable counts the transcript faults that mark an agent turn, a Stop, a
 	// prompt with no turn end or an open call that recovery read its transcripts
 	// for and could not fill.
@@ -709,9 +713,10 @@ func (s *Store) quietCandidates(ctx context.Context, beforeMS int64, scope Recov
 // is complete or not, with its arguments.
 func quietCandidatesQuery(complete bool, beforeMS int64, scope RecoverScope) (string, []any) {
 	in, args := scope.chats("?2")
-	query := quietCandidatesSQL(in, scope.LostCalls)
-	if !complete { // no such column yet
+	query := quietCandidatesSQL(in, scope.LostCalls, orCutStored(scope))
+	if !complete { // no such columns yet
 		query = strings.Replace(query, knowable, "", 1)
+		query = strings.Replace(query, orCutStored(scope), "", 1)
 	}
 	return query, append([]any{beforeMS}, args...)
 }
@@ -795,6 +800,83 @@ func stillCandidateQuery(complete bool, beforeMS int64, session quietSession) (s
 // tokens.
 const knowable = " AND r.unknowable IS NULL"
 
+// cutRunLimitMS bounds how long after its event a hook run was stopped: a
+// SessionEnd is stopped within 2 s, and a Stop that reads longer is another's.
+const cutRunLimitMS = 10_000
+
+// cutStored is the SQL condition that the fault f says a run was cut that ends
+// a turn, a sub-agent or a chat, and that the event it was for is stored: the
+// signal or the budget stopped its transcript reads alone, which recovery
+// repeats. A line of missed.log is stamped in whole seconds, up to one before
+// its event; an event before a later prompt or start is an earlier run's.
+func cutStored(f string) string {
+	return strings.ReplaceAll(`f.outcome = '`+string(outcome.Cut)+`'
+		AND f.error NOT LIKE '%`+outcome.BeforeStoring+`%'
+		AND f.op IN ('hook.`+EventSessionEnd+`', 'hook.`+EventStop+`', 'hook.`+EventStopFailure+`', 'hook.`+EventSubagentStop+`')
+		AND EXISTS (SELECT 1 FROM events x WHERE x.session_id = f.session_id AND `+SessionEventIs("x.event", "substr(f.op, 6)")+`
+			AND COALESCE(x.agent_id, '') = COALESCE(f.agent_id, '')
+			AND x.ts BETWEEN f.ts - `+strconv.Itoa(cutRunLimitMS)+` AND f.ts + 1000
+			AND NOT EXISTS (SELECT 1 FROM events y WHERE y.session_id = f.session_id AND y.ts > x.ts AND y.ts < f.ts
+				AND COALESCE(y.agent_id, '') = '' AND +y.event IN ('UserPromptSubmit', '`+EventSessionStart+`')))`, "f.", f+".")
+}
+
+// orCutStored is quietCandidatesSQL's term of cutStored. A chat whose
+// transcript is gone has nothing to repeat the reads from.
+func orCutStored(scope RecoverScope) string {
+	in, _ := scope.chats("?2")
+	only := ""
+	if in != nil {
+		only = in("f.session_id") + " AND "
+	}
+	return `
+			OR (s.transcript_state IS NOT '` + TranscriptStateAbsent + `'
+				AND s.session_id IN (SELECT f.session_id FROM faults f WHERE ` + only + cutStored("f") + `))`
+}
+
+// settleCut turns each cut run of the quiet chat whose event is stored
+// (cutStored) into one filled in from the transcript, its fault row kept, once
+// every transcript was read in full; it reports how many.
+func (t *Tx) settleCut(ctx context.Context, sessionID string) (settled int, err error) {
+	rows, err := t.tx.QueryContext(ctx, `SELECT f.fault_id, f.ts, f.op, f.cause,
+		(SELECT MIN(c.hour) FROM run_counts c WHERE c.op = f.op AND c.outcome = f.outcome AND c.cause = f.cause AND c.hour >= f.ts - f.ts % 3600000)
+		FROM faults f WHERE f.session_id = ? AND `+cutStored("f"), sessionID)
+	if err != nil {
+		return 0, fmt.Errorf("callmeter store %s: read the cut runs of session %q: %w", t.path, sessionID, err)
+	}
+	type cutRun struct {
+		id, ts  int64
+		op      string
+		cause   outcome.Cause
+		counted sql.NullInt64 // the hour it is counted in: a run's own, its fault's or the next
+	}
+	var runs []cutRun
+	for rows.Next() {
+		var run cutRun
+		if err := rows.Scan(&run.id, &run.ts, &run.op, &run.cause, &run.counted); err != nil {
+			return 0, errors.Join(fmt.Errorf("callmeter store %s: scan a cut run of session %q: %w", t.path, sessionID, err), rows.Close())
+		}
+		runs = append(runs, run)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, fmt.Errorf("callmeter store %s: read the cut runs of session %q: %w", t.path, sessionID, err)
+	}
+	for _, run := range runs {
+		if run.counted.Valid {
+			if err := outcome.Uncount(ctx, t, run.counted.Int64, run.op, outcome.Cut, run.cause, 1, 0); err != nil {
+				return 0, fmt.Errorf("callmeter store %s: %w", t.path, err)
+			}
+		}
+		if err := outcome.Count(ctx, t, run.op, outcome.Lost, outcome.Recovered, 1, run.ts); err != nil {
+			return 0, fmt.Errorf("callmeter store %s: %w", t.path, err)
+		}
+		if _, err := t.tx.ExecContext(ctx, "UPDATE faults SET outcome = ?, cause = ? WHERE fault_id = ?",
+			outcome.Lost, outcome.Recovered, run.id); err != nil {
+			return 0, fmt.Errorf("callmeter store %s: settle the cut run %d of session %q: %w", t.path, run.id, sessionID, err)
+		}
+	}
+	return len(runs), nil
+}
+
 // chats is the SQL condition that the session id column it is given names a
 // chat of the scope, with the one argument it takes as the parameter param; nil
 // and none for every chat.
@@ -812,8 +894,8 @@ func (scope RecoverScope) chats(param string) (func(string) string, []any) {
 
 // quietCandidatesSQL is quietCandidates' query, ?1 its beforeMS, narrowed to
 // the chats in names (RecoverScope.chats), newest first when narrowed;
-// lostCalls is RecoverScope.LostCalls.
-func quietCandidatesSQL(in func(string) string, lostCalls bool) string {
+// lostCalls is RecoverScope.LostCalls, orCut orCutStored's term.
+func quietCandidatesSQL(in func(string) string, lostCalls bool, orCut string) string {
 	only := func(column string) string {
 		if in == nil {
 			return ""
@@ -839,7 +921,7 @@ func quietCandidatesSQL(in func(string) string, lostCalls bool) string {
 			OR s.session_id IN (SELECT t.session_id FROM agent_turns t WHERE ` + only("t.session_id") + agentStopUnmarked("t") + `)
 			OR ` + turnEndUnmarked("s.session_id") + `
 			OR ` + endMissing("s.session_id") + `
-			OR ` + endLost("s.session_id") + lost + `)
+			OR ` + endLost("s.session_id") + lost + orCut + `)
 		ORDER BY ` + order
 }
 
@@ -1165,9 +1247,13 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 			return err
 		}
 	}
+	settlesCut := false
 	if !complete {
 		markTurns = nil
 	} else {
+		if settlesCut, err = s.hasCut(ctx, session.id); err != nil {
+			return err
+		}
 		if unfilled, err = s.unfilledPending(ctx, session.id); err != nil {
 			return err
 		}
@@ -1182,7 +1268,7 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 		}
 	}
 	if resolvedCount == 0 && len(settled) == 0 && len(writes) == 0 && end.Event == "" && !endUnfilled && !noEnd && !lostEnd && !unfilled &&
-		len(markCalls) == 0 && len(rebuilt) == 0 && len(parents) == 0 && len(markTurns) == 0 && len(settleStops) == 0 && len(markWrites) == 0 {
+		len(markCalls) == 0 && len(rebuilt) == 0 && len(parents) == 0 && len(markTurns) == 0 && len(settleStops) == 0 && len(markWrites) == 0 && !settlesCut {
 		return nil
 	}
 	// What the transcripts settle row by row, in the order it must land: a
@@ -1260,7 +1346,7 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 	if steps, err = s.settleAhead(ctx, session, cutoff.UnixMilli(), steps, refreshModel); err != nil {
 		return err
 	}
-	rebuiltEnd, marked, lost, unfillable, agentStops := false, false, false, 0, 0
+	rebuiltEnd, marked, lost, unfillable, agentStops, cutRuns := false, false, false, 0, 0, 0
 	err = s.Batch(ctx, func(tx *Tx) error {
 		// A write first, so the reads below run under the lock: a deferred
 		// transaction that reads first fails busy at its first write whenever
@@ -1338,16 +1424,20 @@ func (s *Store) recoverSession(ctx context.Context, session quietSession, now, c
 			return err
 		}
 		unfillable += n
-		return nil
+		if settlesCut { // last: a turn end rebuilt above is stored now
+			cutRuns, err = tx.settleCut(ctx, session.id)
+		}
+		return err
 	})
 	if err != nil {
 		return err
 	}
 	if recovered == 0 && len(settled) == 0 && !rebuiltEnd && !marked && !lost && unfillable == 0 &&
-		len(rebuilt) == 0 && len(parents) == 0 && agentStops == 0 && len(markWrites) == 0 {
+		len(rebuilt) == 0 && len(parents) == 0 && agentStops == 0 && len(markWrites) == 0 && cutRuns == 0 {
 		return nil
 	}
 	summary.AgentStops += agentStops
+	summary.CutRuns += cutRuns
 	summary.Rebuilt += len(rebuilt)
 	summary.Parents += len(parents)
 	if rebuiltEnd {
@@ -1941,6 +2031,19 @@ func (t *Tx) MarkLostSessionEnd(ctx context.Context, sessionID string) (bool, er
 		return false, fmt.Errorf("callmeter store %s: count the sessions marked ended with their SessionEnd lost: %w", t.path, err)
 	}
 	return n > 0, nil
+}
+
+// hasCut reports whether the chat has a cut run a full read settles (any that
+// may be: settleCut decides under the lock, after what the read stores).
+func (s *Store) hasCut(ctx context.Context, sessionID string) (bool, error) {
+	if !s.complete {
+		return false, nil
+	}
+	var cut bool
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM faults WHERE session_id = ? AND outcome = ?)", sessionID, outcome.Cut).Scan(&cut); err != nil {
+		return false, fmt.Errorf("callmeter store %s: read whether session %q has a cut run: %w", s.path, sessionID, err)
+	}
+	return cut, nil
 }
 
 // markSessionEnd applies the end recovery read for the session: EndReasonNever

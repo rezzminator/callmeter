@@ -83,10 +83,12 @@ func (s *Store) IngestMissedHeld(ctx context.Context, path string, hold func() (
 	if path == "" {
 		return 0, errNoMissedLog
 	}
-	own, err := claimMissed(path)
+	own, err := claimMissed(path, path)
 	if err != nil {
 		return 0, err
 	}
+	// Claimed before the listing below; an error leaves that line for a later run.
+	heldErr := claimHeld(path)
 	claims, err := ingestFiles(path, ingestInfix)
 	if err != nil {
 		return 0, err
@@ -102,7 +104,7 @@ func (s *Store) IngestMissedHeld(ctx context.Context, path string, hold func() (
 	var locks []*os.File
 	// lockErr names each file that could not be read: it stays for a later
 	// run, and every other file is ingested all the same.
-	var lockErr error
+	lockErr := heldErr
 	defer func() {
 		for _, held := range locks {
 			if closeErr := held.Close(); closeErr != nil {
@@ -415,10 +417,37 @@ func (t *Tx) settleMissed(ctx context.Context, c missedCount) (written int, err 
 	return written, nil
 }
 
-// claimMissed renames path to a file nothing appends to and returns that
-// file's path; an absent path is "", not an error. An existing claim of the same pid (a crashed run's, its pid reused)
+// claimHeld claims each line held for a run that ended without counting its
+// event (outcome.HandedInfix): its lock is free. A held one is left.
+func claimHeld(path string) error {
+	files, err := ingestFiles(path, outcome.HandedInfix)
+	if err != nil {
+		return err
+	}
+	var failed error
+	for _, file := range files {
+		held, _, _, err := lockClaim(file)
+		if err != nil {
+			failed = errors.Join(failed, fmt.Errorf("callmeter missed log: %w", err))
+			continue
+		}
+		if held == nil {
+			continue
+		}
+		// Counted now it is a loss; a failed raise leaves the line for a later run.
+		if err = outcome.Raise(filepath.Dir(path)); err == nil {
+			_, err = claimMissed(path, file)
+		}
+		failed = errors.Join(failed, err, held.Close())
+	}
+	return failed
+}
+
+// claimMissed renames from, path itself or a line held beside it, to a claim of
+// path nothing appends to and returns that file's path; an absent from is "",
+// not an error. An existing claim of the same pid (a crashed run's, its pid reused)
 // is never overwritten: the new claim takes a numbered name beside it.
-func claimMissed(path string) (string, error) {
+func claimMissed(path, from string) (string, error) {
 	target := path + ingestInfix + strconv.Itoa(os.Getpid())
 	for n := 1; ; n++ {
 		_, err := os.Lstat(target)
@@ -430,11 +459,11 @@ func claimMissed(path string) (string, error) {
 		}
 		target = fmt.Sprintf("%s%s%d-%d", path, ingestInfix, os.Getpid(), n)
 	}
-	if err := os.Rename(path, target); err != nil {
+	if err := os.Rename(from, target); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", nil
 		}
-		return "", fmt.Errorf("callmeter missed log: claim %s as %s: %w", path, target, err)
+		return "", fmt.Errorf("callmeter missed log: claim %s as %s: %w", from, target, err)
 	}
 	return target, nil
 }

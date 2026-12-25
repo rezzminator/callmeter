@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/rezzminator/callmeter/internal/clock"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -774,5 +775,38 @@ func TestKeptReadingsAreStoredOnce(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(kept + "*"); len(left) != 0 {
 		t.Errorf("left behind: %v", left)
+	}
+}
+
+// TestIngestMissedCountsAHeldLineOnceItsHolderIsGone: the line held for a run
+// another started is left while that run holds its lock, and is one cut run of
+// the chat once the lock is free.
+func TestIngestMissedCountsAHeldLineOnceItsHolderIsGone(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	path := missedPath(store)
+	run := outcome.Start(ctx, "hook.Stop", outcome.IDs{Session: "sess-1"}, outcome.Files{Logs: filepath.Dir(path), Clock: clock.Real})
+	held, line, err := run.HoldLoss(outcome.TerminatedReason + "SIGKILL")
+	if err != nil {
+		t.Fatalf("HoldLoss: %v", err)
+	}
+	if n, err := store.IngestMissed(ctx, path); err != nil || n != 0 {
+		t.Fatalf("IngestMissed of a held line = %d, %v; want 0, nil", n, err)
+	}
+	if _, err := os.Stat(line); err != nil {
+		t.Fatalf("the held line is gone while held: %v", err)
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.IngestMissed(ctx, path); err != nil || n != 1 {
+		t.Fatalf("IngestMissed of a freed line = %d, %v; want 1, nil", n, err)
+	}
+	got := keys(t, store.DB(), "SELECT stage || '|' || session_id || '|' || op || '|' || outcome || '|' || cause || '|' || error FROM faults")
+	if want := fmt.Sprintf("terminated|sess-1|hook.Stop|cut|signal|Stop: terminated by SIGKILL (pid %d)", os.Getpid()); got != want {
+		t.Errorf("faults = %s\nwant %s", got, want)
+	}
+	if _, err := os.Stat(line); !os.IsNotExist(err) {
+		t.Errorf("the held line is still there (stat err %v)", err)
 	}
 }

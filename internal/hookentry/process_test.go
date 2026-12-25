@@ -295,7 +295,7 @@ func newSignalScene(t *testing.T, binary string) *signalScene {
 	return &signalScene{
 		lab: lab, binary: binary, home: home, logs: logs,
 		env: append(os.Environ(),
-			"CALLMETER_HOME="+home, "HOME="+lab.home, "CLAUDE_CONFIG_DIR="+filepath.Join(lab.home, ".claude")),
+			"CALLMETER_HOME="+home, "HOME="+lab.home, "CLAUDE_CONFIG_DIR="+filepath.Join(lab.home, ".claude"), pluginlog.EnvLevel+"=debug"),
 	}
 }
 
@@ -466,6 +466,45 @@ func (scene *signalScene) wantTerminatedLine(t *testing.T, proc *hookProcess, ev
 	}
 }
 
+// heldLines is each line held for a run a stopped run started.
+func (scene *signalScene) heldLines(t *testing.T) []string {
+	t.Helper()
+	held, err := filepath.Glob(paths.Missed(scene.logs) + outcome.HandedInfix + "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return held
+}
+
+// wantRecordedOnce waits until ends runs of event ended, the last of them the
+// one a stopped run started, and checks that together they stored the event
+// once and counted it once, as done; startBlocked's seeded line is no run of theirs.
+func (scene *signalScene) wantRecordedOnce(t *testing.T, event string, ends int) {
+	t.Helper()
+	ended := func() (n int) {
+		for _, row := range rowsOf(t, scene.logs, "debug.jsonl", "hook-end") {
+			if strings.Contains(fmt.Sprint(row["msg"]), "hook."+event+" ") {
+				n++
+			}
+		}
+		return n
+	}
+	for deadline := time.Now().Add(time.Minute); ended() < ends; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d %s runs ended within a minute, want %d; missed.log %q", ended(), event, ends, scene.missedLines(t))
+		}
+	}
+	if n := scene.lab.count("SELECT COUNT(*) FROM events WHERE event = ?1", event); n != 1 {
+		t.Errorf("events holds %d %s rows, want 1", n, event)
+	}
+	if n := scene.lab.count("SELECT COALESCE(SUM(n), 0) FROM run_counts WHERE op = ?1 AND cause <> 'binary-missing'", "hook."+event); n != 1 {
+		t.Errorf("run_counts holds %d runs of %s, want 1: %s", n, event, scene.lab.counts())
+	}
+	if n := scene.lab.count("SELECT COALESCE(SUM(n), 0) FROM run_counts WHERE op = ?1 AND outcome = 'done'", "hook."+event); n != 1 {
+		t.Errorf("%d runs of %s ended done, want 1: %s", n, event, scene.lab.counts())
+	}
+}
+
 // wantQuietExit checks the exit contract of every signalled run: exit 0 and
 // nothing on stdout.
 func wantQuietExit(t *testing.T, proc *hookProcess) {
@@ -499,8 +538,9 @@ func (scene *signalScene) holdStore(t *testing.T) (release func()) {
 
 // TestProcessSignalledHook drives the built binary under SIGTERM, SIGINT and
 // SIGHUP: a hook a signal ends before its event is accounted for leaves one
-// missed.log line, one it ends after leaves none, and every one exits 0
-// silently.
+// missed.log line, or, when it ends a turn or a chat, hands the event to a run
+// of its own, which records it once; a run so started hands nothing over. One
+// a signal ends after leaves no line, and every one exits 0 silently.
 func TestProcessSignalledHook(t *testing.T) {
 	// A run of the suite under nohup or a background shell hands its children SIGHUP or SIGINT already ignored,
 	// which the hook keeps: the signal would end nothing. Catching them here starts every child at the default.
@@ -512,22 +552,69 @@ func TestProcessSignalledHook(t *testing.T) {
 	buildCallmeter(ctx, t, patientBinary, patient)
 	binary := patientBinary
 
-	for sig, name := range map[syscall.Signal]string{
-		syscall.SIGTERM: "SIGTERM", syscall.SIGINT: "SIGINT", syscall.SIGHUP: "SIGHUP",
+	names := map[syscall.Signal]string{syscall.SIGTERM: "SIGTERM", syscall.SIGINT: "SIGINT", syscall.SIGHUP: "SIGHUP"}
+	for _, run := range []struct {
+		event string
+		sig   syscall.Signal
+	}{
+		{"SessionEnd", syscall.SIGTERM}, {"SessionEnd", syscall.SIGHUP}, {"SessionEnd", syscall.SIGINT},
+		{"Stop", syscall.SIGTERM}, {"SubagentStop", syscall.SIGTERM},
 	} {
-		t.Run("killed before recording by "+name, func(t *testing.T) {
+		t.Run(run.event+" stopped by "+names[run.sig]+" is recorded by a run of its own", func(t *testing.T) {
 			scene := newSignalScene(t, patientBinary)
-			payload := scene.payload(t, "SubagentStop")
+			release := scene.holdStore(t)
+			proc := scene.startBlocked(t, exec.Command(scene.binary, "hook"), scene.payload(t, run.event))
+			proc.signal(t, run.sig)
+			wantQuietExit(t, proc)
+			if got := scene.missedLines(t); got != "" {
+				t.Errorf("missed.log = %q, want no line: another run has the event", got)
+			}
+			held := scene.heldLines(t)
+			if len(held) != 1 {
+				t.Fatalf("held lines = %v, want one for the run started", held)
+			}
+			if file, err := os.Open(held[0]); err != nil {
+				t.Fatal(err)
+			} else {
+				if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+					t.Errorf("flock of the held line = %v, want EWOULDBLOCK: the started run holds it", err)
+				}
+				if err := file.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			release()
+			scene.wantRecordedOnce(t, run.event, 1)
+			for deadline := time.Now().Add(time.Minute); len(scene.heldLines(t)) != 0; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("held lines = %v a minute after the event was counted, want none", scene.heldLines(t))
+				}
+			}
+		})
+	}
+
+	for _, run := range []struct {
+		event, handedOver string // handedOver: the run is one a stopped run started
+		sig               syscall.Signal
+	}{
+		{"PostToolUse", "", syscall.SIGTERM}, {"PostToolUse", "", syscall.SIGINT}, {"PostToolUse", "", syscall.SIGHUP},
+		{"SessionEnd", "1790000000000", syscall.SIGTERM},
+	} {
+		name := names[run.sig]
+		t.Run(run.event+" handed over "+strconv.FormatBool(run.handedOver != "")+" killed before recording by "+name, func(t *testing.T) {
+			scene := newSignalScene(t, patientBinary)
+			scene.env = append(scene.env, HandedOverEnv+"="+run.handedOver)
+			payload := scene.payload(t, run.event)
 			session, _ := payloadField(t, payload, "session_id").(string)
 			if session == "" {
-				t.Fatal("the SubagentStop payload carries no session_id")
+				t.Fatalf("the %s payload carries no session_id", run.event)
 			}
 			release := scene.holdStore(t)
 			proc := scene.startBlocked(t, exec.Command(scene.binary, "hook"), payload)
-			proc.signal(t, sig)
+			proc.signal(t, run.sig)
 			wantQuietExit(t, proc)
 			release()
-			scene.wantTerminatedLine(t, proc, "SubagentStop", name, session)
+			scene.wantTerminatedLine(t, proc, run.event, name, session)
 			if n := scene.lab.count("SELECT COUNT(*) FROM events"); n != 0 {
 				t.Errorf("events holds %d rows, want none for the killed run", n)
 			}
@@ -624,6 +711,38 @@ func (lab *callmeterLab) feedWithState(state *terminationState, payload string) 
 	var stderr bytes.Buffer
 	return runCallmeter(withTerminationState(lab.logged(&stderr), state), strings.NewReader(payload),
 		lab.files(), lab.clock, callmeterSeat{dir: lab.seatDir, configDir: &shared}, mapEnv(lab.env))
+}
+
+// TestTerminationNotHandedOverSaysWhetherItStored: a turn's or chat's end a
+// signal stops with no run to hand it to says so in its line when none of its
+// rows were written, since recovery settles only a line that does not.
+func TestTerminationNotHandedOverSaysWhetherItStored(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stored bool
+		reason string
+	}{
+		"nothing written": {false, "terminated by SIGTERM before storing"},
+		"rows written":    {true, "terminated by SIGTERM"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab := newSignalScene(t, "").lab
+			lab.logDir = lab.logs()
+			state := lab.state(io.Discard)
+			state.run.Name("hook.SubagentStop", outcome.IDs{Session: "sess-1"}, pluginlog.Bound{})
+			state.payload, state.stored = []byte("{}"), tc.stored
+			if code := await(t, lab.terminate(state, syscall.SIGTERM, io.Discard)); code != 0 {
+				t.Errorf("handler exit code = %d, want 0", code)
+			}
+			line, err := os.ReadFile(paths.Missed(lab.logs()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := fmt.Sprintf("\tSubagentStop\t%s (pid %d)\tsess-1\t\t\n", tc.reason, os.Getpid())
+			if _, got, _ := strings.Cut(string(line), "\t"); "\t"+got != want {
+				t.Errorf("missed.log = %q, want one line ending %q", line, want)
+			}
+		})
+	}
 }
 
 // TestTerminationAfterRecordingWritesNoLine: a signal after the run's first
@@ -904,12 +1023,11 @@ func (scene *signalScene) holdStoreExclusive(t *testing.T) (release func()) {
 	}
 }
 
-// TestProcessStoreBusySessionEndLeavesAMissedLine drives the built binary's
-// SessionEnd against a store that stays locked: the hook gives up inside its
-// event's timeout with one missed.log line carrying the event and session, exit
-// 0 and a silent stdout, and report-time recovery then marks that session's end
-// `lost`.
-func TestProcessStoreBusySessionEndLeavesAMissedLine(t *testing.T) {
+// TestProcessStoreBusySessionEndIsRecordedOnceTheStoreIsFree drives the built
+// binary's SessionEnd against a store that stays locked: the hook gives up
+// inside its event's timeout, exit 0 and a silent stdout, and the run it hands
+// the event to records it when the store is free.
+func TestProcessStoreBusySessionEndIsRecordedOnceTheStoreIsFree(t *testing.T) {
 	ctx := t.Context()
 	binary := filepath.Join(t.TempDir(), "callmeter")
 	buildCallmeter(ctx, t, binary)
@@ -939,25 +1057,19 @@ func TestProcessStoreBusySessionEndLeavesAMissedLine(t *testing.T) {
 			// (storeWait, held inside the hook's timeout by its own test).
 			proc := scene.start(t, end)
 			wantQuietExit(t, proc)
-			want := regexp.MustCompile(`^\+\d+\tSessionEnd\t` + regexp.QuoteMeta(fmt.Sprintf("terminated by store busy (pid %d)", proc.cmd.Process.Pid)) + `\t` + regexp.QuoteMeta(session) + `\t\t\n$`)
-			if got := scene.missedLines(t); !want.MatchString(got) {
-				t.Errorf("missed.log = %q, want one line matching %s", got, want)
+			if got := scene.missedLines(t); got != "" {
+				t.Errorf("missed.log = %q, want no line: another run has the event", got)
+			}
+			if rows := rowsOf(t, scene.logs, "errors.jsonl", "store-busy-gave-up"); len(rows) != 0 {
+				t.Errorf("store-busy-gave-up rows = %v, want none: nothing is lost", rows)
 			}
 
 			release()
 			released = true
-			if n := scene.lab.count("SELECT COUNT(*) FROM events WHERE event = ?1", callmeter.EventSessionEnd); n != 0 {
-				t.Errorf("events holds %d SessionEnd rows, want none for the run that gave up", n)
-			}
-			store := scene.lab.db()
-			if _, err := store.IngestMissed(ctx, paths.Missed(scene.logs)); err != nil {
-				t.Fatalf("ingest missed.log: %v", err)
-			}
-			if _, err := store.RecoverQuiet(ctx, time.Now().Add(time.Hour), 0); err != nil {
-				t.Fatalf("recover quiet sessions: %v", err)
-			}
-			if got := scene.lab.row("SELECT end_reason FROM sessions WHERE session_id = ?1", session)["end_reason"]; got != callmeter.EndReasonLost {
-				t.Errorf("sessions.end_reason = %q, want %q", got, callmeter.EndReasonLost)
+			scene.wantRecordedOnce(t, callmeter.EventSessionEnd, 2) // the run that gave up ended too
+			reason := payloadField(t, end, "reason")
+			if got := scene.lab.row("SELECT end_reason FROM sessions WHERE session_id = ?1", session)["end_reason"]; got != reason {
+				t.Errorf("sessions.end_reason = %q, want the payload's %q", got, reason)
 			}
 		})
 	}
@@ -974,7 +1086,7 @@ func TestProcessStoreBusyGiveUpIsAnError(t *testing.T) {
 	for _, queued := range []bool{true, false} {
 		t.Run(fmt.Sprintf("queued=%t", queued), func(t *testing.T) {
 			scene := newSignalScene(t, binary)
-			start, end := scene.payload(t, "SessionStart"), scene.payload(t, "SessionEnd")
+			start := scene.payload(t, "SessionStart")
 			wantQuietExit(t, scene.start(t, start))
 			unwritten := 0
 			if !queued {
@@ -985,7 +1097,7 @@ func TestProcessStoreBusyGiveUpIsAnError(t *testing.T) {
 			}
 			release := scene.holdStoreExclusive(t)
 			defer release()
-			wantQuietExit(t, scene.start(t, end))
+			wantQuietExit(t, scene.start(t, start))
 			for event, want := range map[string]int{"store-busy-gave-up": 1, "append-missed": unwritten} {
 				if rows := rowsOf(t, scene.logs, "errors.jsonl", event); len(rows) != want {
 					t.Errorf("%s rows = %v, want %d", event, rows, want)

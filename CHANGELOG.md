@@ -10,6 +10,8 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ### Fixed
 
+- Closing a chat no longer loses the recording of its end. Claude Code stops the `SessionEnd` hook after 1.5 s, and in a long chat callmeter was still reading transcripts then and counted the run as lost, though the end itself was stored. A `Stop`, `StopFailure`, `SubagentStop` or `SessionEnd` stopped by a signal or by a busy store, and a `SessionEnd` stopped by its own time budget, now goes on in a process of its own; should that process die before it recorded the event, the next run counts the loss.
+- `doctor`'s `lost-events` and the first line of every report no longer count what a transcript filled in. A report or `callmeter backfill` also settles the ends already counted as lost, once the chat has been quiet for an hour, its event is stored and its transcripts can be read; each stays listed in `callmeter report recording`.
 - A file tool call whose input the model sent wrongly (a Read `offset` that holds no number) is logged as `info` `tool-input-mistyped`, not as an error, so `doctor` no longer warns of it. The call is recorded as before; what only the input would have said stays empty.
 
 ## [0.9.0] — 2026-12-24

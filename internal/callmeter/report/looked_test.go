@@ -101,6 +101,17 @@ func TestComparedSaysHowOldTheLastComparisonIs(t *testing.T) {
 // TestRecordingLossNamesTheCauseCountLossesDoes: the view recording_loss and
 // the reports label a loss from before runs were counted alike.
 func TestRecordingLossNamesTheCauseCountLossesDoes(t *testing.T) {
+	t.Run("a loss filled in from the transcript is none", func(t *testing.T) {
+		store := openStore(t)
+		exec(t, store, `INSERT INTO run_counts VALUES (?1, 'hook.Stop', 'lost', 'recovered', 3, 0, 0, 0, ?1, ?1)`, ms(time.Hour))
+		if losses, err := CountLosses(context.Background(), store, 0); err != nil || losses.Lost != 0 || len(losses.causes) != 0 {
+			t.Errorf("CountLosses = %+v, %v; want nothing lost", losses, err)
+		}
+		var got string
+		if err := store.DB().QueryRow("SELECT lost || ' ' || COALESCE(cause, '-') FROM recording_loss").Scan(&got); err != nil || got != "3 -" {
+			t.Errorf("recording_loss lost and cause = %q, %v; want 3 -", got, err)
+		}
+	})
 	for _, tc := range []struct{ stage, fault, want string }{
 		{"binary", "Stop: binary missing", "binary-missing"},
 		{"binary", "Stop: terminated by store busy", "binary-missing"},
