@@ -41,7 +41,7 @@ Decisions live in this file. A change lands here first, then in the code. How it
 
 ## The plugin
 
-The repository is its own marketplace: `.claude-plugin/marketplace.json` lists the plugin `callmeter` at `./plugins/callmeter`, installed as `callmeter@professor`. Professor's marketplace also lists it, as a `git-subdir` of this repository at `plugins/callmeter`, ref `main`. Only what installs lives under `plugins/callmeter/`:
+The repository is its own marketplace: `.claude-plugin/marketplace.json` lists the plugin `callmeter` at `./plugins/callmeter`, installed from it as `callmeter@callmeter`. Professor's marketplace, the one the README names, also lists it, as a `git-subdir` of this repository at `plugins/callmeter`, ref `main`. Only what installs lives under `plugins/callmeter/`:
 
 | Path | Holds |
 | --- | --- |

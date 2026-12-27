@@ -9,11 +9,11 @@
 [![CI](https://github.com/rezzminator/callmeter/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/rezzminator/callmeter/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/version-0.9.0-blue)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
-[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey)](#-quick-start)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey)](#install)
 [![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-D97757)](https://docs.claude.com/en/docs/claude-code/plugins)
 [![Built with Professor](https://img.shields.io/badge/built%20with-Professor-8A2BE2)](https://github.com/rezzminator/professor)
 
-[Quick start](#-quick-start) · [Reports](#-reports-token-usage-context-growth-files-and-commands) · [Privacy](#-privacy) · [Design](./docs/design.md) · [Changelog](./CHANGELOG.md)
+[Install](#install) · [Reports](#-reports-token-usage-context-growth-files-and-commands) · [Privacy](#-privacy) · [Design](./docs/design.md) · [Changelog](./CHANGELOG.md)
 
 </div>
 
@@ -48,23 +48,26 @@ A long-running agent rarely runs out of ideas. It runs out of context: one `go t
 - **See what actually reached the model.** Bytes delivered per file and per command shape, Bash reads included: a `cat`, `sed -n` or `grep` of a file counts as a read of that file.
 - **Find the waste worth fixing.** Files read again by the same agent, outputs just under Claude Code's 30,000-character Bash output limit, and call sequences that recur across agents, ranked by what they cost.
 - **Every sub-agent and every turn.** Token split, cache writes by TTL and cache hit rate per model and agent type; an agent woken again by `SendMessage` shows each of its turns.
-- **Private by construction.** One SQLite file on your machine, and callmeter sends nothing anywhere. Prompts, messages and file contents are never stored, only their byte counts.
+- **Private by construction.** One SQLite file on your machine, and none of your data leaves it: the one thing sent is the anonymous [install count](#-install-count). Prompts, messages and file contents are never stored, only their byte counts.
 - **Gaps are counted, never hidden.** A hook that could not record becomes a fault with its cause, and every run ends in one counted outcome, so a loss is never just a smaller number. callmeter never changes what the model sees: no hook output, no added context, no blocked call.
 
-## 🚀 Quick start
+## Install
 
 ```sh
-claude plugin marketplace add rezzminator/professor
-claude plugin install callmeter@professor
+claude plugin install callmeter --marketplace rezzminator/professor
 ```
 
-Start a new Claude Code session: a session already running records nothing until it starts again. Its first start downloads the binary for your platform and checks it against the `SHA256SUMS` pinned in the plugin. Work as usual, then ask:
+Or inside Claude Code: `/plugin install callmeter --marketplace rezzminator/professor`. Then start a new chat, or type `/reload-plugins`. It keeps itself up to date.
+
+- Needs Claude Code 2.1.292 or later, macOS or Linux on amd64 or arm64, and `curl`.
+- Update by hand: `claude plugin update callmeter@professor`. Remove: `claude plugin uninstall callmeter@professor`.
+- Sends one anonymous install count a day, no prompts or paths; `DO_NOT_TRACK=1` in the environment turns it off ([what it sends](#-install-count)).
+
+Its first run downloads the binary for your platform and checks it against the `SHA256SUMS` pinned in the plugin. Work as usual, then ask:
 
 ```text
 /callmeter:report files
 ```
-
-Optional: to send no anonymous install count, set `CALLMETER_INSTALL_PING_OFFLINE=1` (or `DO_NOT_TRACK=1`) in the environment Claude Code starts with: your shell profile, or the `env` block of `~/.claude/settings.json`. See [Install count](#-install-count).
 
 <details>
 <summary>Requirements</summary>
@@ -296,6 +299,17 @@ No. The wrapper is POSIX sh, and binaries are released for macOS and Linux on am
 The hook still exits 0 and the call goes on untouched. If the wrapper could not find or download the binary, it raises `missed.count` and appends one line to `missed.log` in the plugin log directory; the next run turns it into a `binary` fault, and `/callmeter:report faults` shows it. If the hook binary is stopped by SIGTERM, SIGINT or SIGHUP before it recorded the event, it appends its own line there, which becomes a `terminated` fault beside the `binary` ones. Each missed reason is `{reason} (pid N)`, naming the wrapper's or binary's own pid, and the line names the session, sub-agent and call. A line a full disk refused is still counted, as a loss without a name. Distinct writers' same-second lines remain distinct faults, while replaying identical bytes adds none. A failure inside the binary is a fault of its own stage. Gaps are counted, never hidden.
 
 </details>
+
+## For agents
+
+- Install: `claude plugin install callmeter --marketplace rezzminator/professor`. It ends with `✔ Successfully installed plugin: callmeter@professor (scope: user)`. Every option is optional.
+- Version: `claude --version` must print 2.1.292 or later; `claude update` fixes an older one.
+- Runs: the `callmeter` binary on every hook event, never one that holds a call back. The first chat start downloads it from the GitHub release and checks it against the plugin's `SHA256SUMS`.
+- Writes: `~/.local/state/callmeter/` (the store `callmeter.db`, the binary, logs, the install id). Once, in `~/.claude/settings.json`, it turns on Claude Code's auto-update for the marketplace it came from (with `FORCE_AUTOUPDATE_PLUGINS=1` when Claude Code's own updater is off; switch it off in `/plugin` → Marketplaces).
+- Sends: one anonymous install count a day at most to `install-ping.rezzminator.workers.dev`: a random id, the version, the OS and architecture ([Install count](#-install-count)). `DO_NOT_TRACK=1` in the environment turns it off.
+- Check: `claude plugin list` shows `callmeter@professor` with `Status: ✔ enabled`; `/callmeter:report sessions` in a chat lists the chat.
+- Remove: `claude plugin uninstall callmeter@professor`. `~/.local/state/callmeter/`, your records included, stays until you delete it.
+- `Cannot add marketplace "professor"` or `Marketplace "professor" is already added from a different source`: another repository was added under that name. `claude plugin marketplace remove professor` removes it, its plugins and their saved options; then run the install command again for each plugin.
 
 ## 💬 Help
 

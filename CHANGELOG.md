@@ -6,7 +6,12 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ### Added
 
+- The README has a section for agents, and `llms.txt` points at it: the command, the minimum version, what the plugin runs, writes and sends, how to check it and how to remove it.
 - `coverage_skip_folders` in `config.json` (or `CALLMETER_COVERAGE_SKIP_FOLDERS`): `doctor`'s `coverage` check does not warn of a chat run in one of these folders or under it, and says how many it skipped. Default none.
+
+### Changed
+
+- One command installs the plugin: `claude plugin install callmeter --marketplace rezzminator/professor`. This repository's own marketplace is now named `callmeter` (was `professor`), so it no longer blocks the `professor` one, or the other way round. An install made from this repository's address keeps updating. A machine that added this repository as `professor` earlier is still refused when it adds the family: `claude plugin marketplace remove professor` clears it, removing those plugins and their saved options, then install again.
 
 ### Fixed
 

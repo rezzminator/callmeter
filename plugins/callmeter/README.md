@@ -2,6 +2,18 @@
 
 **Claude Code plugin for tracking token usage and context growth — every tool call and sub-agent in local SQLite**
 
+## Install
+
+```sh
+claude plugin install callmeter --marketplace rezzminator/professor
+```
+
+Or inside Claude Code: `/plugin install callmeter --marketplace rezzminator/professor`. Then start a new chat, or type `/reload-plugins`. It keeps itself up to date.
+
+- Needs Claude Code 2.1.292 or later, macOS or Linux on amd64 or arm64, and `curl`.
+- Update by hand: `claude plugin update callmeter@professor`. Remove: `claude plugin uninstall callmeter@professor`.
+- Sends one anonymous install count a day, no prompts or paths; `DO_NOT_TRACK=1` in the environment turns it off ([what it sends](https://github.com/rezzminator/callmeter#-install-count)).
+
 ## What it records
 
 Each tool call with its sanitized input, duration, failure, the bytes it produced and the bytes the model received, and the file it touched; each model request with its model and token split; each sub-agent and every one of its turns; each `Stop`; each session's start, end, model and seat; every lifecycle event (prompts by size only, compactions, instructions loaded, stop failures, permission requests, tasks); and every event it failed to record. No prompt text, message text or file content is stored, only byte counts.
