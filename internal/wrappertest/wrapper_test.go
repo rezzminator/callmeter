@@ -32,14 +32,15 @@ const version = "0.1.0"
 // its stdin. FAKE_EXIT sets its exit status. FAKE_DIR names a directory where
 // it records its pid (`pid`); with FAKE_GATE it also marks `started`, waits
 // that many seconds and marks `finished`, or marks `term` and exits 0 when it
-// receives SIGTERM first.
+// receives SIGTERM first. The wait also ends when the gate's folder or the test
+// run (FAKE_RUNNER, its pid) is gone: nothing could open the gate any more.
 const fakeBinary = `#!/bin/sh
 in=$(cat)
 if [ -n "$FAKE_DIR" ]; then
   printf '%s' "$$" > "$FAKE_DIR/pid"
 fi
 if [ -n "$FAKE_GATE" ]; then
-  (while [ ! -e "$FAKE_GATE" ]; do sleep 0.01; done) &
+  (while [ ! -e "$FAKE_GATE" ] && [ -d "${FAKE_GATE%/*}" ] && kill -0 "$FAKE_RUNNER" 2>/dev/null; do sleep 0.01; done) &
   sleeper=$!
   trap 'kill "$sleeper" 2>/dev/null; printf term > "$FAKE_DIR/term"; exit 0' TERM
   : > "$FAKE_DIR/started"
@@ -277,6 +278,7 @@ func (r *rig) start(shell, stdin string, extraEnv []string, args ...string) *pro
 		"CALLMETER_HOME=" + r.home,
 		"CALLMETER_RELEASE_BASE=" + r.base,
 		"CALLMETER_SELF_CHECK=off",
+		"FAKE_RUNNER=" + strconv.Itoa(os.Getpid()),
 	}, extraEnv...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
@@ -377,11 +379,13 @@ func (r *rig) freezeDate() {
 }
 
 // holdSleep turns the wrapper's one-second lock wait into a wait for the file
-// wake: each waiting run leaves a file in the returned directory, then blocks.
+// wake: each waiting run leaves a file in the returned directory, then blocks
+// until wake appears, or that directory or the test run is gone.
 func (r *rig) holdSleep(wake string) string {
 	r.t.Helper()
 	waiting := r.t.TempDir()
-	r.shim("sleep", fmt.Sprintf(": >'%s'/$PPID\nwhile [ ! -e '%s' ]; do /bin/sleep 0.01; done\n", waiting, wake))
+	r.shim("sleep", fmt.Sprintf(": >'%s'/$PPID\nwhile [ ! -e '%s' ] && [ -d '%s' ] && kill -0 %d 2>/dev/null; do /bin/sleep 0.01; done\n",
+		waiting, wake, waiting, os.Getpid()))
 	return waiting
 }
 

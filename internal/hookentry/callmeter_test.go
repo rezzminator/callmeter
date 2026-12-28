@@ -672,10 +672,10 @@ func TestCallmeterPayloadGapsKeepTheRest(t *testing.T) {
 			name: "mistyped Read limit",
 			payload: func(t *testing.T, lab *callmeterLab) string {
 				lab.write(filepath.Join(lab.root, "short.txt"), []byte("a\nb\nc\n"))
-				return toolPayload(t, "PostToolUse", "toolu_badlimit", "Read", map[string]any{"file_path": filepath.Join(lab.root, "short.txt"), "limit": "ten"}, map[string]any{"cwd": lab.root})
+				return toolPayload(t, "PostToolUse", "toolu_badlimit", "Read", map[string]any{"file_path": "short.txt", "limit": "ten"}, map[string]any{"cwd": lab.root})
 			},
 			calls:  map[string]map[string]any{"toolu_badlimit": {"tool": "Read", "file_bytes": 6}},
-			faults: "[payload toolu_badlimit decode Read input (113 bytes): limit: a string that holds no number]",
+			faults: "[payload toolu_badlimit decode Read input (39 bytes): limit: a string that holds no number]",
 			logged: "info.jsonl=1 errors.jsonl=0",
 		},
 		{
