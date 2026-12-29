@@ -165,7 +165,8 @@ func (l Losses) CountedNote() string {
 	return ""
 }
 
-// CountLosses counts the hook runs lost since since (Unix ms, 0 for all time).
+// CountLosses counts the hook runs lost since since (Unix ms, 0 for all time);
+// one filled in from a transcript (`lost`) is no loss any more.
 // Counted by the hour: the hour the window opens in counts whole. A loss from
 // before runs were counted is its fault row, which names no op.
 func CountLosses(ctx context.Context, store *callmeter.Store, since int64) (Losses, error) {
@@ -179,7 +180,7 @@ func CountLosses(ctx context.Context, store *callmeter.Store, since int64) (Loss
 		l.CountedSince = first.Int64
 	}
 	err := query(ctx, store, "losses in the window", `SELECT cause, SUM(n), MIN(at) FROM (
-			SELECT cause, n, first_ts AS at FROM run_counts WHERE op LIKE 'hook.%' AND outcome IN ('failed', 'cut', 'lost') AND last_ts >= ?1
+			SELECT cause, n, first_ts AS at FROM run_counts WHERE op LIKE 'hook.%' AND outcome IN ('failed', 'cut') AND last_ts >= ?1
 			UNION ALL SELECT `+callmeter.LossCause+`, 1, ts `+lossesWithoutOp+` AND ts >= ?1)
 		GROUP BY cause ORDER BY SUM(n) DESC, cause`, []any{since}, func(r rowSource) error {
 		var cause string

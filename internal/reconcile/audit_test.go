@@ -185,6 +185,7 @@ func TestMatchingFixtureIsClean(t *testing.T) {
 	}{
 		{name: "the fixture as written"},
 		{name: "a queued prompt recorded when it was typed", setup: func(t *testing.T, f *fixture) { queuedSetup(22, "", early(21.5, 0))(t, *f) }},
+		{name: "a turn line written twice", setup: func(t *testing.T, f *fixture) { turnsSetup(turnMark{21, 900, 6}, turnMark{21, 900, 6})(t, *f) }},
 		// A projects dir is a literal path: glob syntax in its name is neither a
 		// bad pattern nor a pattern matching some other name.
 		{name: "projects dir whose name is a bad glob pattern", setup: func(t *testing.T, f *fixture) { moveProjects(t, f, "pro[j") }},

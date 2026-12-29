@@ -7,8 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
+
+	"github.com/rezzminator/callmeter/internal/testjail"
 )
 
 const version = "9.9.9"
@@ -59,12 +60,7 @@ func tree(t *testing.T, committed, changelogHeading string) string {
 		if strings.HasSuffix(rel, ".sh") {
 			mode = 0o755
 		}
-		// No fork while the file is open for writing: a child would hold it, and
-		// executing the stub would fail with "text file busy".
-		syscall.ForkLock.RLock()
-		err := os.WriteFile(p, []byte(body), mode)
-		syscall.ForkLock.RUnlock()
-		if err != nil {
+		if err := testjail.WriteExecutable(p, []byte(body), mode); err != nil {
 			t.Fatal(err)
 		}
 	}

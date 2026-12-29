@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/rezzminator/callmeter/internal/pluginlog"
@@ -41,10 +42,51 @@ func appendLine(logs, op, reason string, ids IDs, now time.Time) error {
 	if err := os.MkdirAll(logs, 0o700); err != nil {
 		return errors.Join(raiseErr, fmt.Errorf("create %s: %w", logs, err))
 	}
-	event := strings.TrimPrefix(op, "hook.")
-	line := fmt.Sprintf("%s%d\t%s\t%s (pid %d)\t%s\t%s\t%s\n", mark, now.Unix(), event, reason, os.Getpid(),
+	return errors.Join(raiseErr, pluginlog.AppendLine(MissedPath(logs), formatLine(mark, op, reason, ids, now)))
+}
+
+// formatLine is one missed.log line of this process.
+func formatLine(mark, op, reason string, ids IDs, now time.Time) []byte {
+	return fmt.Appendf(nil, "%s%d\t%s\t%s (pid %d)\t%s\t%s\t%s\n", mark, now.Unix(), strings.TrimPrefix(op, "hook."), reason, os.Getpid(),
 		idField(ids.Session), idField(ids.Agent), idField(ids.Call))
-	return errors.Join(raiseErr, pluginlog.AppendLine(MissedPath(logs), []byte(line)))
+}
+
+// Raise counts in missed.count the loss of a held line about to be read.
+func Raise(logs string) error { return raise(logs) }
+
+// HandedInfix names a held line: {missed.log}.handed-{pid}-{unix ns}.
+const HandedInfix = ".handed-"
+
+// holdLine writes the line of a loss that has not happened yet, for a run about
+// to start another: a file of its own beside missed.log, under an exclusive
+// flock the returned file holds. The run given that file removes it once it
+// counted the event; one that ends without doing so frees the lock, and the
+// next ingest reads the line (callmeter.IngestMissed). The line is marked as
+// every line of this binary is; missed.count is raised for it only then
+// (Raise), since until then nothing is lost.
+func holdLine(logs, op, reason string, ids IDs, now time.Time) (held *os.File, path string, err error) {
+	if logs == "" {
+		return nil, "", errors.New("no held line: no plugin log directory (PLUGIN_LOG_DIR or HOME)")
+	}
+	if err := os.MkdirAll(logs, 0o700); err != nil {
+		return nil, "", fmt.Errorf("create %s: %w", logs, err)
+	}
+	held, err = os.CreateTemp(logs, "handing-*") // no name an ingest reads until it is locked and whole
+	if err != nil {
+		return nil, "", fmt.Errorf("create a held line in %s: %w", logs, err)
+	}
+	path = fmt.Sprintf("%s%s%d-%d", MissedPath(logs), HandedInfix, os.Getpid(), now.UnixNano())
+	err = syscall.Flock(int(held.Fd()), syscall.LOCK_EX)
+	if err == nil {
+		_, err = held.Write(formatLine(raisedMark, op, reason, ids, now))
+	}
+	if err == nil {
+		err = os.Rename(held.Name(), path)
+	}
+	if err != nil {
+		return nil, "", errors.Join(fmt.Errorf("hold a line as %s: %w", path, err), held.Close(), os.Remove(held.Name()))
+	}
+	return held, path, nil
 }
 
 // idField is an id as a line carries it: empty when it is none.

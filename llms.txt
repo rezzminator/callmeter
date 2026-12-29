@@ -1,0 +1,7 @@
+# callmeter
+
+> A Claude Code plugin that records every tool call, model request and sub-agent in a local SQLite store and reports token use and context growth.
+
+- [For agents](README.md#for-agents): the install command, the oldest Claude Code it runs on, what it runs, writes and sends, how to check it loaded, how to remove it
+- [README](README.md): everything it does, and every option
+- [Changelog](CHANGELOG.md)

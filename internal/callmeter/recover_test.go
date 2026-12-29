@@ -1,6 +1,7 @@
 package callmeter
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -1753,6 +1754,102 @@ func unfilledStopText(promptID, eventID string) string {
 	return fmt.Sprintf("prompt %s Stop %s: %s", promptID, eventID, UnfilledStopReply)
 }
 
+// TestRecoverQuietSettlesACutRunWhoseEventIsStored: a hook that ended a turn or
+// a chat, stored its event and was stopped in its transcript reads lost nothing
+// once a quiet chat's transcripts were read in full: its loss becomes one
+// filled in from the transcript, its fault row kept. Any other cut run stays a
+// loss.
+func TestRecoverQuietSettlesACutRunWhoseEventIsStored(t *testing.T) {
+	ctx := context.Background()
+	const end = EventSessionEnd // newUnfilledStore's own, 2 h ago
+	type cut struct {
+		event, agent string
+		after        time.Duration // after that SessionEnd
+		cause        outcome.Cause
+	}
+	for name, tc := range map[string]struct {
+		cut     cut
+		events  []Event // TS is ms after that SessionEnd
+		age     time.Duration
+		badLine bool
+		reason  string
+		settled bool
+	}{
+		"a SessionEnd stopped by a signal":           {cut: cut{end, "", time.Second, outcome.Signal}, settled: true},
+		"a SessionEnd that spent its budget":         {cut: cut{end, "", 0, outcome.BudgetSpent}, settled: true},
+		"its line stamped in the event's own second": {cut: cut{end, "", -time.Second, outcome.Signal}, settled: true},
+		"a line older than the event":                {cut: cut{end, "", -1001 * time.Millisecond, outcome.Signal}},
+		"the longest a run is given after its event": {cut: cut{end, "", 10 * time.Second, outcome.Signal}, settled: true},
+		"a line too late to be that event's":         {cut: cut{end, "", 10001 * time.Millisecond, outcome.Signal}},
+		"a later chat run's end":                     {cut: cut{end, "", 3 * time.Second, outcome.Signal}, events: []Event{{Event: EventSessionStart, TS: 1000}}},
+		"a Stop stopped by a signal":                 {cut: cut{EventStop, "", 2 * time.Second, outcome.Signal}, events: []Event{{Event: EventStop, TS: 1000}}, settled: true},
+		"a later turn's Stop":                        {cut: cut{EventStop, "", 3 * time.Second, outcome.Signal}, events: []Event{{Event: EventStop, TS: 1000}, {Event: "UserPromptSubmit", TS: 2000}}},
+		"a line saying nothing was stored": {cut: cut{EventStop, "", 2 * time.Second, outcome.Signal}, events: []Event{{Event: EventStop, TS: 1000}},
+			reason: outcome.TerminatedReason + "SIGTERM" + outcome.BeforeStoring + " (pid 7)"},
+		"a Stop never stored":                      {cut: cut{EventStop, "", time.Second, outcome.Signal}},
+		"a sub-agent's stop":                       {cut: cut{EventSubagentStop, "a1", 2 * time.Second, outcome.Signal}, events: []Event{{Event: EventSubagentStop, AgentID: Ptr("a1"), TS: 1000}}, settled: true},
+		"another sub-agent's stop":                 {cut: cut{EventSubagentStop, "a2", 2 * time.Second, outcome.Signal}, events: []Event{{Event: EventSubagentStop, AgentID: Ptr("a1"), TS: 1000}}},
+		"a hook that ends nothing":                 {cut: cut{"PreCompact", "", 2 * time.Second, outcome.Signal}, events: []Event{{Event: "PreCompact", TS: 1000}}},
+		"a transcript that cannot be read in full": {cut: cut{end, "", time.Second, outcome.Signal}, badLine: true},
+		"a chat still writing its transcript":      {cut: cut{end, "", time.Second, outcome.Signal}, age: time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := time.Now().Add(-2 * time.Hour)
+			lines := []string{endTurnLine("msg_end", 9, start)}
+			if tc.badLine {
+				lines = append(lines, `{"type":"assistant","message":`)
+			}
+			if tc.age == 0 {
+				tc.age = 2 * time.Hour
+			}
+			var fault Fault
+			q := newUnfilledStore(t, tc.age, start.Add(-time.Minute), lines, nil, func(tx *Tx) error { return nil })
+			var ended int64
+			if err := q.store.DB().QueryRow("SELECT ts FROM events WHERE event_id = 'end'").Scan(&ended); err != nil {
+				t.Fatal(err)
+			}
+			if err := q.store.Batch(ctx, func(tx *Tx) error {
+				for i, e := range tc.events {
+					e.EventID, e.SessionID, e.TS = fmt.Sprintf("e%d", i), Ptr("sess-1"), ended+e.TS
+					if e.Event == "UserPromptSubmit" {
+						e.PromptID = Ptr("prompt-2")
+					}
+					if _, err := tx.InsertEvent(ctx, e); err != nil {
+						return err
+					}
+				}
+				fault = Fault{TS: ended + tc.cut.after.Milliseconds(), SessionID: "sess-1", AgentID: tc.cut.agent, Stage: StageTerminated,
+					Error: tc.cut.event + ": " + cmp.Or(tc.reason, "the reason"), Op: "hook." + tc.cut.event, Outcome: outcome.Cut, Cause: tc.cut.cause}
+				_, err := tx.addMissedLine(ctx, missedLine{fault: fault})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := q.store.RecoverQuiet(ctx, q.now, QuietAfter); err != nil {
+				t.Fatalf("RecoverQuiet: %v", err)
+			}
+			verdict := fmt.Sprintf("cut %s", tc.cut.cause)
+			if tc.settled {
+				verdict = "lost recovered"
+			}
+			op := "hook." + tc.cut.event
+			got := keys(t, q.store.DB(), "SELECT outcome || ' ' || cause || ' ' || n || ' ' || first_ts FROM run_counts WHERE op = '"+op+"'")
+			if want := fmt.Sprintf("%s 1 %d", verdict, fault.TS); got != want {
+				t.Errorf("run_counts of %s = %q, want %q", op, got, want)
+			}
+			got = keys(t, q.store.DB(), "SELECT outcome || ' ' || cause || ' ' || ts || ' ' || stage || ' ' || error FROM faults WHERE op = '"+op+"'")
+			if want := fmt.Sprintf("%s %d %s %s", verdict, fault.TS, StageTerminated, fault.Error); got != want {
+				t.Errorf("faults of %s = %q, want %q", op, got, want)
+			}
+			if tc.settled {
+				if left := q.candidates(t); len(left) != 0 {
+					t.Errorf("candidates after the settle = %+v, want none", left)
+				}
+			}
+		})
+	}
+}
+
 // newUnfilledStore is a quiet session whose only open row is what seed adds: its
 // SessionEnd is stored (so endMissing is false) and no call, pending request or
 // prompt is left, so a candidate is one by seed's rows alone. Its first hook is
@@ -2743,7 +2840,7 @@ func TestRecoveryLookupsReadOneSessionByIndex(t *testing.T) {
 		args        []any
 		want        []string // indexes the plan must search, proving it reads what the test guards
 	}{
-		{"quietCandidates", quietCandidatesSQL(nil, false), []any{int64(0)}, []string{"events_session_ts", "faults_session_stage", "LIST SUBQUERY"}},
+		{"quietCandidates", quietCandidatesSQL(nil, false, orCutStored(RecoverScope{})), []any{int64(0)}, []string{"events_session_ts", "faults_session_stage", "LIST SUBQUERY"}},
 		{"turnEndUnmarked", "SELECT " + turnEndUnmarked("?1"), []any{"s"}, []string{"events_session_ts"}},
 		{"endMissing", "SELECT " + endMissing("?1"), []any{"s"}, []string{"events_session_ts", "faults_session_stage"}},
 		{"endLost", "SELECT " + endLost("?1"), []any{"s"}, []string{"events_session_ts"}},

@@ -226,6 +226,14 @@ func (r *Run) miss(word Word, cause Cause, why string) error {
 	return err
 }
 
+// HoldLoss writes the line that counts this run as lost, locked for the run it
+// is about to start (holdLine).
+func (r *Run) HoldLoss(reason string) (held *os.File, path string, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return holdLine(r.files.Logs, r.op, reason, r.ids, r.files.Clock.Now())
+}
+
 // Kept says the run left what it was given for a later run, which counts it
 // when it stores that (callmeter.KeepReadings).
 func (r *Run) Kept() {

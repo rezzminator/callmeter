@@ -72,10 +72,9 @@ func TestEveryLossIsCountedOnce(t *testing.T) {
 	binary := buildReal(t, "./cmd/callmeter")
 	patient := buildReal(t, "./cmd/callmeter", "-ldflags=-X github.com/rezzminator/callmeter/internal/clock.boundFloorText=1h")
 	fullDisk := buildReal(t, "./internal/wrappertest/testdata/fulldisk")
-	endPayload, endIDs := recorded(t, "SessionEnd", false, "")
 	callPayload, callIDs := recorded(t, "PostToolUse", true, "")
 	bigPayload, bigIDs := recorded(t, "PostToolUse", true, "printf "+strings.Repeat("0123456789", 2000))
-	startPayload, _ := recorded(t, "SessionStart", false, "")
+	startPayload, startIDs := recorded(t, "SessionStart", false, "")
 	promptPayload, _ := recorded(t, "UserPromptSubmit", false, "")
 
 	silent := func(t *testing.T, res result) {
@@ -92,9 +91,9 @@ func TestEveryLossIsCountedOnce(t *testing.T) {
 	}{
 		{"the store held past the wait", func(t *testing.T, r *rig) {
 			release := r.holdStore(t)
-			silent(t, r.run(endPayload, []string{"CALLMETER_BIN=" + binary}, "hook"))
+			silent(t, r.run(startPayload, []string{"CALLMETER_BIN=" + binary}, "hook"))
 			release()
-		}, "hook.SessionEnd failed/store-busy 1", endIDs},
+		}, "hook.SessionStart failed/store-busy 1", startIDs},
 		{"the store's folder without write permission", func(t *testing.T, r *rig) {
 			r.chmodHome(t, 0o500)
 			silent(t, r.run(callPayload, []string{"CALLMETER_BIN=" + binary}, "hook"))

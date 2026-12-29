@@ -1,9 +1,14 @@
 package testjail
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -174,5 +179,56 @@ func TestRefuseRealHome(t *testing.T) {
 				t.Fatalf("refuseRealHome(%q, %q) error = %v, wantErr %v", tt.jail, tt.now, err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// Without the lock a fork that lands during the write fails about one exec in
+// twenty, so this many rounds under this many forkers do not pass by luck.
+func TestWriteExecutableIsNeverBusyUnderForks(t *testing.T) {
+	const forkers, rounds = 8, 200
+	other, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	// Round 0 rewrites a file already there without the execute bit.
+	if err := os.WriteFile(filepath.Join(dir, "0"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(stop)
+	for range forkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := exec.Command(other).Run(); err != nil {
+					t.Errorf("fork %s: %v", other, err)
+					return
+				}
+			}
+		}()
+	}
+	busy := 0
+	for i := range rounds {
+		program := filepath.Join(dir, strconv.Itoa(i))
+		if err := WriteExecutable(program, []byte("#!/bin/sh\n:\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.Command(program).Run(); errors.Is(err, syscall.ETXTBSY) {
+			busy++
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if busy != 0 {
+		t.Errorf("exec of a just written file was busy %d of %d times, want 0", busy, rounds)
 	}
 }

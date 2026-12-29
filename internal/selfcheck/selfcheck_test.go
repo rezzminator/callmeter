@@ -2,9 +2,13 @@ package selfcheck
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -39,16 +43,42 @@ func lines(path string) string {
 	return string(raw)
 }
 
-// script is a stand-in binary: it says it ran, then holds on until released.
+// script is a stand-in binary: it says it ran, then holds on until released,
+// its folder is gone or this test run is. The test ends only after it has.
 func script(t *testing.T, home string) (exe, ran, release string) {
 	t.Helper()
 	exe, ran, release = filepath.Join(home, "exe"), filepath.Join(home, "ran"), filepath.Join(home, "release")
-	body := "#!/bin/sh\necho \"$1\" >>" + ran + "\nwhile [ ! -e " + release + " ]; do sleep 0.05; done\n"
-	if err := os.WriteFile(exe, []byte(body), 0o700); err != nil {
+	body := "#!/bin/sh\necho \"$1\" >>" + ran + "\nwhile [ ! -e " + release + " ] && [ -d " + home + " ] && kill -0 " + strconv.Itoa(os.Getpid()) +
+		" 2>/dev/null; do sleep 0.05; done\n"
+	if err := testjail.WriteExecutable(exe, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
+	t.Cleanup(func() {
+		if err := os.WriteFile(release, nil, 0o600); err != nil {
+			t.Errorf("release the stand-in: %v", err)
+		}
+		waitFor(t, "the stand-in to end", func() bool { return unclaimed(t, home) })
+	})
 	return exe, ran, release
+}
+
+// unclaimed reports that no process holds home's claim: the stand-in and what
+// it runs inherit it, so then all of them have ended.
+func unclaimed(t *testing.T, home string) bool {
+	t.Helper()
+	file, err := os.Open(filepath.Join(dir(home), "claim"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return true // nothing was ever started
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil && !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatal(err)
+	}
+	return err == nil
 }
 
 func TestTwoProcessesStartOneSelfCheck(t *testing.T) {
@@ -128,7 +158,7 @@ func TestStartAfterTheClaimAndTheResults(t *testing.T) {
 func TestRunRunsEveryStepInOrderPastAFailedOne(t *testing.T) {
 	home := t.TempDir()
 	ran, exe := filepath.Join(home, "ran"), filepath.Join(home, "exe")
-	if err := os.WriteFile(exe, []byte("#!/bin/sh\necho \"$*\" >>"+ran+"\n[ \"$1\" != backfill ]\n"), 0o700); err != nil {
+	if err := testjail.WriteExecutable(exe, []byte("#!/bin/sh\necho \"$*\" >>"+ran+"\n[ \"$1\" != backfill ]\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if code := Run(context.Background(), exe); code != 1 {

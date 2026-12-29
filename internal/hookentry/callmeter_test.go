@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -611,6 +612,7 @@ func TestCallmeterPayloadGapsKeepTheRest(t *testing.T) {
 		payload func(*testing.T, *callmeterLab) string
 		calls   map[string]map[string]any // tool_use_id → expected columns
 		faults  string
+		logged  string // the fault's log rows; "" is not looked at
 	}{
 		{
 			name: "mistyped fields",
@@ -663,6 +665,37 @@ func TestCallmeterPayloadGapsKeepTheRest(t *testing.T) {
 			},
 			calls:  map[string]map[string]any{"toolu_badoffset": {"tool": "Read", "file_bytes": 6}},
 			faults: "[payload toolu_badoffset decode Read input (35 bytes): offset: a string that holds no number]",
+			// The model's own wrong value: below what doctor counts.
+			logged: "info.jsonl=1 errors.jsonl=0",
+		},
+		{
+			name: "mistyped Read limit",
+			payload: func(t *testing.T, lab *callmeterLab) string {
+				lab.write(filepath.Join(lab.root, "short.txt"), []byte("a\nb\nc\n"))
+				return toolPayload(t, "PostToolUse", "toolu_badlimit", "Read", map[string]any{"file_path": "short.txt", "limit": "ten"}, map[string]any{"cwd": lab.root})
+			},
+			calls:  map[string]map[string]any{"toolu_badlimit": {"tool": "Read", "file_bytes": 6}},
+			faults: "[payload toolu_badlimit decode Read input (39 bytes): limit: a string that holds no number]",
+			logged: "info.jsonl=1 errors.jsonl=0",
+		},
+		{
+			name: "mistyped file path",
+			payload: func(t *testing.T, lab *callmeterLab) string {
+				return toolPayload(t, "PostToolUse", "toolu_badpath", "Read", map[string]any{"file_path": 5}, map[string]any{"cwd": lab.root})
+			},
+			calls:  map[string]map[string]any{"toolu_badpath": {"tool": "Read", "file_path": "<nil>"}},
+			faults: "[payload toolu_badpath decode Read input (15 bytes): file_path: json: cannot unmarshal number into Go value of type string]",
+			logged: "info.jsonl=1 errors.jsonl=0",
+		},
+		{
+			name: "Read input that is no object",
+			payload: func(t *testing.T, lab *callmeterLab) string {
+				return toolPayload(t, "PostToolUse", "toolu_noobject", "Read", "ten", map[string]any{"cwd": lab.root})
+			},
+			calls: map[string]map[string]any{"toolu_noobject": {"tool": "Read", "file_path": "<nil>"}},
+			faults: "[payload toolu_noobject sanitize Read input: not a JSON object: json: cannot unmarshal string into Go value of type map[string]json.RawMessage] " +
+				"[payload toolu_noobject decode Read input (5 bytes): json: cannot unmarshal string into Go value of type map[string]json.RawMessage]",
+			logged: "info.jsonl=0 errors.jsonl=2",
 		},
 		{
 			name:    "batch entries without an id or with a mistyped name",
@@ -681,8 +714,17 @@ func TestCallmeterPayloadGapsKeepTheRest(t *testing.T) {
 			for id, want := range c.calls {
 				expect(t, id, lab.call(id), want)
 			}
-			if got := lab.faultsText(); got != c.faults {
+			// Newer Go names json.RawMessage by its alias in a decode error.
+			if got := strings.ReplaceAll(lab.faultsText(), "jsontext.Value", "json.RawMessage"); got != c.faults {
 				t.Errorf("faults = %s\nwant     %s", got, c.faults)
+			}
+			if c.logged == "" {
+				return
+			}
+			logged := fmt.Sprintf("info.jsonl=%d errors.jsonl=%d", len(rowsOf(t, lab.logDir, "info.jsonl", "tool-input-mistyped")),
+				len(rowsOf(t, lab.logDir, "errors.jsonl", "payload-unparsable")))
+			if logged != c.logged {
+				t.Errorf("log rows = %s, want %s", logged, c.logged)
 			}
 		})
 	}
@@ -3159,6 +3201,90 @@ func TestCallmeterSessionEndBudgetSpentIsNotAWarning(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(filepath.Join(lab.logs(), "warnings.jsonl")); err == nil {
 		t.Errorf("warnings.jsonl holds rows, want none:\n%s", raw)
+	}
+}
+
+// TestCallmeterSessionEndHandsOverWhatItsBudgetCut: a SessionEnd whose budget
+// ran out hands its event to a run of its own, which reads the transcripts
+// left, keeps the event's one row at its time and counts the two as one run
+// done; where that run cannot be started, the loss is counted. Serial: it sets
+// the package's budget and HandOver.
+func TestCallmeterSessionEndHandsOverWhatItsBudgetCut(t *testing.T) {
+	saved := sessionEndBudget
+	sessionEndBudget = 0
+	t.Cleanup(func() { sessionEndBudget, HandOver = saved, nil })
+	const at = 1790125140000
+	for name, tc := range map[string]struct {
+		refused error
+		counts  string
+	}{
+		"started":     {nil, "hook.SessionEnd done/stored 1"},
+		"not started": {errors.New("no process"), "hook.SessionEnd cut/budget-spent 1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab := newCallmeterLab(t)
+			lab.logDir = lab.logs()
+			main := lab.transcript(cmSessionA)
+			lab.write(main, []byte(sweepEntry("msg_budget00001", "01", `"end_turn"`, 5, `{"type":"text","text":"bye"}`)))
+			var handed []string
+			var lossPath, loss string
+			keptByChild := -1 // as the started run does: the same open file, so the same lock
+			HandOver = func(payload []byte, nowMS int64, file *os.File, path string) error {
+				if tc.refused == nil {
+					var err error
+					if keptByChild, err = syscall.Dup(int(file.Fd())); err != nil {
+						t.Fatalf("duplicate the held line: %v", err)
+					}
+					t.Cleanup(func() {
+						if err := syscall.Close(keptByChild); err != nil {
+							t.Errorf("close the held line: %v", err)
+						}
+					})
+				}
+				handed = append(handed, fmt.Sprintf("%d %s", nowMS, payload))
+				line, err := os.ReadFile(path)
+				if err != nil {
+					t.Errorf("read the held line: %v", err)
+				}
+				lossPath, loss = path, string(line)
+				return tc.refused
+			}
+			payload := hookPayload(t, callmeter.EventSessionEnd, map[string]any{"reason": "other", "transcript_path": main})
+			lab.feedAt(at, payload)
+			if want := []string{fmt.Sprintf("%d %s", at, payload)}; !slices.Equal(handed, want) {
+				t.Fatalf("handed over %q, want %q", handed, want)
+			}
+			held := regexp.MustCompile(fmt.Sprintf(`^\+\d+\tSessionEnd\tterminated by SIGKILL \(pid %d\)\t%s\t\t\n$`, os.Getpid(), cmSessionA))
+			if !held.MatchString(loss) {
+				t.Errorf("held line = %q, want %s", loss, held)
+			}
+			if tc.refused == nil {
+				if _, err := os.Stat(lossPath); err != nil {
+					t.Errorf("the held line of a started run: %v, want it kept until that run counts", err)
+				}
+				HandOver = nil
+				lab.env[HandedOverLossEnv] = lossPath
+				lab.env[HandedOverEnv] = strconv.Itoa(at)
+				lab.feedAt(at+5000, payload) // past callmeter.RedeliveryWindow
+				if n := lab.count("SELECT count(*) FROM requests WHERE request_id = 'msg_budget00001'"); n != 1 {
+					t.Errorf("requests of the main transcript = %d, want 1", n)
+				}
+			} else {
+				assertPluginEvent(t, lab.logs(), "warnings.jsonl", "warning", "hand-over-failed", "internal/hookentry/run.go#handOver")
+			}
+			if _, err := os.Stat(lossPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("held line left behind (stat err %v)", err)
+			}
+			if got := lab.counts(); got != tc.counts {
+				t.Errorf("counts = %s, want %s", got, tc.counts)
+			}
+			if n := lab.count("SELECT count(*) FROM events WHERE event = 'SessionEnd' AND ts = ?", at); n != 1 {
+				t.Errorf("SessionEnd events at its own time = %d, want 1", n)
+			}
+			if n := lab.count("SELECT count(*) FROM events WHERE event = 'SessionEnd'"); n != 1 {
+				t.Errorf("SessionEnd events = %d, want 1", n)
+			}
+		})
 	}
 }
 

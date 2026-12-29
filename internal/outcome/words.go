@@ -51,7 +51,10 @@ const (
 
 // The reasons a missed.log line opens with when the binary wrote it itself.
 const (
-	TerminatedReason       = "terminated by "
+	TerminatedReason = "terminated by "
+	// BeforeStoring ends the signal reason of a turn's or chat's end stopped
+	// before any of its rows were written: recovery never settles it.
+	BeforeStoring          = " before storing"
 	TerminatedByStoreBusy  = TerminatedReason + "store busy"
 	StoreUnavailableReason = "store unavailable: "
 	PanicReason            = "panic"

@@ -56,8 +56,8 @@ var hook = hookentry.Callmeter
 var report = command.CLI
 
 func main() {
-	// Only the real process speaks to the person and starts the self check: a
-	// test of run does neither.
+	// Only the real process speaks to the person, starts the self check and
+	// hands an event over: a test of run does none.
 	hookentry.Person = os.Stdout
 	hookentry.StartSelfCheck = func(home string, now time.Time) error {
 		exe, err := os.Executable()
@@ -66,6 +66,17 @@ func main() {
 		}
 		_, err = selfcheck.Start(home, exe, now)
 		return err
+	}
+	if os.Getenv(hookentry.HandedOverEnv) == "" {
+		hookentry.HandOver = func(payload []byte, nowMS int64, loss *os.File, lossPath string) error {
+			exe, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			return hookentry.StartHandedOver(exe, payload, nowMS, loss, lossPath)
+		}
+	} else if os.Getenv(hookentry.HandedOverLossEnv) != "" {
+		syscall.CloseOnExec(3) // the held line's lock is this run's alone, not its children's
 	}
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
 }

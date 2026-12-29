@@ -25,6 +25,8 @@ const EnvRetentionDays = "CALLMETER_RETENTION_DAYS"
 const (
 	EnvHosts         = "CALLMETER_HOSTS"
 	EnvUnhookedRoots = "CALLMETER_UNHOOKED_ROOTS"
+	// EnvCoverageSkipFolders overrides config.json's coverage_skip_folders.
+	EnvCoverageSkipFolders = "CALLMETER_COVERAGE_SKIP_FOLDERS"
 )
 
 // Getenv reads one environment variable: os.Getenv in production, a map

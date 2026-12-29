@@ -13,6 +13,15 @@ import (
 // toolRead is the Read tool's name: its calls carry a line range.
 const toolRead = "Read"
 
+// MistypedInput is a file tool's input holding values the model sent wrongly:
+// each such column stays NULL, the rest are set. It is the model's fault, not a
+// payload callmeter cannot read, and is logged below what doctor counts.
+type MistypedInput struct{ err error }
+
+func (e *MistypedInput) Error() string { return e.err.Error() }
+
+func (e *MistypedInput) Unwrap() error { return e.err }
+
 // FileColumnsFromInput sets, from a file tool's input, file_path — made
 // absolute against cwd, left relative when there is none — and, for a Read,
 // the range it asked for: offset (1 when absent or below 1) and limit. The
@@ -22,8 +31,8 @@ const toolRead = "Read"
 // on its own: one of the wrong type stays NULL (a mistyped offset leaves the
 // start NULL) and is named in the error, the others are set all the same; a
 // Read's offset and limit sent as a string holding a number are that number,
-// as Claude Code's Read takes them. An input that is no JSON object is the
-// error with every column NULL; the caller turns it into its own fault. A file
+// as Claude Code's Read takes them. A mistyped field is a *MistypedInput. An
+// input that is no JSON object is any other error with every column NULL; the caller turns it into its own fault. A file
 // tool's input naming no path is a call Claude Code refused: every column
 // stays NULL, no error.
 func FileColumnsFromInput(c *Call, tool string, input json.RawMessage, cwd string) error {
@@ -43,7 +52,7 @@ func FileColumnsFromInput(c *Call, tool string, input json.RawMessage, cwd strin
 	path := decodeField[string](object, pathField, &mistyped)
 	if path == "" {
 		if len(mistyped) > 0 {
-			return fmt.Errorf("decode %s input (%d bytes): %w", tool, len(input), errors.Join(mistyped...))
+			return &MistypedInput{fmt.Errorf("decode %s input (%d bytes): %w", tool, len(input), errors.Join(mistyped...))}
 		}
 		return nil
 	}
@@ -65,7 +74,7 @@ func FileColumnsFromInput(c *Call, tool string, input json.RawMessage, cwd strin
 		}
 	}
 	if len(mistyped) > 0 {
-		return fmt.Errorf("decode %s input (%d bytes): %w", tool, len(input), errors.Join(mistyped...))
+		return &MistypedInput{fmt.Errorf("decode %s input (%d bytes): %w", tool, len(input), errors.Join(mistyped...))}
 	}
 	return nil
 }

@@ -54,6 +54,29 @@ func queuedSetup(sec float64, source string, rows ...string) func(*testing.T, fi
 	}
 }
 
+const missingTurn = "differs: turns in the transcript but not recorded 1"
+
+// turnMark is what tells one turn_duration line's turn from another's.
+type turnMark struct {
+	sec             float64
+	duration, count int
+}
+
+// turnsSetup replaces the fixture's one turn_duration line with a line per
+// mark, each under its own uuid.
+func turnsSetup(marks ...turnMark) func(t *testing.T, f fixture) {
+	return func(t *testing.T, f fixture) {
+		t.Helper()
+		lines := mainLines(t)
+		lines = lines[:len(lines)-1]
+		for i, m := range marks {
+			lines = append(lines, jsonLine(t, map[string]any{"type": "system", "subtype": "turn_duration", "uuid": fmt.Sprintf("turn-%d", i),
+				"timestamp": fxTS(m.sec), "durationMs": m.duration, "messageCount": m.count, "sessionId": fxSession, "entrypoint": "cli"}))
+		}
+		writeLines(t, f.main, lines)
+	}
+}
+
 func TestCommandJudgesEachChat(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -100,6 +123,16 @@ func TestCommandJudgesEachChat(t *testing.T) {
 		{name: "a transcript line that cannot be read", setup: func(t *testing.T, f fixture) {
 			writeLines(t, f.main, append(mainLines(t), "{broken"))
 		}, want: "unknowable: transcript unreadable (1 items, the first: parse transcript "},
+		// Claude Code at times writes one turn_duration line twice, under two
+		// uuids: one turn. A line differing in any of the three is another.
+		{name: "a turn line written twice", setup: turnsSetup(turnMark{21, 900, 6}, turnMark{21, 900, 6}), want: "equal"},
+		{name: "turn lines differing in their time", setup: turnsSetup(turnMark{21, 900, 6}, turnMark{21.001, 900, 6}), want: missingTurn},
+		{name: "turn lines differing in their duration", setup: turnsSetup(turnMark{21, 900, 6}, turnMark{21, 901, 6}), want: missingTurn},
+		{name: "turn lines differing in their message count", setup: turnsSetup(turnMark{21, 900, 6}, turnMark{21, 900, 7}), want: missingTurn},
+		{name: "a turn line written twice, its Stop never stored", setup: func(t *testing.T, f fixture) {
+			turnsSetup(turnMark{21, 900, 6}, turnMark{21, 900, 6})(t, f)
+			exec1(t, f.db, `DELETE FROM events WHERE event_id = 'e5'`)
+		}, want: missingTurn},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFixture(t, nil, nil)

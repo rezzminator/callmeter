@@ -102,6 +102,9 @@ var events = map[string]event{
 	"backfill-panic":                 {Fail, "a callmeter bug: report the row's msg with the plugin version"},
 	"import-readings-panic":          {Fail, "a callmeter bug: report the row's msg with the plugin version"},
 	"install-ping-panic":             {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"hand-over-line-kept":            {Warn, "a hook's held line was not removed: its event is counted lost beside its own outcome; see the msg"},
+	"hand-over-unguarded":            {Warn, "a run of its own got a hook's event with no line held for it: should it be killed, the loss is not counted"},
+	"hand-over-failed":               {Warn, "a hook stopped before it was through could not start the run that finishes its event; the msg names the cause"},
 	"heartbeat-failed":               {Warn, "the time of the last recorded event is not kept: make CALLMETER_HOME writable"},
 	"run-count-failed":               {Warn, "a command's outcome was not counted; see the store line"},
 	"store-mode-failed":              {Warn, "the store or its folder stays readable by others: make them yours, or set them to 600 and 700 by hand"},
@@ -511,8 +514,8 @@ func storeLine(home string, homeErr error) Line {
 }
 
 // envFix is the fix of an option variable a report refused.
-const envFix = "set " + paths.EnvRetentionDays + " to an integer from 0 to 36500, " + paths.EnvHosts + " and " +
-	paths.EnvUnhookedRoots + " to a JSON array of strings, or unset the one named"
+const envFix = "set " + paths.EnvRetentionDays + " to an integer from 0 to 36500, " + paths.EnvHosts + ", " +
+	paths.EnvUnhookedRoots + " and " + paths.EnvCoverageSkipFolders + " to a JSON array of strings, or unset the one named"
 
 // configLine is the config check: the settings file and option variable a
 // report runs under (config.Resolve).

@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -164,7 +165,9 @@ type callmeterRun struct {
 	skipped  int
 	payload  callmeterPayload
 	seat     callmeterSeat
-	effort   *string // the effort rule of the store's schema (effortOf)
+	// handedOver: a stopped run started this one (HandedOverEnv), no one waits on it.
+	handedOver bool
+	effort     *string // the effort rule of the store's schema (effortOf)
 	// account is the seat's signed-in account id, read once per run on the
 	// first request it writes (accountUUID); accountRead says it was read.
 	account     *string
@@ -218,7 +221,8 @@ var StartSelfCheck func(home string, now time.Time) error
 // whenever the store is reachable. A SIGTERM, SIGINT or SIGHUP (a headless
 // `claude -p` terminates its running async hooks at exit) that lands before
 // the outcome is counted leaves one missed.log line instead
-// (terminateOnSignal); one of them ignored on entry stays ignored. A store that
+// (terminateOnSignal), or, for an event that ends a turn or a chat, hands it to
+// a run of its own (handOver); one of them ignored on entry stays ignored. A store that
 // stays locked past the run's wait (storeWait, inside its event's hook timeout)
 // leaves the line `terminated by store busy` the same way, one that can take
 // neither the event nor its fault the line `store unavailable: {class}`
@@ -266,8 +270,8 @@ func Callmeter(input io.Reader, stderr io.Writer, getenv paths.Getenv) int {
 }
 
 // terminateOnSignal waits for the first signal on signals and applies the
-// rule: a run whose outcome is not counted appends one missed.log line, `cut` by
-// the signal, a run whose outcome is counted appends none, and either way the
+// rule: a run whose outcome is not counted hands its event over (handOver) or
+// else appends one missed.log line, `cut` by the signal, a run whose outcome is counted appends none, and either way the
 // process exits 0 through exit. It takes the state's lock first, so a write in
 // flight, one holding the store's write lock, finishes and is judged by its
 // outcome, while a write still waiting on a busy store never got the lock and
@@ -292,7 +296,14 @@ func terminateOnSignal(ctx context.Context, signals <-chan os.Signal, done <-cha
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	_ = state.run.Missed(outcome.Cut, outcome.Signal, outcome.TerminatedReason+signalName(sig)) // said by Missed
+	if !state.handOver() {
+		reason := outcome.TerminatedReason + signalName(sig)
+		if state.payload != nil && !state.stored && !state.handedOver {
+			reason += outcome.BeforeStoring // no recovery of its transcripts makes this one good
+		}
+		_ = state.run.Missed(outcome.Cut, outcome.Signal, reason) // said by Missed
+		state.settleLoss()
+	}
 	exit(0)
 }
 
@@ -311,9 +322,20 @@ func runCallmeter(ctx context.Context, input io.Reader, files callmeterFiles, ti
 			outcome.Files{Home: files.home, Logs: files.logs, Clock: timing})}
 	}
 	run := &callmeterRun{ctx: ctx, getenv: getenv, now: timing.Now().UnixMilli(), seat: seat, state: state, out: state.run}
+	// The event keeps the time it reached the run that handed it over: its row
+	// there and here are one occurrence (callmeter.RedeliveryWindow).
+	if at, err := strconv.ParseInt(getenv(HandedOverEnv), 10, 64); err == nil && at > 0 {
+		run.now, run.handedOver = at, true
+		state.mu.Lock()
+		state.handedOver, state.loss = true, getenv(HandedOverLossEnv)
+		state.mu.Unlock()
+	}
 	run.handle(input, files)
 	run.watch(files)
 	run.out.Close() // never past a panic: panicked counts that
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.settleLoss()
 	return 0
 }
 
@@ -344,6 +366,9 @@ func (run *callmeterRun) handle(input io.Reader, files callmeterFiles) {
 			defer run.state.mu.Unlock()
 			run.out.Name(outcome.OpOf(run.payload.HookEventName),
 				outcome.IDs{Session: run.payload.SessionID, Agent: run.payload.AgentID, Call: run.payload.callIDs()[0]}, log)
+			if endsWork(run.payload.HookEventName) {
+				run.state.payload, run.state.nowMS, run.state.log = raw, run.now, log
+			}
 		}()
 	}
 	firstCall := run.payload.callIDs()[0]
@@ -352,7 +377,11 @@ func (run *callmeterRun) handle(input io.Reader, files callmeterFiles) {
 		_ = run.out.Missed(outcome.Failed, outcome.StoreIO, outcome.StoreUnavailableReason+callmeter.StoreClassNoHome) // said by Missed
 		return
 	}
-	store, err := callmeter.OpenDBWaiting(run.ctx, files.store, clock.Bound(storeWait(run.payload.HookEventName)))
+	wait := storeWait(run.payload.HookEventName)
+	if run.handedOver { // no hook timeout holds it
+		wait = callmeter.AsyncBusyTimeout
+	}
+	store, err := callmeter.OpenDBWaiting(run.ctx, files.store, clock.Bound(wait))
 	if err != nil {
 		run.fault(callmeter.StageStore, firstCall, errors.Join(payloadErr, err))
 		return
@@ -583,7 +612,11 @@ func (run *callmeterRun) record() {
 			if run.gaveUp {
 				return
 			}
-			run.deadline = budgetClock.Now().Add(clock.Bound(sessionEndBudget))
+			budget := sessionEndBudget
+			if run.handedOver { // no one waits on it
+				budget = asyncHookTimeout
+			}
+			run.deadline = budgetClock.Now().Add(clock.Bound(budget))
 			run.resolvePending("", p.TranscriptPath)
 			run.resolveUnfinished()
 			run.resolveAgentsPending(p.TranscriptPath)
@@ -591,7 +624,10 @@ func (run *callmeterRun) record() {
 			run.closeOpenRuns()
 			run.recoverTurnEnd()
 			if run.skipped > 0 {
-				run.lose(callmeter.StageTranscript, "", &sessionEndBudgetSpent{budget: sessionEndBudget, skipped: run.skipped},
+				if run.handOver() {
+					return
+				}
+				run.lose(callmeter.StageTranscript, "", &sessionEndBudgetSpent{budget: budget, skipped: run.skipped},
 					verdict{outcome.Cut, outcome.BudgetSpent})
 			}
 		}
@@ -603,8 +639,15 @@ func (run *callmeterRun) record() {
 	}
 }
 
+// handOver is terminationState.handOver under its lock.
+func (run *callmeterRun) handOver() bool {
+	run.state.mu.Lock()
+	defer run.state.mu.Unlock()
+	return run.state.handOver()
+}
+
 // sessionEndBudgetSpent is the fault of a SessionEnd whose budget ran out
-// before every transcript read: an expected outcome, the skipped reads left to
+// before every transcript read and that could not be handed over: an expected outcome, the skipped reads left to
 // report-time recovery, so its plugin log row is info, not a warning
 // (faultHeld). Its faults row and message are the same as ever.
 type sessionEndBudgetSpent struct {
@@ -1728,6 +1771,9 @@ func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) (
 	run.withdrawn = nil
 	run.wrote = true
 	run.out.Committed()
+	if held {
+		run.state.stored = true // under the hold; an uncounted run alone reads it
+	}
 	if afterEventCommit != nil {
 		afterEventCommit()
 	}
@@ -1799,6 +1845,10 @@ func (run *callmeterRun) faultHeld(hold *termHold, held, once bool, stage, toolU
 	}
 	if callmeter.IsBusy(cause) && !run.out.Counted() {
 		take()
+		if run.state.handOver() {
+			run.gaveUp = true // the run that has the event waits longer
+			return
+		}
 		run.giveUp(cause)
 		run.say(stage, toolUseID, cause, pluginlog.Row{Event: "store-busy-gave-up", Where: "internal/hookentry/callmeter.go#giveUp",
 			Msg: "another writer held the store past this hook's wait; the event went unrecorded"})

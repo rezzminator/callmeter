@@ -72,6 +72,9 @@ func TestLoadRefusesAFileItCannotTrust(t *testing.T) {
 		"a host that is an option": {`{"hosts": ["-oProxyCommand=x"]}`, `"-oProxyCommand=x" is not an ssh host name`},
 		"a host a shell reads":     {`{"hosts": ["box;id"]}`, `"box;id" is not an ssh host name`},
 		"a relative root":          {`{"unhooked_roots": ["sandboxes"]}`, `"sandboxes" is not an absolute path`},
+		"a relative skip folder":   {`{"coverage_skip_folders": ["jobs"]}`, `coverage_skip_folders: "jobs" is not an absolute path`},
+		"a home skip folder":       {`{"coverage_skip_folders": ["~/jobs"]}`, `"~/jobs" is not an absolute path`},
+		"an empty skip folder":     {`{"coverage_skip_folders": [""]}`, `coverage_skip_folders: "" is not an absolute path`},
 		"trailing garbage":         {`{"retention_days": 90} x`, "more than one JSON value"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -165,23 +168,23 @@ func TestResolveKeepsAnUntrustedFileAnError(t *testing.T) {
 	}
 }
 
-// TestResolveListOptions: the hosts and unhooked_roots options take their
+// TestResolveListOptions: the hosts, unhooked_roots and coverage_skip_folders options take their
 // variables over the file, in the file's own grammar, and one bad variable
 // costs its option alone.
 func TestResolveListOptions(t *testing.T) {
-	const file = `{"retention_days": 9, "hosts": ["filed"], "unhooked_roots": ["/filed"]}`
+	const file = `{"retention_days": 9, "hosts": ["filed"], "unhooked_roots": ["/filed"], "coverage_skip_folders": ["/quiet"]}`
 	for name, c := range map[string]struct {
 		hosts, roots string // the variables; "" is unset
 		want         Config
 		envErr       string
 	}{
-		"the file alone":     {"", " ", Config{9, []string{"filed"}, []string{"/filed"}}, ""},
-		"variables over it":  {`["one","two"]`, `["/r"]`, Config{9, []string{"one", "two"}, []string{"/r"}}, ""},
-		"an empty list":      {`[]`, "", Config{9, []string{}, []string{"/filed"}}, ""},
-		"a bare word":        {"one", "", Config{9, nil, []string{"/filed"}}, `CALLMETER_HOSTS "one": invalid character 'o' looking for beginning of value; using the default, this machine alone`},
-		"null":               {"null", "", Config{9, nil, []string{"/filed"}}, `CALLMETER_HOSTS "null": want a JSON array of strings; using the default, this machine alone`},
-		"a relative root":    {"", `["r"]`, Config{9, []string{"filed"}, nil}, `CALLMETER_UNHOOKED_ROOTS "[\"r\"]": unhooked_roots: "r" is not an absolute path; using the default, no added root`},
-		"a host with spaces": {`["a b"]`, "", Config{9, nil, []string{"/filed"}}, `CALLMETER_HOSTS "[\"a b\"]": hosts: "a b" is not an ssh host name; using the default, this machine alone`},
+		"the file alone":     {"", " ", Config{9, []string{"filed"}, []string{"/filed"}, []string{"/quiet"}}, ""},
+		"variables over it":  {`["one","two"]`, `["/r"]`, Config{9, []string{"one", "two"}, []string{"/r"}, []string{"/quiet"}}, ""},
+		"an empty list":      {`[]`, "", Config{9, []string{}, []string{"/filed"}, []string{"/quiet"}}, ""},
+		"a bare word":        {"one", "", Config{9, nil, []string{"/filed"}, []string{"/quiet"}}, `CALLMETER_HOSTS "one": invalid character 'o' looking for beginning of value; using the default, this machine alone`},
+		"null":               {"null", "", Config{9, nil, []string{"/filed"}, []string{"/quiet"}}, `CALLMETER_HOSTS "null": want a JSON array of strings; using the default, this machine alone`},
+		"a relative root":    {"", `["r"]`, Config{9, []string{"filed"}, nil, []string{"/quiet"}}, `CALLMETER_UNHOOKED_ROOTS "[\"r\"]": unhooked_roots: "r" is not an absolute path; using the default, no added root`},
+		"a host with spaces": {`["a b"]`, "", Config{9, nil, []string{"/filed"}, []string{"/quiet"}}, `CALLMETER_HOSTS "[\"a b\"]": hosts: "a b" is not an ssh host name; using the default, this machine alone`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := map[string]string{paths.EnvHosts: c.hosts, paths.EnvUnhookedRoots: c.roots}
@@ -197,5 +200,37 @@ func TestResolveListOptions(t *testing.T) {
 				t.Errorf("env error = %q, want %q", text, c.envErr)
 			}
 		})
+	}
+}
+
+// TestResolveCoverageSkipFolders: CALLMETER_COVERAGE_SKIP_FOLDERS takes the
+// key's place in the key's grammar; a bad value leaves no folder skipped.
+func TestResolveCoverageSkipFolders(t *testing.T) {
+	path := writeConfig(t, `{"coverage_skip_folders": ["/filed"]}`)
+	for value, c := range map[string]struct {
+		folders []string
+		envErr  string
+	}{
+		"":         {[]string{"/filed"}, ""},
+		`["/env"]`: {[]string{"/env"}, ""},
+		`[]`:       {[]string{}, ""},
+		`["~/x"]`:  {nil, `CALLMETER_COVERAGE_SKIP_FOLDERS "[\"~/x\"]": coverage_skip_folders: "~/x" is not an absolute path; using the default, no folder skipped`},
+	} {
+		got, envErr, err := Resolve(path, func(name string) string {
+			if name == paths.EnvCoverageSkipFolders {
+				return value
+			}
+			return ""
+		})
+		if err != nil || !reflect.DeepEqual(got.CoverageSkipFolders, c.folders) {
+			t.Errorf("%q: folders = %#v, %v; want %#v", value, got.CoverageSkipFolders, err, c.folders)
+		}
+		text := ""
+		if envErr != nil {
+			text = envErr.Error()
+		}
+		if text != c.envErr {
+			t.Errorf("%q: env error = %q, want %q", value, text, c.envErr)
+		}
 	}
 }

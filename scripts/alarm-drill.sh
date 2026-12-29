@@ -36,7 +36,7 @@ fresh() {
 start() {
   printf '%s' "$payload" | env -i PATH="$PATH" HOME="$lab/user" CALLMETER_HOME="$lab/state" PLUGIN_LOG_DIR="$lab/logs" \
     CALLMETER_SELF_CHECK=off CALLMETER_BIN="$work/callmeter" CALLMETER_ALARM_DISK_BYTES=1 "$@" \
-    "$repo/plugins/callmeter/libexec/callmeter" hook 2>"$lab/stderr"
+    "$repo/plugins/callmeter/libexec/callmeter" hook 2>"$lab/stderr" 9>&-
 }
 
 # see WHAT WANT GOT: WANT is the whole message, a pattern, or "" for none.
@@ -69,18 +69,25 @@ recording_stopped_fault() {
 recording_stopped_quiet() {
   fresh busy
   mkfifo "$lab/release"
-  python3 -I - "$lab/state/callmeter.db" "$lab/locked" "$lab/release" <<'PY' &
-import sqlite3, sys
+  # This shell holds the FIFO's write end: the holder reads a byte on release,
+  # or the end of the file once the shell is gone, however it ended.
+  exec 9<>"$lab/release"
+  python3 -I - "$lab/state/callmeter.db" "$lab/locked" 8<"$lab/release" 9>&- <<'PY' &
+import os, sqlite3, sys
 db = sqlite3.connect(sys.argv[1], isolation_level=None)
 db.execute("BEGIN IMMEDIATE")
 open(sys.argv[2], "w").close()
-open(sys.argv[3]).read()
+os.read(8, 1)
 db.execute("ROLLBACK")
 PY
   holder=$!
-  until [ -e "$lab/locked" ]; do sleep 0.1; done
+  until [ -e "$lab/locked" ]; do
+    kill -0 "$holder" 2>/dev/null || { echo "FAIL the store's holder ended before it locked" >&2; exit 1; }
+    sleep 0.1
+  done
   see "one busy store, a hook gave up" "" "$(start)"
-  : >"$lab/release"
+  printf x >&9
+  exec 9>&-
   wait "$holder"
   holder=
   see "the next run" "" "$(start)"

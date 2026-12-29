@@ -852,6 +852,49 @@ func TestReadTranscriptTurnDurationTakesThePrecedingPrompt(t *testing.T) {
 	}
 }
 
+// Claude Code at times writes one turn_duration line twice, under two uuids:
+// one turn, kept under the first. A line differing in its timestamp, durationMs
+// or messageCount is another, and so is one with no timestamp.
+func TestReadTranscriptKeepsOneTurnDurationPerTurn(t *testing.T) {
+	line := func(uuid, timestamp, duration, count string) string {
+		return `{"type":"system","subtype":"turn_duration","uuid":"` + uuid + `"` + timestamp + duration + count + `}`
+	}
+	const (
+		at, later = `,"timestamp":"2030-01-01T00:00:21Z"`, `,"timestamp":"2030-01-01T00:00:21.001Z"`
+		ms, other = `,"durationMs":900`, `,"durationMs":901`
+		n, more   = `,"messageCount":6`, `,"messageCount":7`
+	)
+	for _, c := range []struct {
+		name   string
+		second string
+		want   []string
+	}{
+		{"the same three under another uuid", line("b", at, ms, n), []string{"a"}},
+		{"another timestamp", line("b", later, ms, n), []string{"a", "b"}},
+		{"another duration", line("b", at, other, n), []string{"a", "b"}},
+		{"another message count", line("b", at, ms, more), []string{"a", "b"}},
+		{"no duration", line("b", at, "", n), []string{"a", "b"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "main.jsonl")
+			if err := os.WriteFile(path, []byte(line("a", at, ms, n)+"\n"+c.second+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			read, err := ReadTranscript(path, "")
+			if err != nil {
+				t.Fatalf("ReadTranscript: %v", err)
+			}
+			var got []string
+			for _, d := range read.Marks.TurnDurations {
+				got = append(got, d.EntryID)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("turn duration entries = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
 func TestReadTranscriptMarkLineRules(t *testing.T) {
 	raw, err := os.ReadFile(marksFixture)
 	if err != nil {

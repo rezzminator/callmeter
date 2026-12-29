@@ -2,6 +2,24 @@
 
 Every release of callmeter. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `v<version>`, with a GitHub release carrying the section below and the four platform binaries.
 
+## [0.10.0] — 2026-12-29
+
+### Added
+
+- The README has a section for agents, and `llms.txt` points at it: the command, the minimum version, what the plugin runs, writes and sends, how to check it and how to remove it.
+- `coverage_skip_folders` in `config.json` (or `CALLMETER_COVERAGE_SKIP_FOLDERS`): `doctor`'s `coverage` check does not warn of a chat run in one of these folders or under it, and says how many it skipped. Default none.
+
+### Changed
+
+- One command installs the plugin: `claude plugin install callmeter --marketplace rezzminator/professor`. This repository's own marketplace is now named `callmeter` (was `professor`), so it no longer blocks the `professor` one, or the other way round. An install made from this repository's address keeps updating. A machine that added this repository as `professor` earlier is still refused when it adds the family: `claude plugin marketplace remove professor` clears it, removing those plugins and their saved options, then install again.
+
+### Fixed
+
+- Closing a chat no longer loses the recording of its end. Claude Code stops the `SessionEnd` hook after 1.5 s, and in a long chat callmeter was still reading transcripts then and counted the run as lost, though the end itself was stored. A `Stop`, `StopFailure`, `SubagentStop` or `SessionEnd` stopped by a signal or by a busy store, and a `SessionEnd` stopped by its own time budget, now goes on in a process of its own; should that process die before it recorded the event, the next run counts the loss.
+- `doctor`'s `lost-events` and the first line of every report no longer count what a transcript filled in. A report or `callmeter backfill` also settles the ends already counted as lost, once the chat has been quiet for an hour, its event is stored and its transcripts can be read; each stays listed in `callmeter report recording`.
+- A file tool call whose input the model sent wrongly (a Read `offset` that holds no number) is logged as `info` `tool-input-mistyped`, not as an error, so `doctor` no longer warns of it. The call is recorded as before; what only the input would have said stays empty.
+- A turn whose duration row repeats in a transcript is counted once.
+
 ## [0.9.0] — 2026-12-24
 
 ### Added

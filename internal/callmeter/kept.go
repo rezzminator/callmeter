@@ -88,7 +88,7 @@ func (s *Store) IngestKept(ctx context.Context, logs string) (added int, err err
 		return 0, nil
 	}
 	path := filepath.Join(logs, keptFile)
-	if _, err := claimMissed(path); err != nil {
+	if _, err := claimMissed(path, path); err != nil {
 		return 0, err
 	}
 	claims, err := ingestFiles(path, ingestInfix)
