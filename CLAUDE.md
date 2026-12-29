@@ -34,8 +34,8 @@ Every hook of every live session on the host runs the binary cache: a bad binary
 
 ## Local
 
-- Affected: `go test ./internal/{pkg}/ -run {Test} -count=1`
-- Full: `go test ./...`
+- One package: `go test ./internal/{pkg}/ -count=1`; one test: add `-run {Test}`
+- Every test: `go test ./...`; full check: `make check`
 - Lint: `go vet ./...`, and `"$(go env GOROOT)/bin/gofmt" -l .` printing nothing: the toolchain's own gofmt, since a `gofmt` on `PATH` from another Go formats differently.
 - Leak gate: `scripts/leak-check.sh`; in a worktree, `LEAK_TERMS={checkout}/scripts/leak-terms.txt scripts/leak-check.sh`.
 - Validate: `claude plugin validate --strict plugins/callmeter`
