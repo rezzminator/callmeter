@@ -39,9 +39,9 @@ const (
 	exportAge = time.Hour
 )
 
-// tempRoots are the system's temp directories, searched for unhooked homes; a
+// TempRoots are the system's temp directories, searched for unhooked homes; a
 // variable so a test never walks the real ones.
-var tempRoots = []string{"/tmp", "/var/tmp"}
+var TempRoots = []string{"/tmp", "/var/tmp"}
 
 // remote runs ssh; a variable so a test answers in its place.
 var remote runner.Runner = runner.Real{}
@@ -64,7 +64,7 @@ func weeklySince(since, now time.Time) time.Time {
 // localUsage reads the unhooked homes into the store, then the store's usage.
 func localUsage(ctx context.Context, db *callmeter.Store, cfg config.Config, since time.Time, getenv paths.Getenv, stderr io.Writer) (*report.Usage, error) {
 	search := callmeter.UnhookedSearch{Named: cfg.UnhookedRoots, Since: since, Budget: searchBudget}
-	for _, root := range append([]string{getenv("HOME"), getenv("TMPDIR")}, tempRoots...) {
+	for _, root := range append([]string{getenv("HOME"), getenv("TMPDIR")}, TempRoots...) {
 		if root != "" {
 			search.Roots = append(search.Roots, root)
 		}

@@ -17,12 +17,16 @@ import (
 	"time"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
+	"github.com/rezzminator/callmeter/internal/callmeter/command"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 	"github.com/rezzminator/callmeter/internal/testjail"
 )
 
-func TestMain(m *testing.M) { os.Exit(testjail.Run(m)) }
+func TestMain(m *testing.M) {
+	command.TempRoots = nil // never the host's own temp directories
+	os.Exit(testjail.Run(m))
+}
 
 // scriptedPayloads is the captured chat of the hook entry's fixtures, its
 // neutral roots rewritten to the given ones.

@@ -144,6 +144,8 @@ func TestNothingTheCheckFindsIsEverWritten(t *testing.T) {
 
 	t.Run("transcripts, by backfill and by reports", func(t *testing.T) {
 		c := doorCLI(t, nil)
+		// Signed in, so the user's .claude is a config home weekly-limit reads.
+		writeLines(t, filepath.Join(c.user, ".claude.json"), []string{`{"oauthAccount":{"accountUuid":"u"}}`})
 		files := map[string]string{"main": "406b5ade-ce88-4f9f-8ea1-7e9aa4fd2a31.jsonl", "marks": "marks-transcript.jsonl",
 			"sub": "b2c7b094-91c1-4b76-8621-258b240b695a/subagents/agent-a06aef038839fab57.jsonl"}
 		n := 0
