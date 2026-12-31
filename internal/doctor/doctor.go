@@ -138,7 +138,7 @@ var events = map[string]event{
 	"reconcile-panic":                {Fail, "a callmeter bug: report the row's msg with the plugin version"},
 	"selfcheck-start-failed":         {Warn, "the weekly self check did not start; the msg names the cause"},
 	"selfcheck-step-failed":          {Warn, "a step of the weekly self check failed; run `callmeter selfcheck`"},
-	"selfcheck-priority-failed":      {Warn, "the self check runs at normal priority"},
+	"selfcheck-priority-failed":      {Warn, "the self check or `callmeter redact` ran at normal priority"},
 	"alarm-failed":                   {Warn, "an alarm could not be kept or shown; the msg names the cause"},
 	"transcript-unreadable":          {Warn, "the msg names the transcript and why it could not be read; make it readable"},
 	"recover-skipped":                {Warn, "a quiet session's transcript could not be read; make it readable"},

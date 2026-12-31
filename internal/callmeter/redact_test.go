@@ -69,7 +69,7 @@ func TestRedactRewritesStoredRows(t *testing.T) {
 		t.Fatalf("Redact: %v", err)
 	}
 	want := []RedactCount{{"calls.input", 3, nil}, {"calls.error", 2, nil}, {"events.detail", 4, nil}, {"faults.error", 2, nil},
-		{"stop_hook_runs.name", 0, nil}, {"command_parts", 3, nil}}
+		{"stop_hook_runs.name", 0, nil}, {"command_parts", 1, nil}}
 	if !reflect.DeepEqual(counts, want) {
 		t.Fatalf("Redact = %v, want %v", counts, want)
 	}
@@ -148,7 +148,7 @@ func TestRedactRewritesStoredRows(t *testing.T) {
 	}
 }
 
-// A row Redact cannot read keeps its exact stored text, and its command_parts,
+// A row Redact cannot read keeps its stored text, and its command_parts,
 // and is named; the rows around it are redacted in the same pass.
 func TestRedactKeepsARowItCannotRead(t *testing.T) {
 	ctx := context.Background()
@@ -177,7 +177,7 @@ func TestRedactKeepsARowItCannotRead(t *testing.T) {
 		t.Fatalf("Redact: %v", err)
 	}
 	want := []RedactCount{{"calls.input", 3, []string{"toolu_torn"}}, {"calls.error", 2, nil}, {"events.detail", 0, []string{"bad"}},
-		{"faults.error", 0, nil}, {"stop_hook_runs.name", 0, nil}, {"command_parts", 3, nil}}
+		{"faults.error", 0, nil}, {"stop_hook_runs.name", 0, nil}, {"command_parts", 1, nil}}
 	if !reflect.DeepEqual(counts, want) {
 		t.Fatalf("Redact = %v, want %v", counts, want)
 	}
@@ -310,9 +310,9 @@ func olderLeft(t *testing.T, store *Store) [3]int {
 	return left
 }
 
-func redacted(input, parts int64) []RedactCount {
+func redacted(input int64) []RedactCount {
 	return []RedactCount{{"calls.input", input, nil}, {"calls.error", 0, nil}, {"events.detail", 0, nil},
-		{"faults.error", 0, nil}, {"stop_hook_runs.name", 0, nil}, {"command_parts", parts, nil}}
+		{"faults.error", 0, nil}, {"stop_hook_runs.name", 0, nil}, {"command_parts", 0, nil}}
 }
 
 // 1,100 rows are three writes, and another connection takes the write lock and
@@ -332,8 +332,8 @@ func TestRedactLetsAnotherWriterInBetweenBatches(t *testing.T) {
 		}
 	}}
 	counts, err := b.Redact(context.Background())
-	if err != nil || !reflect.DeepEqual(counts, redacted(1100, 1100)) {
-		t.Fatalf("Redact = %v, %v; want %v", counts, err, redacted(1100, 1100))
+	if err != nil || !reflect.DeepEqual(counts, redacted(1100)) {
+		t.Fatalf("Redact = %v, %v; want %v", counts, err, redacted(1100))
 	}
 	if probes := count(t, store, "faults"); writes != 3 || probes != 3 {
 		t.Fatalf("%d writes and %d rows of the second connection, want 3 and 3", writes, probes)
@@ -353,30 +353,30 @@ func TestRedactReadsAgainARowChangedUnderIt(t *testing.T) {
 		}
 	}}
 	counts, err := b.Redact(context.Background())
-	if err != nil || !reflect.DeepEqual(counts, redacted(1100, 1100)) {
-		t.Fatalf("Redact = %v, %v; want %v", counts, err, redacted(1100, 1100))
+	if err != nil || !reflect.DeepEqual(counts, redacted(1100)) {
+		t.Fatalf("Redact = %v, %v; want %v", counts, err, redacted(1100))
 	}
 }
 
-// A run stopped after its first write leaves every row whole, rewritten with
-// its parts gone or as stored with them, and the next run finishes the rest.
+// A run stopped after its first write leaves every row whole, its parts beside
+// it, and the next run finishes the rest.
 func TestRedactStoppedIsFinishedByTheNextRun(t *testing.T) {
 	store := seedOlderCalls(t, 1100)
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	counts, err := (&Backfiller{Store: store, Pause: stop}).Redact(ctx)
-	if !errors.Is(err, context.Canceled) || !reflect.DeepEqual(counts, []RedactCount{{"calls.input", 500, nil}, {"command_parts", 500, nil}}) {
-		t.Fatalf("stopped Redact = %v, %v; want 500 inputs, 500 parts and context.Canceled", counts, err)
+	if !errors.Is(err, context.Canceled) || !reflect.DeepEqual(counts, []RedactCount{{"calls.input", 500, nil}, {"command_parts", 0, nil}}) {
+		t.Fatalf("stopped Redact = %v, %v; want 500 inputs and context.Canceled", counts, err)
 	}
-	if got := olderLeft(t, store); got != [3]int{600, 600, 0} {
-		t.Fatalf("after the stop: older calls, parts, older calls without parts = %v, want [600 600 0]", got)
+	if got := olderLeft(t, store); got != [3]int{600, 1100, 0} {
+		t.Fatalf("after the stop: older calls, parts, older calls without parts = %v, want [600 1100 0]", got)
 	}
 	counts, err = (&Backfiller{Store: store}).Redact(context.Background())
-	if err != nil || !reflect.DeepEqual(counts, redacted(600, 600)) {
-		t.Fatalf("next Redact = %v, %v; want %v", counts, err, redacted(600, 600))
+	if err != nil || !reflect.DeepEqual(counts, redacted(600)) {
+		t.Fatalf("next Redact = %v, %v; want %v", counts, err, redacted(600))
 	}
-	if got := olderLeft(t, store); got != [3]int{} {
-		t.Fatalf("after the next run: %v, want nothing left", got)
+	if got := olderLeft(t, store); got != [3]int{0, 1100, 0} {
+		t.Fatalf("after the next run: %v, want no older call left and every part", got)
 	}
 }
 
@@ -395,8 +395,8 @@ func TestRedactDoesNotOverwriteARowChangedSinceItWasRead(t *testing.T) {
 		}
 	}}
 	counts, err := b.Redact(context.Background())
-	if err != nil || !reflect.DeepEqual(counts, redacted(1099, 1099)) {
-		t.Fatalf("Redact = %v, %v; want %v", counts, err, redacted(1099, 1099))
+	if err != nil || !reflect.DeepEqual(counts, redacted(1099)) {
+		t.Fatalf("Redact = %v, %v; want %v", counts, err, redacted(1099))
 	}
 	var input string
 	var parts int
@@ -440,5 +440,102 @@ func TestRedactZeroesRemovedTextAndEmptiesTheLog(t *testing.T) {
 	}
 	if n := held(); n != 0 {
 		t.Fatalf("%s and its log hold the removed text %d times, want 0", store.path, n)
+	}
+}
+
+// A rewritten call keeps what was found when it was parsed, the files since
+// deleted and those only its cut heredoc named, and loses the cut text from its
+// args; parts that are not the command's are deleted, to be parsed again.
+func TestRedactKeepsTheFilesOfARewrittenCall(t *testing.T) {
+	store := openTestStore(t)
+	for _, stmt := range []string{
+		`INSERT INTO calls (tool_use_id, tool, ts, cwd, input) VALUES
+			('toolu_1', 'Bash', 1, '/tmp/demo-proj', '{"command":"git commit -m private-message && python3 - <<EOF\nopen(1)\nEOF\nmytool gone.txt"}'),
+			('toolu_2', 'Bash', 2, '/tmp/demo-proj', '{"command":"git commit -m private-message"}'),
+			('toolu_3', 'Bash', 3, '/tmp/demo-proj', '{"command":"F=~/notes; { echo private-message ~/a; } >> $F/run.md"}')`,
+		`INSERT INTO command_parts (tool_use_id, seq, lang, program, args, files, parse_status, parser) VALUES
+			('toolu_1', 0, 'sh', 'git', '["commit","-m","private-message"]', '[]', 'ok', 9),
+			('toolu_1', 1, 'python', 'python3', '["-"]', '["in-the-script"]', 'ok', 9),
+			('toolu_1', 2, 'sh', 'mytool', '["gone.txt"]', '["gone"]', 'ok', 9),
+			('toolu_2', 0, 'sh', 'git', '["commit","-m","private-message"]', '[]', 'ok', 9),
+			('toolu_2', 1, 'sh', 'other', '["private-message"]', '[]', 'ok', 9),
+			('toolu_3', 0, 'sh', '', '[]', '["run.md"]', 'ok', 9),
+			('toolu_3', 1, 'sh', 'echo', '["private-message","/tmp/demo-home/a"]', '[]', 'ok', 9)`,
+	} {
+		if _, err := store.DB().Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := (&Backfiller{Store: store, Home: "/tmp/demo-home"}).Redact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := store.DB().QueryRow(`SELECT group_concat(tool_use_id || args || files, ' ') FROM (SELECT * FROM command_parts ORDER BY tool_use_id, seq)`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := `toolu_1["commit","-m","[cut]"][] toolu_1["-"]["in-the-script"] toolu_1["gone.txt"]["gone"] toolu_3[]["run.md"] toolu_3["[cut]","[cut]"][]`; got != want {
+		t.Errorf("parts = %s, want %s", got, want)
+	}
+}
+
+// Whatever Check finds, Redact clears, in any text column, but for a value it
+// cannot read, which stays named; a key is cut the same in every table.
+func TestRedactClearsWhatCheckFinds(t *testing.T) {
+	store, ctx := openTestStore(t), context.Background()
+	const address, key = "demo@" + "example.test", "sk-" + "inventedinventedinvented"
+	columns, err := textColumns(ctx, store.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	filled := map[string]bool{}
+	for table, names := range columns {
+		if _, err := store.DB().Exec(fmt.Sprintf("INSERT INTO %s DEFAULT VALUES", table)); err != nil {
+			continue // a table with a column that must be given
+		}
+		filled[table] = true
+		for _, name := range names {
+			if name == "input" || name == "detail" { // those two hold JSON, below
+				continue
+			}
+			if _, err := store.DB().Exec(fmt.Sprintf("UPDATE %s SET %s = ?", table, name), "to "+address+" with "+key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, stmt := range []string{
+		`INSERT INTO sessions (session_id, model) VALUES ('s-` + address + `', 'm')`,
+		`INSERT INTO turns (event_id, event, session_id) VALUES ('of-the-session', 'Stop', 's-` + address + `')`,
+		`INSERT INTO calls (tool_use_id, tool, input, file_path) VALUES ('t1', 'Grep', '{"pattern":"` + key + `","path":"/tmp/` + address + `"}', '/tmp/a ` + key + `')`,
+		`INSERT INTO calls (tool_use_id, tool, input) VALUES ('t2', 'Bash', '{"command":"echo ` + key + `')`,
+		`INSERT INTO events (event_id, event, detail) VALUES ('e1', 'InstructionsLoaded', '{"model":"\n` + address + `","trigger_file_path":"/tmp/` + address + `"}')`,
+		`INSERT INTO command_parts (tool_use_id, seq, args, parser) VALUES ('t3', 0, '["\n` + address + `","` + key + `"]', 9)`,
+	} {
+		if _, err := store.DB().Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if len(filled) < 5 {
+		t.Fatalf("only %v took a value: the case proves little", filled)
+	}
+	if _, err := (&Backfiller{Store: store}).Redact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	left, err := Check(ctx, store.DB())
+	want := []Finding{
+		{Column: "calls.input", What: "a value that could not be read, so is unchecked", N: 1},
+	}
+	if err != nil || !reflect.DeepEqual(left, want) {
+		t.Errorf("left = %+v, %v; want %+v", left, err, want)
+	}
+	var got string
+	if err := store.DB().QueryRow(`SELECT session_id FROM turns JOIN sessions USING (session_id) WHERE event_id = 'of-the-session'`).Scan(&got); err != nil || !strings.HasPrefix(got, "[cut-") {
+		t.Errorf("the turn's session = %q, %v; want it joined by its cut key", got, err)
+	}
+	if err := store.DB().QueryRow(`SELECT (SELECT input || file_path FROM calls WHERE tool_use_id = 't1') || (SELECT input FROM calls WHERE tool_use_id = 't2')
+		|| (SELECT detail FROM events WHERE event_id = 'e1') || (SELECT args FROM command_parts WHERE tool_use_id = 't3')`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"path":"/tmp/` + address + `","pattern":"[cut]"}/tmp/a [cut]{"command":"echo [cut]{"model":"\n[cut]","trigger_file_path":"/tmp/` + address + `"}["\n` + address + `","[cut]"]`; got != want {
+		t.Errorf("rows = %s\nwant   %s", got, want)
 	}
 }

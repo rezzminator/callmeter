@@ -614,7 +614,7 @@ func seedEveryTable(t *testing.T, store *Store, tag string, ts int64) {
 	err := store.Batch(ctx, func(tx *Tx) error {
 		if err := tx.UpsertCall(ctx, Call{
 			ToolUseID: "toolu_" + tag, SessionID: Ptr("sess_" + tag), TS: Ptr(ts), Tool: Ptr("Bash"),
-			Input: Ptr(`{"command":"secret"}`), Error: Ptr("boom " + tag), Cwd: Ptr("/tmp/demo-proj"),
+			Input: Ptr(Sanitized(`{"command":"secret"}`)), Error: Ptr("boom " + tag), Cwd: Ptr("/tmp/demo-proj"),
 		}, Overwrite); err != nil {
 			return err
 		}
@@ -634,7 +634,7 @@ func seedEveryTable(t *testing.T, store *Store, tag string, ts int64) {
 		for i, event := range []string{"Notification", EventSubagentStart, EventSubagentStop} {
 			if _, err := tx.InsertEvent(ctx, Event{
 				EventID: fmt.Sprintf("event_%s_%d", tag, i), Event: event, TS: ts + int64(i), SessionID: Ptr("sess_" + tag),
-				AgentID: Ptr("agent_" + tag), Detail: Ptr(`{"level":"info"}`),
+				AgentID: Ptr("agent_" + tag), Detail: Ptr(Sanitized(`{"level":"info"}`)),
 			}); err != nil {
 				return err
 			}

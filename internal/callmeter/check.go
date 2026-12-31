@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/rezzminator/callmeter/internal/pluginlog"
@@ -19,31 +21,21 @@ type Finding struct {
 // checkBatch bounds one read, so a scan of a large store never pins the WAL.
 const checkBatch = 2000
 
-// commandOrPathColumns are the column names, in any table, that hold a command
-// or a path: stored as typed, so an email address in one is kept by design.
-var commandOrPathColumns = map[string]bool{
-	"input": true, "program": true, "args": true, "files": true,
-	"file_path": true, "path": true, "cwd": true, "transcript_path": true,
-	"seat_dir": true, "config_dir": true, "home_dir": true,
-}
-
-// Check reads every text column for a pluginlog.StoreSensitive value, and every
-// column Redact rewrites for a value today's rules would change or cannot
-// read. It writes nothing and returns counts, never a value.
+// Check reads every text column for a pluginlog.StoreSensitive value, and
+// every column with a rule of its own for a value the rule would change or
+// cannot read. The door (storedText) lets none of them in and Redact clears
+// those stored before it, but for a value that cannot be read. It writes
+// nothing and returns counts, never a value.
 func Check(ctx context.Context, db *sql.DB) ([]Finding, error) {
 	var findings []Finding
-	columns, err := textColumns(ctx, db)
+	sensitive, err := sensitiveColumns(ctx, db)
 	if err != nil {
-		return nil, fmt.Errorf("list the text columns: %w", err)
+		return nil, err
 	}
-	for _, c := range columns {
-		counts, err := checkColumn(ctx, db, c[0], c[1])
-		if err != nil {
-			return nil, fmt.Errorf("check %s.%s: %w", c[0], c[1], err)
-		}
+	for _, c := range sensitive {
 		for _, kind := range []string{pluginlog.KindEmail, pluginlog.KindSecret} {
-			if counts[kind] > 0 {
-				findings = append(findings, Finding{Column: c[0] + "." + c[1], What: kind, N: counts[kind]})
+			if c.kinds[kind] > 0 {
+				findings = append(findings, Finding{Column: c.column, What: kind, N: c.kinds[kind]})
 			}
 		}
 	}
@@ -66,32 +58,79 @@ func Check(ctx context.Context, db *sql.DB) ([]Finding, error) {
 	return findings, nil
 }
 
-func textColumns(ctx context.Context, db *sql.DB) (columns [][2]string, err error) {
+// sensitiveColumn is a text column ("table.column") that holds what
+// pluginlog.StoreSensitive names, and how many values of each kind.
+type sensitiveColumn struct {
+	column string
+	kinds  map[string]int64
+}
+
+// sensitiveColumns finds them in one pass over each table, whatever its number
+// of columns: a pass reads the whole table from the disk.
+func sensitiveColumns(ctx context.Context, db *sql.DB) (found []sensitiveColumn, err error) {
+	tables, err := textColumns(ctx, db)
+	if err != nil {
+		return nil, fmt.Errorf("list the text columns: %w", err)
+	}
+	for _, table := range slices.Sorted(maps.Keys(tables)) {
+		columns := tables[table]
+		counts, err := checkTable(ctx, db, table, columns)
+		if err != nil {
+			return nil, fmt.Errorf("check %s: %w", table, err)
+		}
+		for i, kinds := range counts {
+			if len(kinds) > 0 {
+				found = append(found, sensitiveColumn{table + "." + columns[i], kinds})
+			}
+		}
+	}
+	return found, nil
+}
+
+// textColumns is the text columns of each table.
+func textColumns(ctx context.Context, db *sql.DB) (columns map[string][]string, err error) {
 	rows, err := db.QueryContext(ctx, `SELECT m.name, p.name FROM sqlite_master m, pragma_table_info(m.name) p
 		WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND upper(p.type) LIKE '%TEXT%' ORDER BY m.name, p.cid`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, rows.Close()) }()
+	columns = map[string][]string{}
 	for rows.Next() {
-		var c [2]string
-		if err := rows.Scan(&c[0], &c[1]); err != nil {
+		var table, column string
+		if err := rows.Scan(&table, &column); err != nil {
 			return nil, err
 		}
-		columns = append(columns, c)
+		columns[table] = append(columns[table], column)
 	}
 	return columns, rows.Err()
 }
 
-func checkColumn(ctx context.Context, db *sql.DB, table, column string) (map[string]int64, error) {
+// marked is the SQL condition a value of column must meet to hold what
+// StoreSensitive finds.
+func marked(column string) string {
 	marks := make([]string, len(pluginlog.Marks))
 	for i, mark := range pluginlog.Marks {
-		marks[i] = fmt.Sprintf(`"%s" LIKE '%%%s%%'`, column, mark)
+		marks[i] = fmt.Sprintf(`instr("%s", '%s')`, column, mark)
 	}
-	query := fmt.Sprintf(`SELECT rowid, CAST("%s" AS TEXT) FROM "%s" WHERE rowid > ? AND (%s) ORDER BY rowid LIMIT %d`,
-		column, table, strings.Join(marks, " OR "), checkBatch)
-	counts := map[string]int64{}
-	after := int64(-1 << 62)
+	return "(" + strings.Join(marks, " OR ") + ")"
+}
+
+// checkTable counts, for each of columns, its values of each kind.
+func checkTable(ctx context.Context, db *sql.DB, table string, columns []string) ([]map[string]int64, error) {
+	values, conditions := make([]string, len(columns)), make([]string, len(columns))
+	for i, column := range columns {
+		values[i], conditions[i] = fmt.Sprintf(`CAST("%s" AS TEXT)`, column), marked(column)
+	}
+	query := fmt.Sprintf(`SELECT rowid, %s FROM "%s" WHERE rowid > ? AND (%s) ORDER BY rowid LIMIT %d`,
+		strings.Join(values, ", "), table, strings.Join(conditions, " OR "), checkBatch)
+	counts := make([]map[string]int64, len(columns))
+	texts, after := make([]sql.NullString, len(columns)), int64(-1<<62)
+	into := []any{&after}
+	for i := range texts {
+		counts[i] = map[string]int64{}
+		into = append(into, &texts[i])
+	}
 	for {
 		rows, err := db.QueryContext(ctx, query, after)
 		if err != nil {
@@ -99,13 +138,14 @@ func checkColumn(ctx context.Context, db *sql.DB, table, column string) (map[str
 		}
 		n := 0
 		for rows.Next() {
-			var value string
-			if err := rows.Scan(&after, &value); err != nil {
+			if err := rows.Scan(into...); err != nil {
 				return nil, errors.Join(err, rows.Close())
 			}
 			n++
-			for _, kind := range pluginlog.StoreSensitive(value, commandOrPathColumns[column]) {
-				counts[kind]++
+			for i, text := range texts {
+				for _, kind := range pluginlog.StoreSensitive(text.String, commandOrPathColumns[columns[i]]) {
+					counts[i][kind]++
+				}
 			}
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
@@ -129,7 +169,7 @@ func checkRedaction(ctx context.Context, db *sql.DB, r redaction) (older, unread
 		if err := rows.Scan(&key, &aux, &value); err != nil {
 			return 0, 0, err
 		}
-		switch again, rewriteErr := r.rewrite(aux, value); {
+		switch again, rewriteErr := r.judge(aux, value); {
 		case rewriteErr != nil:
 			unread++
 		case again != value:

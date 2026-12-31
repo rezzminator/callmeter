@@ -178,19 +178,20 @@ func (t *Tx) InsertReading(ctx context.Context, r Reading) (added bool, err erro
 	if !t.complete {
 		return false, fmt.Errorf("callmeter store %s: meter reading %s not stored: the schema is incomplete", t.path, r.Meter)
 	}
+	id := func(key string) bound { return bound{column: "meter_readings.reading_id", value: key} }
 	// The keys of one window share its prefix; "}" sorts right after "|".
 	var fell bool
-	from := r.window()
+	from, to := id(r.window()), id(strings.TrimSuffix(r.window(), "|")+"}")
 	if err := t.tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(used_percentage) > ?, 0) FROM meter_readings
 		WHERE reading_id >= ? AND reading_id < ? AND ts < ?`,
-		r.UsedPercentage, from, strings.TrimSuffix(from, "|")+"}", r.TS).Scan(&fell); err != nil {
+		r.UsedPercentage, from, to, r.TS).Scan(&fell); err != nil {
 		return false, fmt.Errorf("callmeter store %s: read the window of meter reading %s: %w", t.path, r.Meter, err)
 	}
 	if fell && r.SessionID != nil {
 		var redraw bool
 		if err := t.tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT used_percentage = ? FROM meter_readings
 			WHERE reading_id >= ? AND reading_id < ? AND ts < ? AND session_id = ? ORDER BY ts DESC LIMIT 1), 0)`,
-			r.UsedPercentage, from, strings.TrimSuffix(from, "|")+"}", r.TS, *r.SessionID).Scan(&redraw); err != nil {
+			r.UsedPercentage, from, to, r.TS, *r.SessionID).Scan(&redraw); err != nil {
 			return false, fmt.Errorf("callmeter store %s: read the chat's last meter reading %s: %w", t.path, r.Meter, err)
 		}
 		if redraw {
@@ -200,8 +201,8 @@ func (t *Tx) InsertReading(ctx context.Context, r Reading) (added bool, err erro
 	result, err := t.tx.ExecContext(ctx, `INSERT OR IGNORE INTO meter_readings
 		(reading_id, ts, meter, used_percentage, resets_at, account_uuid, organization_uuid, rate_limit_tier, seat_dir, host, session_id)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.key(fell), r.TS, r.Meter, r.UsedPercentage, r.ResetsAt, nullable(r.Account.UUID), nullable(r.Account.OrganizationUUID),
-		nullable(r.Account.RateLimitTier), r.SeatDir, r.Host, r.SessionID)
+		id(r.key(fell)), r.TS, r.Meter, r.UsedPercentage, r.ResetsAt, nullable(r.Account.UUID), nullable(r.Account.OrganizationUUID),
+		nullable(r.Account.RateLimitTier), bound{column: "meter_readings.seat_dir", value: r.SeatDir}, r.Host, r.SessionID)
 	if err != nil {
 		return false, fmt.Errorf("callmeter store %s: insert meter reading %s: %w", t.path, r.Meter, err)
 	}

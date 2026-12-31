@@ -35,9 +35,6 @@ const (
 	KeepMax
 )
 
-// ErrorLimit is how many characters of a failed call's error text are kept.
-const ErrorLimit = 500
-
 // PendingPrefix starts a provisional request key.
 const PendingPrefix = "pending:"
 
@@ -59,12 +56,12 @@ type Call struct {
 	PromptID        *string
 	TS              *int64 // Unix ms UTC; always KeepMin, whatever the upsert's mode
 	Tool            *string
-	Input           *string // SanitizeInput's output
+	Input           *Sanitized
 	Cwd             *string
 	DurationMS      *int64
 	Failed          *bool
 	IsInterrupt     *bool
-	Error           *string // cut to ErrorLimit characters on write
+	Error           *string // stored as SanitizeError makes it
 	BytesReal       *int64
 	BytesDelivered  *int64
 	PersistedPath   *string
@@ -162,6 +159,9 @@ type column struct {
 	mode  *Mode
 }
 
+// of is c's value bound to its column of table.
+func (c column) of(table string) bound { return bound{column: table + "." + c.name, value: c.value} }
+
 func add[T any](columns []column, name string, value *T) []column {
 	if value == nil {
 		return columns
@@ -200,9 +200,7 @@ func (c Call) columns() []column {
 		interrupt = Ptr(true)
 	}
 	cs = add(cs, "is_interrupt", interrupt)
-	if c.Error != nil {
-		cs = append(cs, column{name: "error", value: cut(*c.Error, ErrorLimit)})
-	}
+	cs = add(cs, "error", c.Error)
 	cs = add(cs, "bytes_real", c.BytesReal)
 	cs = add(cs, "bytes_delivered", c.BytesDelivered)
 	cs = add(cs, "persisted_path", c.PersistedPath)
@@ -269,18 +267,9 @@ func (a Agent) columns() []column {
 	return add(cs, "seat_dir", a.SeatDir)
 }
 
-// cut keeps the first limit characters of s.
-func cut(s string, limit int) string {
-	runes := []rune(s)
-	if len(runes) <= limit {
-		return s
-	}
-	return string(runes[:limit])
-}
-
 // Tx is one write transaction: every write of one event goes through one Tx.
 type Tx struct {
-	tx       *sql.Tx
+	tx       door
 	path     string
 	complete bool // the store has every table and column of its schema (Store.SchemaComplete)
 	onCommit []func()
@@ -347,7 +336,7 @@ func (s *Store) BatchHeld(ctx context.Context, held func(), fn func(*Tx) error) 
 	if held != nil {
 		held()
 	}
-	wrapped := &Tx{tx: tx, path: s.path, complete: s.SchemaComplete(), owner: s.owner}
+	wrapped := &Tx{tx: door{tx}, path: s.path, complete: s.SchemaComplete(), owner: s.owner}
 	if err := fn(wrapped); err != nil {
 		return errors.Join(err, tx.Rollback())
 	}
@@ -481,7 +470,7 @@ func (t *Tx) upsertCall(ctx context.Context, c Call, mode Mode) error {
 	if c.Cwd == nil && c.Input == nil {
 		return t.upsert(ctx, "calls", "tool_use_id", c.ToolUseID, c.columns(), mode)
 	}
-	var cwd, input sql.NullString
+	var cwd, input sql.Null[asStored]
 	err := t.tx.QueryRowContext(ctx, "SELECT cwd, input FROM calls WHERE tool_use_id = ?", c.ToolUseID).Scan(&cwd, &input)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("callmeter store %s: read parse inputs of %q: %w", t.path, c.ToolUseID, err)
@@ -704,7 +693,7 @@ func (t *Tx) upsertWhere(
 	for _, c := range columns {
 		names = append(names, c.name)
 		marks = append(marks, "?")
-		values = append(values, c.value)
+		values = append(values, c.of(table))
 		sets = append(sets, mergeSet(table, c.name, mode, c.mode))
 	}
 	conflict := "DO NOTHING"
@@ -922,7 +911,7 @@ func (t *Tx) settleRequest(ctx context.Context, r Request, toolUseIDs []string, 
 			} else {
 				sets = append(sets, c.name+" = ?")
 			}
-			values = append(values, c.value)
+			values = append(values, c.of("requests"))
 		}
 		condition, args := guard("")
 		result, err := t.tx.ExecContext(ctx,
@@ -1051,9 +1040,9 @@ func (t *Tx) ReplaceCommandParts(ctx context.Context, toolUseID string, parts []
 			toolUseID,
 			part.Seq,
 			nullString(part.Lang),
-			nullString(part.Program),
-			args,
-			files,
+			bound{column: "command_parts.program", value: nullString(part.Program)},
+			bound{column: "command_parts.args", value: args},
+			bound{column: "command_parts.files", value: files},
 			nullString(part.ParseStatus),
 			part.Conditional,
 			part.Parser,
@@ -1070,7 +1059,7 @@ func (t *Tx) CallStillReads(ctx context.Context, toolUseID, input, cwd string) (
 	var same bool
 	if err := t.tx.QueryRowContext(ctx,
 		"SELECT EXISTS (SELECT 1 FROM calls WHERE tool_use_id = ? AND COALESCE(input, '') = ? AND COALESCE(cwd, '') = ?)",
-		toolUseID, input, cwd,
+		toolUseID, asStored(input), asStored(cwd),
 	).Scan(&same); err != nil {
 		return false, fmt.Errorf("callmeter store %s: read the input of %q again: %w", t.path, toolUseID, err)
 	}
@@ -1399,7 +1388,8 @@ func (t *Tx) PutMarks(ctx context.Context, sessionID, agentID, seatDir string, n
 	fail := func(what string, err error) error {
 		return fmt.Errorf("callmeter store %s: write %s of %q: %w", t.path, what, sessionID, err)
 	}
-	prepare := func(query string) (*sql.Stmt, error) { return t.tx.PrepareContext(ctx, query) }
+	seat := bound{column: "sessions.seat_dir", value: nullable(seatDir)}
+	prepare := func(query string) (*doorStmt, error) { return t.tx.PrepareContext(ctx, query) }
 	if len(m.Compactions) > 0 {
 		stmt, err := prepare(`INSERT OR IGNORE INTO compactions
 			(entry_id, session_id, agent_id, ts, trigger, pre_tokens, post_tokens, cumulative_dropped_tokens, duration_ms, seat_dir)
@@ -1409,7 +1399,7 @@ func (t *Tx) PutMarks(ctx context.Context, sessionID, agentID, seatDir string, n
 		}
 		for _, c := range m.Compactions {
 			_, err := stmt.ExecContext(ctx, c.EntryID, sessionID, nullable(agentID), markTS(c.TS), nullable(c.Trigger),
-				c.PreTokens, c.PostTokens, c.CumulativeDroppedTokens, c.DurationMS, nullable(seatDir))
+				c.PreTokens, c.PostTokens, c.CumulativeDroppedTokens, c.DurationMS, seat)
 			if err != nil {
 				return errors.Join(fail("compactions", err), stmt.Close())
 			}
@@ -1436,11 +1426,11 @@ func (t *Tx) PutMarks(ctx context.Context, sessionID, agentID, seatDir string, n
 		writeAll := func() error {
 			for _, h := range m.StopHooks {
 				if _, err := hooks.ExecContext(ctx, h.EntryID, sessionID, nullable(agentID), nullable(h.PromptID), markTS(h.TS),
-					h.HookCount, h.HookErrors, nullable(seatDir)); err != nil {
+					h.HookCount, h.HookErrors, seat); err != nil {
 					return err
 				}
 				for i, run := range h.Hooks {
-					if _, err := runs.ExecContext(ctx, h.EntryID, i+1, markTS(h.TS), run.Name, run.CommandBytes, run.DurationMS); err != nil {
+					if _, err := runs.ExecContext(ctx, h.EntryID, i+1, markTS(h.TS), bound{"stop_hook_runs.name", hookRow(h.EntryID, i+1), run.Name}, run.CommandBytes, run.DurationMS); err != nil {
 						return err
 					}
 				}
@@ -1460,7 +1450,7 @@ func (t *Tx) PutMarks(ctx context.Context, sessionID, agentID, seatDir string, n
 		}
 		for _, d := range m.TurnDurations {
 			_, err := stmt.ExecContext(ctx, d.EntryID, sessionID, nullable(agentID), nullable(d.PromptID), markTS(d.TS),
-				d.DurationMS, d.MessageCount, d.BackgroundAgents, nullable(seatDir))
+				d.DurationMS, d.MessageCount, d.BackgroundAgents, seat)
 			if err != nil {
 				return errors.Join(fail("turn durations", err), stmt.Close())
 			}
@@ -1487,7 +1477,7 @@ func (t *Tx) PutMarks(ctx context.Context, sessionID, agentID, seatDir string, n
 				seat_dir = COALESCE(excluded.seat_dir, session_costs.seat_dir)
 			WHERE excluded.wall_ms IS NULL OR session_costs.wall_ms IS NULL OR excluded.wall_ms >= session_costs.wall_ms`,
 			sessionID, now, m.Cost.Started, m.Cost.CostUSD, m.Cost.APIMS, m.Cost.APINoRetryMS, m.Cost.ToolMS, m.Cost.WallMS,
-			modelCosts, nullable(seatDir)); err != nil {
+			modelCosts, seat); err != nil {
 			return fail("session cost", err)
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1007,7 +1008,7 @@ func (s *Store) BatchIfFree(ctx context.Context, fn func(*Tx) error) (written bo
 		return false, fmt.Errorf("callmeter store %s: begin transaction: %w", s.path, err)
 	}
 	defer outcome.Locked()()
-	if err := fn(&Tx{tx: tx, path: s.path, complete: s.SchemaComplete()}); err != nil {
+	if err := fn(&Tx{tx: door{tx}, path: s.path, complete: s.SchemaComplete()}); err != nil {
 		return false, errors.Join(err, tx.Rollback())
 	}
 	if err := tx.Commit(); err != nil {
@@ -1045,7 +1046,7 @@ func (s *Store) shortenBusyWait(ctx context.Context, conn *sql.Conn, millis int6
 // (Store.SchemaComplete false) keeps the ones it has.
 func (t *Tx) AddFault(ctx context.Context, f Fault) error {
 	columns, values := "ts, session_id, tool_use_id, stage, error", "?1, ?2, ?3, ?4, ?5"
-	args := []any{f.TS, nullString(f.SessionID), nullString(f.ToolUseID), f.Stage, f.Error}
+	args := []any{f.TS, nullString(f.SessionID), nullString(f.ToolUseID), f.Stage, bound{"faults.error", f.Stage, f.Error}}
 	if t.complete {
 		columns, values = columns+", op, outcome, cause, agent_id", values+", ?6, ?7, ?8, ?9"
 		args = append(args, nullString(f.Op), nullString(string(f.Outcome)), nullString(string(f.Cause)), nullString(f.AgentID))
@@ -1054,8 +1055,8 @@ func (t *Tx) AddFault(ctx context.Context, f Fault) error {
 	if f.Once {
 		// Decided under the write lock by the statement itself, through
 		// faults_session_stage, so two hooks of a session cannot both write it;
-		// the row may hold the text as Redact rewrote it.
-		args = append(args, sanitizeFault(f.Stage, f.Error))
+		// the row may hold the text as an older version stored it.
+		args = append(args, asStored(f.Error))
 		query += fmt.Sprintf(" WHERE NOT EXISTS (SELECT 1 FROM faults WHERE session_id IS ?2 AND stage = ?4 AND error IN (?5, ?%d))", len(args))
 	}
 	if _, err := t.tx.ExecContext(ctx, query, args...); err != nil {
@@ -1153,9 +1154,27 @@ func (t pruneTable) inArchive() string {
 func (t pruneTable) archiveMatch(columns []string) string {
 	matches := make([]string, len(columns))
 	for i, column := range columns {
-		matches[i] = fmt.Sprintf("a.%[1]s IS %[2]s.%[1]s", column, t.name)
+		matches[i] = fmt.Sprintf("a.%s IS %s", column, t.stored(column))
 	}
 	return strings.Join(matches, " AND ")
+}
+
+// stored is the SQL of a column's value as the archive holds it: a text an
+// older version stored goes through the door (storedText) on its way.
+func (t pruneTable) stored(column string) string {
+	kept := archiveTables[t.name]
+	if at := slices.Index(kept.columns, column); at < 0 || !strings.Contains(kept.definitions[at], " TEXT") {
+		return t.name + "." + column
+	}
+	return storedSQL(t.name, column)
+}
+
+func (t pruneTable) storedColumns() []string {
+	var columns []string
+	for _, column := range archiveTables[t.name].columns {
+		columns = append(columns, t.stored(column))
+	}
+	return columns
 }
 
 // predicateArgs is the cutoff as the argument of a predicate that takes it, and
@@ -1426,6 +1445,7 @@ func (s *Store) archiveExpired(ctx context.Context, conn *sql.Conn, archivePath 
 	}
 	for _, table := range pruneTables {
 		columns := strings.Join(archiveTables[table.name].columns, ", ")
+		values := strings.Join(table.storedColumns(), ", ")
 		predicate := table.archivePredicate()
 		match := table.archiveMatch(table.key)
 		if table.verb == "REPLACE" {
@@ -1436,7 +1456,7 @@ func (s *Store) archiveExpired(ctx context.Context, conn *sql.Conn, archivePath 
 			err := s.pruneTransaction(ctx, conn, "BEGIN", "phase 1 (archive)", func() error {
 				result, err := conn.ExecContext(ctx, fmt.Sprintf(
 					"INSERT OR %s INTO archive.%s (%s) SELECT %s FROM %s WHERE (%s) AND NOT EXISTS (SELECT 1 FROM archive.%s a WHERE %s) LIMIT %d",
-					table.verb, table.name, columns, columns, table.name, predicate, table.name, match, pruneChunk,
+					table.verb, table.name, columns, values, table.name, predicate, table.name, match, pruneChunk,
 				), predicateArgs(predicate, cutoff)...)
 				if err != nil {
 					return fmt.Errorf("archive %s: %w", table.name, err)

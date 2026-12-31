@@ -58,7 +58,7 @@ func (s *Store) eachOmpFile(ctx context.Context, where string, args []any, take 
 // PutOmpFile stores how far f was read.
 func (t *Tx) PutOmpFile(ctx context.Context, f OmpFile) error {
 	_, err := t.exec(ctx, "keep the place in omp file "+f.ID, "INSERT OR REPLACE INTO omp_files ("+ompFileColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		f.ID, f.Session, f.Path, f.Size, f.MTime, f.ReadTo, f.LastEntry, f.State)
+		f.ID, f.Session, bound{column: "omp_files.path", value: f.Path}, f.Size, f.MTime, f.ReadTo, f.LastEntry, f.State)
 	return err
 }
 
@@ -85,7 +85,7 @@ func (t *Tx) PutCallFiles(ctx context.Context, toolUseID string, ts int64, files
 	for i, f := range files {
 		if _, err := t.exec(ctx, "keep a file of call "+toolUseID, `INSERT INTO call_files
 			(tool_use_id, seq, ts, tool, file_path, file_bytes, file_bytes_before, lines_added, lines_removed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			toolUseID, i+1, ts, f.Tool, f.Path, f.Bytes, f.BytesBefore, f.LinesAdded, f.LinesRemoved); err != nil {
+			toolUseID, i+1, ts, f.Tool, bound{column: "call_files.file_path", value: f.Path}, f.Bytes, f.BytesBefore, f.LinesAdded, f.LinesRemoved); err != nil {
 			return err
 		}
 	}

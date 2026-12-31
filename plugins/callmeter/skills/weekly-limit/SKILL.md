@@ -18,4 +18,4 @@ allowed-tools: Bash
 4. When a note says a machine is `NOT counted` or its spend is not counted, say the figures read low and give the fix: the machine's ssh name as an argument, or in `hosts` of callmeter's `config.json` to count it every time.
 5. On exit code 1 or 2, show its stderr verbatim and stop.
 
-A `note:` line naming `callmeter redact` is for the user to act on: never run that command yourself.
+A `note:` line naming `callmeter redact` is for the user: rows an older version stored, or a bug to report. Never run that command yourself: it removes text for good.

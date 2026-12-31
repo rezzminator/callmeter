@@ -32,6 +32,7 @@ async function load(options: { file?: string; entries?: object[]; edit?: (text: 
 	delete (globalThis as Record<symbol, unknown>)[Symbol.for("callmeter.omp")];
 	process.env.CALLMETER_BIN = binary;
 	process.env.PLUGIN_LOG_DIR = dir;
+	process.env.XDG_STATE_HOME = dir; // no installed callmeter is found
 	const path = join(dir, "extension.ts");
 	writeFileSync(path, options.edit?.(source) ?? source);
 	const on: Record<string, Handler> = {};
@@ -75,8 +76,19 @@ test("a binary that disappears leaves omp's event loop running", async () => {
 	await on.message_end({}, ctx);
 	await Bun.sleep(20); // never comes back when the extension spins
 	await on.session_shutdown({}, ctx);
-	expect(readFileSync(join(dir, "callmeter", "missed.log"), "utf8")).toContain("binary not run");
+	expect(readFileSync(join(dir, "callmeter", "missed.log"), "utf8")).toMatch(/binary not run \(pid \d+\)\tchat\n/);
 });
+
+for (const [what, id] of [["an address", "demo@" + "example.test"], ["a token", "gh" + "p_inventedinvented"]]) {
+	test(`a lost run is never named by ${what}`, async () => {
+		const { on, ctx } = await load();
+		rmSync(binary);
+		const named = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => id } };
+		await on.session_start({}, named);
+		await on.session_shutdown({}, named);
+		expect(readFileSync(join(dir, "callmeter", "missed.log"), "utf8")).toMatch(/^\d+\tomp\tbinary not run \(pid \d+\)\t\n$/);
+	});
+}
 
 test("limits are a login's, with every window's header and nothing else", async () => {
 	const { on, commands, ctx } = await load();

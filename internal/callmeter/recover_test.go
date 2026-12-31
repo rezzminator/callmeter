@@ -638,7 +638,7 @@ func TestRecoverQuietRebuildsAnUnrecordedCall(t *testing.T) {
 		}
 		call := row(t, q.store, "calls", "tool_use_id = 'toolu_lost'")
 		if call == nil || call["source"] != SourceTranscript || call["tool"] != "Bash" || call["request_id"] != "msg_lost" || call["session_id"] != "sess-1" ||
-			call["prompt_id"] != "prompt-1" || call["cwd"] != "/tmp/demo-proj" || call["ts"] != start.Add(6*time.Second).UnixMilli() || call["input"] != input || call["agent_id"] != nil {
+			call["prompt_id"] != "prompt-1" || call["cwd"] != "/tmp/demo-proj" || call["ts"] != start.Add(6*time.Second).UnixMilli() || call["input"] != string(input) || call["agent_id"] != nil {
 			t.Fatalf("rebuilt call = %v, want the transcript's session, tool, request, prompt, ts, cwd, sanitized input and source %q", call, SourceTranscript)
 		}
 		if request := row(t, q.store, "requests", "request_id = 'msg_lost'"); request == nil || request["calls"] != int64(1) {

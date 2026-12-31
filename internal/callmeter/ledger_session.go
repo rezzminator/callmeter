@@ -278,7 +278,7 @@ func (s *Store) batchWithin(ctx context.Context, fn func(*Tx) error) (err error)
 	if err != nil {
 		return fmt.Errorf("callmeter store %s: begin transaction: %w", s.path, err)
 	}
-	if err := fn(&Tx{tx: tx, path: s.path, complete: s.SchemaComplete()}); err != nil {
+	if err := fn(&Tx{tx: door{tx}, path: s.path, complete: s.SchemaComplete()}); err != nil {
 		return errors.Join(err, tx.Rollback())
 	}
 	if err := tx.Commit(); err != nil {

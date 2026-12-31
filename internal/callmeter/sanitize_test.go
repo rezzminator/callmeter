@@ -90,7 +90,7 @@ func TestSanitizeInput(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := SanitizeInput(c.tool, json.RawMessage(c.raw))
+			got, err := inputText(c.tool, json.RawMessage(c.raw))
 			if err != nil {
 				t.Fatalf("SanitizeInput: %v", err)
 			}
@@ -103,8 +103,8 @@ func TestSanitizeInput(t *testing.T) {
 
 func TestSanitizeInputRejectsNonObject(t *testing.T) {
 	for _, raw := range []string{``, `null`, `[1]`, `"text"`, `{"broken"`} {
-		if got, err := SanitizeInput("Bash", json.RawMessage(raw)); err == nil {
-			t.Errorf("SanitizeInput(%q) = %q, want an error", raw, got)
+		if got, err := inputText("Bash", json.RawMessage(raw)); err == nil {
+			t.Errorf("inputText(%q) = %q, want an error", raw, got)
 		}
 	}
 }
@@ -158,7 +158,7 @@ func TestSanitizeDetail(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := SanitizeDetail(json.RawMessage(c.raw), c.omit)
+			got, err := detailText(json.RawMessage(c.raw), c.omit)
 			if err != nil {
 				t.Fatalf("SanitizeDetail: %v", err)
 			}
@@ -171,8 +171,8 @@ func TestSanitizeDetail(t *testing.T) {
 
 func TestSanitizeDetailRejectsNonContainer(t *testing.T) {
 	for _, raw := range []string{``, `null`, `"text"`, `12`, `{"broken"`} {
-		if got, err := SanitizeDetail(json.RawMessage(raw), nil); err == nil {
-			t.Errorf("SanitizeDetail(%q) = %q, want an error", raw, got)
+		if got, err := detailText(json.RawMessage(raw), nil); err == nil {
+			t.Errorf("detailText(%q) = %q, want an error", raw, got)
 		}
 	}
 }
@@ -226,7 +226,7 @@ func TestSanitizeInputCutsHeredocBodies(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := SanitizeInput("Bash", raw)
+			got, err := inputText("Bash", raw)
 			if err != nil {
 				t.Fatalf("SanitizeInput: %v", err)
 			}
@@ -270,13 +270,13 @@ func TestSanitizeInputUnsplittableCommandKeepsOnlyItsSize(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := SanitizeInput("Bash", raw)
+		got, err := inputText("Bash", raw)
 		if err != nil {
 			t.Fatalf("SanitizeInput: %v", err)
 		}
 		want := `{"command_bytes":` + strconv.Itoa(len(command)) + `}`
 		if got != want {
-			t.Errorf("SanitizeInput(%q) = %s, want %s", command, got, want)
+			t.Errorf("inputText(%q) = %s, want %s", command, got, want)
 		}
 	}
 }
@@ -306,7 +306,7 @@ func TestSanitizeInputSizesFreeText(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := SanitizeInput(c.tool, json.RawMessage(c.raw))
+			got, err := inputText(c.tool, json.RawMessage(c.raw))
 			if err != nil {
 				t.Fatalf("SanitizeInput: %v", err)
 			}
@@ -337,7 +337,7 @@ func TestSanitizeInputSizesKeptFieldContainers(t *testing.T) {
 		for shape, value := range values {
 			t.Run(name+" "+shape, func(t *testing.T) {
 				raw := `{"` + name + `":` + value + `,"timeout":3}`
-				got, err := SanitizeInput("Read", json.RawMessage(raw))
+				got, err := inputText("Read", json.RawMessage(raw))
 				if err != nil {
 					t.Fatalf("SanitizeInput: %v", err)
 				}
@@ -361,7 +361,7 @@ func TestSanitizeInputSizesEveryMCPString(t *testing.T) {
 	const secret = "SENTINEL_MCP"
 	raw := `{"to":"alice@` + secret + `.example","type":"` + secret + `_TYPE","model":"` + secret + `_MODEL",` +
 		`"url":"https://x.example/cb?token=` + secret + `","path":"/tmp/` + secret + `","limit":3,"all":true,"none":null}`
-	got, err := SanitizeInput("mcp__x__y", json.RawMessage(raw))
+	got, err := inputText("mcp__x__y", json.RawMessage(raw))
 	if err != nil {
 		t.Fatalf("SanitizeInput: %v", err)
 	}
@@ -390,7 +390,7 @@ func TestSanitizeInputCutsURLQueryAndFragment(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := SanitizeInput("WebFetch", json.RawMessage(c.raw))
+			got, err := inputText("WebFetch", json.RawMessage(c.raw))
 			if err != nil {
 				t.Fatalf("SanitizeInput: %v", err)
 			}
@@ -400,7 +400,7 @@ func TestSanitizeInputCutsURLQueryAndFragment(t *testing.T) {
 			if strings.Contains(got, "SENTINEL") {
 				t.Errorf("SanitizeInput kept the userinfo, query or fragment: %s", got)
 			}
-			again, err := SanitizeInput("WebFetch", json.RawMessage(got))
+			again, err := inputText("WebFetch", json.RawMessage(got))
 			if err != nil || again != got {
 				t.Errorf("sanitized again = %s, %v; want the same bytes", again, err)
 			}
@@ -445,7 +445,7 @@ func TestSanitizeInputCutsCommandContent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := SanitizeInput("Bash", raw)
+			got, err := inputText("Bash", raw)
 			if err != nil {
 				t.Fatalf("SanitizeInput: %v", err)
 			}
@@ -476,7 +476,7 @@ func TestSanitizeInputCutsCommandContent(t *testing.T) {
 			if fields.HeredocBytes != c.heredoc {
 				t.Fatalf("heredoc_bytes = %d, want %d (input %s)", fields.HeredocBytes, c.heredoc, got)
 			}
-			again, err := SanitizeInput("Bash", json.RawMessage(got))
+			again, err := inputText("Bash", json.RawMessage(got))
 			if err != nil {
 				t.Fatalf("SanitizeInput again: %v", err)
 			}
@@ -485,10 +485,23 @@ func TestSanitizeInputCutsCommandContent(t *testing.T) {
 			}
 		})
 	}
-	for _, field := range []string{"file_path", "pattern"} {
-		raw := `{"` + field + `":"` + key + `"}`
-		if got, err := SanitizeInput("Grep", json.RawMessage(raw)); err != nil || got != raw {
-			t.Errorf("SanitizeInput of a %s = %q, %v; want it left alone", field, got, err)
+	// A key in a path, a pattern or a label is cut as one in a command is: the
+	// weekly check finds it in any of them.
+	for _, field := range []string{"file_path", "pattern", "type", "url"} {
+		got, err := inputText("Grep", json.RawMessage(`{"`+field+`":"a `+key+`"}`))
+		if want := `{"` + field + `":"a [cut]"}`; err != nil || got != want {
+			t.Errorf("SanitizeInput of a %s = %q, %v; want %s", field, got, err, want)
 		}
 	}
+}
+
+// inputText and detailText are the sanitizers' output as text.
+func inputText(tool string, raw json.RawMessage) (string, error) {
+	got, err := SanitizeInput(tool, raw)
+	return string(got), err
+}
+
+func detailText(raw json.RawMessage, omit map[string]bool) (string, error) {
+	got, err := SanitizeDetail(raw, omit)
+	return string(got), err
 }

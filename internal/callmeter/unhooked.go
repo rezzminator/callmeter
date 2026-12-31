@@ -536,7 +536,7 @@ func (t *Tx) insertUnhooked(ctx context.Context, file unhookedFile, request unho
 				api_request_id = COALESCE(excluded.api_request_id, api_request_id)
 			WHERE excluded.output_tokens > COALESCE(output_tokens, -1)`,
 		request.MessageID, file.session, at, row.Model, row.InputTokens, row.CacheReadTokens, row.CacheCreationTokens,
-		row.CacheCreation5mTokens, row.CacheCreation1hTokens, row.OutputTokens, nullable(account), file.home, row.APIRequestID,
+		row.CacheCreation5mTokens, row.CacheCreation1hTokens, row.OutputTokens, nullable(account), bound{column: "unhooked_requests.home_dir", value: file.home}, row.APIRequestID,
 		engine, request.micros); err != nil {
 		return fmt.Errorf("callmeter store %s: insert unhooked request %q: %w", t.path, request.MessageID, err)
 	}
@@ -560,7 +560,7 @@ func (t *Tx) insertUnhooked(ctx context.Context, file unhookedFile, request unho
 // markUnhookedRead records that the transcript was read at its size and time.
 func (t *Tx) markUnhookedRead(ctx context.Context, file unhookedFile) error {
 	if _, err := t.tx.ExecContext(ctx, "INSERT OR REPLACE INTO unhooked_files (path, ts, size) VALUES (?, ?, ?)",
-		file.path, file.written, file.size); err != nil {
+		bound{column: "unhooked_files.path", value: file.path}, file.written, file.size); err != nil {
 		return fmt.Errorf("callmeter store %s: mark an unhooked transcript read: %w", t.path, err)
 	}
 	return nil

@@ -24,7 +24,7 @@ func TestAnImportedClaudeChatLeavesClaudesRowsAlone(t *testing.T) {
 		n := func(v int64) *int64 { return &v }
 		for _, err := range []error{
 			store.UpsertCall(ctx, callmeter.Call{ToolUseID: "toolu_c", SessionID: p("claude"), RequestID: p("msg_c"), TS: n(epoch - 5000), Tool: p("Bash"),
-				Input: p(`{"command":"make"}`), Cwd: p("/claude"), DurationMS: n(7), BytesReal: n(3), BytesDelivered: n(3), Failed: callmeter.Ptr(false)}, callmeter.Overwrite),
+				Input: callmeter.Ptr(callmeter.Sanitized(`{"command":"make"}`)), Cwd: p("/claude"), DurationMS: n(7), BytesReal: n(3), BytesDelivered: n(3), Failed: callmeter.Ptr(false)}, callmeter.Overwrite),
 			store.UpsertRequest(ctx, callmeter.Request{RequestID: "msg_c", SessionID: p("claude"), TS: n(epoch - 5500), Model: p("claude-opus-5-6"), InputTokens: n(1),
 				OutputTokens: n(5), Calls: n(1), Pending: callmeter.Ptr(false), AccountUUID: p("claudes-own")}, callmeter.Overwrite),
 			store.ReplaceCommandParts(ctx, "toolu_c", []callmeter.CommandPart{{Lang: "sh", Program: "make", ParseStatus: "ok", Parser: 9}}),

@@ -43,7 +43,7 @@ func TestInsertEventDedupsOnEventID(t *testing.T) {
 	store := openTestStore(t)
 	event := Event{
 		EventID: "abc123", Event: "Notification", TS: 5, SessionID: Ptr("sess-1"), PromptBytes: Ptr(int64(42)),
-		Detail: Ptr(`{"level":"info"}`),
+		Detail: Ptr(Sanitized(`{"level":"info"}`)),
 	}
 	var inserted []bool
 	if err := store.Batch(ctx, func(tx *Tx) error {
@@ -149,7 +149,7 @@ func TestInsertTurnDedupsOnEventID(t *testing.T) {
 	store := openTestStore(t)
 	turn := Turn{
 		EventID: "def456", Event: "Stop", TS: 9, SessionID: Ptr("sess-1"), LastAssistantMessageBytes: Ptr(int64(120)),
-		StopHookActive: Ptr(true), BackgroundTasks: Ptr(`[{"id":"b1"}]`),
+		StopHookActive: Ptr(true), BackgroundTasks: Ptr(Sanitized(`[{"id":"b1"}]`)),
 	}
 	var inserted []bool
 	if err := store.Batch(ctx, func(tx *Tx) error {
@@ -762,7 +762,7 @@ func TestRecoverTurnEndStop(t *testing.T) {
 	t.Run("the prompt's StopFailure is there", func(t *testing.T) {
 		store := openTestStore(t)
 		putRows(t, store, []Event{promptEvent("u1", "s1", 100),
-			{EventID: "hook", Event: EventStopFailure, TS: 120, SessionID: Ptr("s1"), Detail: Ptr(`{}`)}}, nil)
+			{EventID: "hook", Event: EventStopFailure, TS: 120, SessionID: Ptr("s1"), Detail: Ptr(Sanitized(`{}`))}}, nil)
 		if recoverEnd(t, store, stop("s1", 150)) {
 			t.Error("RecoverTurnEnd rebuilt a Stop for a turn that ended on a StopFailure")
 		}
@@ -930,7 +930,7 @@ func TestRecoverTurnEndStopFailure(t *testing.T) {
 		store := openTestStore(t)
 		putRows(t, store, []Event{
 			promptEvent("u1", "s1", 100),
-			{EventID: "hook", Event: "StopFailure", TS: 120, SessionID: Ptr("s1"), Detail: Ptr(`{}`)},
+			{EventID: "hook", Event: "StopFailure", TS: 120, SessionID: Ptr("s1"), Detail: Ptr(Sanitized(`{}`))},
 		}, nil)
 		if recoverRun(t, store, "s1", 150) {
 			t.Error("RecoverTurnEnd of a StopFailure inserted beside the hook's own StopFailure")
@@ -979,13 +979,13 @@ func TestDropRecoveredTurnEnd(t *testing.T) {
 	recoverRun(t, store, "s2", 150)
 	putRows(t, store, []Event{
 		promptEvent("u2", "s1", 300),
-		{EventID: "hook", Event: "StopFailure", TS: 360, SessionID: Ptr("s1"), Detail: Ptr(`{"x":1}`)},
+		{EventID: "hook", Event: "StopFailure", TS: 360, SessionID: Ptr("s1"), Detail: Ptr(Sanitized(`{"x":1}`))},
 	}, nil)
 	// u2's recovered twin, stored by hand: the hook's row beside it would have
 	// refused the recovery itself.
 	if err := store.Batch(ctx, func(tx *Tx) error {
 		_, err := tx.InsertEvent(ctx, Event{
-			EventID: "twin", Event: "StopFailure", TS: 350, SessionID: Ptr("s1"), Detail: Ptr(RecoveredDetail),
+			EventID: "twin", Event: "StopFailure", TS: 350, SessionID: Ptr("s1"), Detail: Ptr(Sanitized(RecoveredDetail)),
 		})
 		return err
 	}); err != nil {
@@ -1059,7 +1059,7 @@ func TestTurnEndOfALaterPromptIgnoresAnEarlierPromptsLateStop(t *testing.T) {
 	store := openTestStore(t)
 	putRows(t, store,
 		[]Event{promptEvent("u1", "s1", 100), promptEvent("u2", "s1", 200),
-			{EventID: "stop-u1", Event: EventStop, TS: 210, SessionID: Ptr("s1"), PromptID: Ptr("p-u1"), Detail: Ptr(`{}`)}},
+			{EventID: "stop-u1", Event: EventStop, TS: 210, SessionID: Ptr("s1"), PromptID: Ptr("p-u1"), Detail: Ptr(Sanitized(`{}`))}},
 		[]Turn{{EventID: "stop-u1", Event: EventStop, SessionID: Ptr("s1"), PromptID: Ptr("p-u1"), TS: 210}})
 
 	var missing int

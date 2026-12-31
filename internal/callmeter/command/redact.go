@@ -25,28 +25,29 @@ const RedactUsage = `usage: callmeter redact [--check]
   for an email address, a secret's shape or a field never declared, and print
   where and how many, never the value; changes nothing. In the store a secret starts a token and has 16 or
   more characters after its prefix, and an address in a command or a path is not
-  counted: those are stored as typed.
-  without it: rewrite the rows already stored, in the store and in archive.db,
-  under the privacy rules (heredoc bodies and
+  counted: those are stored as typed. Nothing --check finds is ever written: a finding was stored by an
+  older version, or is a bug
+  without it: remove what --check finds, for good, then check again. Rows are
+  rewritten as they are written today (heredoc bodies and
   secrets cut out of Bash commands, free text and tool output replaced by its size), in
-  short writes so hooks go on recording, and print the rows changed per column and
-  the longest write; a run stopped halfway is finished by the next; never run automatically`
+  short writes so hooks go on recording, and a value in a log is overwritten where it stands. It prints the rows
+  changed per column, the longest write and what is left; a run stopped halfway is finished by the next; never run automatically`
 
 // Redact is `callmeter redact`: callmeter.Backfiller.Redact over the store and
-// archive.db under
-// CALLMETER_HOME, printing the rows changed per column. args starts with
-// "redact". It returns the process exit code: 0 done (or no store to
-// rewrite), 1 a store or archive error, 2 usage.
+// archive.db under CALLMETER_HOME and pluginlog.Cut over both log folders,
+// then the check. args starts with "redact". It returns the process exit code:
+// 0 done (or another run is at it), 1 a store, archive or log error, 2 usage.
 func Redact(args []string, stdout, stderr io.Writer, getenv paths.Getenv) int {
+	const where = "internal/callmeter/command/redact.go#Redact"
 	check := len(args) == 2 && args[0] == "redact" && args[1] == "--check"
 	if !check && (len(args) != 1 || args[0] != "redact") {
 		Say(stderr, "%v", RedactUsage)
-		pluginLog(stderr, getenv, "info", "usage-refused", "internal/callmeter/command/redact.go#Redact", "invalid redact arguments")
+		pluginLog(stderr, getenv, "info", "usage-refused", where, "invalid redact arguments")
 		return 2
 	}
 	home, err := paths.Home(getenv)
 	if err != nil {
-		sayFailed(stderr, getenv, "error", "redact-failed", "internal/callmeter/command/redact.go#Redact", err, "callmeter redact")
+		sayFailed(stderr, getenv, "error", "redact-failed", where, err, "callmeter redact")
 		return 1
 	}
 	path := paths.Store(home)
@@ -54,21 +55,43 @@ func Redact(args []string, stdout, stderr io.Writer, getenv paths.Getenv) int {
 	if check {
 		return redactCheck(home, path, archive, stdout, stderr, getenv)
 	}
+	lock, err := selfcheck.Lock(home, "redact.lock")
+	if err != nil {
+		sayFailed(stderr, getenv, "error", "redact-failed", where, err, "callmeter redact")
+		return 1
+	}
+	if lock == nil {
+		fmt.Fprintln(stdout, "callmeter redact: another run is at it, nothing to do")
+		return 0
+	}
+	defer func() { _ = lock.Close() }() // and with it the lock
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		fmt.Fprintf(stdout, "callmeter redact: no store at %s, nothing to rewrite\n", path)
 	} else if err != nil {
-		sayFailed(stderr, getenv, "error", "store-failed", "internal/callmeter/command/redact.go#Redact", err, "callmeter redact: store %s", path)
+		sayFailed(stderr, getenv, "error", "store-failed", where, err, "callmeter redact: store %s", path)
 		return 1
 	} else if code := redactFile(path, callmeter.OpenDB, stdout, stderr, getenv); code != 0 {
 		return code
 	}
-	if _, err := os.Stat(archive); errors.Is(err, fs.ErrNotExist) {
-		return 0
-	} else if err != nil {
-		sayFailed(stderr, getenv, "error", "store-failed", "internal/callmeter/command/redact.go#Redact", err, "callmeter redact: archive %s", archive)
+	if _, err := os.Stat(archive); err == nil {
+		if code := redactFile(archive, callmeter.OpenArchive, stdout, stderr, getenv); code != 0 {
+			return code
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		sayFailed(stderr, getenv, "error", "store-failed", where, err, "callmeter redact: archive %s", archive)
 		return 1
 	}
-	return redactFile(archive, callmeter.OpenArchive, stdout, stderr, getenv)
+	for _, dir := range logDirs(getenv) {
+		cut, err := pluginlog.Cut(dir)
+		for _, f := range logFindings(dir, cut) {
+			fmt.Fprintf(stdout, "%s: %d lines cleaned of %s\n", f.Column, f.N, f.What)
+		}
+		if err != nil {
+			sayFailed(stderr, getenv, "error", "redact-failed", where, err, "callmeter redact: the logs")
+			return 1
+		}
+	}
+	return redactCheck(home, path, archive, stdout, stderr, getenv)
 }
 
 // redactFile rewrites one database, the store or its archive, and prints its
@@ -82,6 +105,7 @@ func redactFile(path string, open func(context.Context, string) (*callmeter.Stor
 		return 1
 	}
 	b, pauseErr := pausingBackfiller(ctx, db, 0)
+	b.Home = getenv("HOME")
 	counts, err := b.Redact(ctx)
 	var emptied bool
 	if err == nil {
@@ -92,14 +116,14 @@ func redactFile(path string, open func(context.Context, string) (*callmeter.Stor
 		err = errors.Join(err, fmt.Errorf("close store %s: %w", path, closeErr))
 	}
 	if err != nil {
-		sayFailed(stderr, getenv, "error", "redact-failed", "internal/callmeter/command/redact.go#redactFile", err, "callmeter redact (rows already rewritten stay rewritten; run it again to finish)")
+		sayFailed(stderr, getenv, "error", "redact-failed", where, err, "callmeter redact (rows already rewritten stay rewritten; run it again to finish)")
 		return 1
 	}
 	fmt.Fprintf(stdout, "callmeter redact: %s\n", path)
 	for _, c := range counts {
 		what := "rows rewritten"
 		if c.Column == "command_parts" {
-			what = "rows deleted (parsed again by the next report)"
+			what = "rows changed with their command"
 		}
 		fmt.Fprintf(stdout, "%-15s %d %s\n", c.Column, c.Rows, what)
 		if len(c.Unreadable) > 0 {
@@ -114,8 +138,9 @@ func redactFile(path string, open func(context.Context, string) (*callmeter.Stor
 	return 0
 }
 
-// redactCheck is `callmeter redact --check`: it stores how many it found, for
-// doctor to say. A store or log it cannot read is exit 1 and stores nothing.
+// redactCheck is `callmeter redact --check`, and how `callmeter redact` ends:
+// it stores what it found, for doctor and the reports to say. A store or log it
+// cannot read is exit 1 and stores nothing.
 func redactCheck(home, path, archive string, stdout, stderr io.Writer, getenv paths.Getenv) int {
 	const where = "internal/callmeter/command/redact.go#redactCheck"
 	findings, err := findSensitive(path, archive, getenv)
@@ -125,8 +150,10 @@ func redactCheck(home, path, archive string, stdout, stderr io.Writer, getenv pa
 	}
 	result := selfcheck.Redact{TS: clock.Real.Now().UnixMilli()}
 	for _, f := range findings {
-		fmt.Fprintf(stdout, "%s holds %s: %d\n", f.Column, f.What, f.N)
+		line := fmt.Sprintf("%s holds %s: %d", f.Column, f.What, f.N)
+		fmt.Fprintln(stdout, line)
 		result.Found += f.N
+		result.Where = append(result.Where, line)
 	}
 	fmt.Fprintf(stdout, "callmeter redact --check: %d found\n", result.Found)
 	if err := selfcheck.Write(selfcheck.RedactPath(home), result); err != nil {
@@ -170,22 +197,31 @@ func findSensitive(path, archive string, getenv paths.Getenv) (findings []callme
 		f.Column = callmeter.ArchiveFile + " " + f.Column
 		findings = append(findings, f)
 	}
-	dirs := []string{paths.LogDir(getenv), pluginlog.Dir("", getenv("HOME"), "callmeter")}
-	if dirs[1] == dirs[0] {
-		dirs = dirs[:1]
-	}
-	for _, dir := range dirs {
-		if dir == "" {
-			continue
-		}
+	for _, dir := range logDirs(getenv) {
 		found, err := pluginlog.Check(dir)
 		if err != nil {
 			return nil, err
 		}
-		keys := slices.SortedFunc(maps.Keys(found), func(a, b [2]string) int { return slices.Compare(a[:], b[:]) })
-		for _, k := range keys {
-			findings = append(findings, callmeter.Finding{Column: filepath.Join(dir, k[0]), What: k[1], N: found[k]})
-		}
+		findings = append(findings, logFindings(dir, found)...)
 	}
 	return findings, nil
+}
+
+// logDirs is every folder callmeter logs to: the one this process logs under
+// and the default one under HOME.
+func logDirs(getenv paths.Getenv) (dirs []string) {
+	for _, dir := range []string{paths.LogDir(getenv), pluginlog.Dir("", getenv("HOME"), "callmeter")} {
+		if dir != "" && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
+// logFindings is found, the counts of the log folder dir, in the order of its files.
+func logFindings(dir string, found map[[2]string]int64) (findings []callmeter.Finding) {
+	for _, k := range slices.SortedFunc(maps.Keys(found), func(a, b [2]string) int { return slices.Compare(a[:], b[:]) }) {
+		findings = append(findings, callmeter.Finding{Column: filepath.Join(dir, k[0]), What: k[1], N: found[k]})
+	}
+	return findings
 }

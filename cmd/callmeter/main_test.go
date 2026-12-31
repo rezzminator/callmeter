@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,8 +39,9 @@ func scriptedPayloads(t *testing.T, home, proj string) []string {
 // cli is one binary invocation over a scratch state home.
 type cli struct {
 	t     *testing.T
-	state string // CALLMETER_HOME
-	user  string // HOME
+	state string            // CALLMETER_HOME
+	user  string            // HOME
+	env   map[string]string // beside the two
 }
 
 func newCLI(t *testing.T) cli {
@@ -57,6 +59,7 @@ func (c cli) logs() string { return filepath.Join(c.user, ".local", "state", "ca
 func (c cli) run(stdin string, args ...string) (code int, stdout, stderr string) {
 	c.t.Helper()
 	env := map[string]string{paths.EnvHome: c.state, "HOME": c.user}
+	maps.Copy(env, c.env)
 	var out, errs bytes.Buffer
 	code = run(args, strings.NewReader(stdin), &out, &errs, func(name string) string { return env[name] })
 	return code, out.String(), errs.String()
@@ -399,7 +402,7 @@ func TestRedactRewritesTheStoreAndPrintsCounts(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("redact = %d, stderr %q", code, stderr)
 	}
-	for _, line := range []string{"calls.input     1 rows rewritten", "calls.error     0 rows rewritten", "events.detail   0 rows rewritten", "command_parts   0 rows deleted"} {
+	for _, line := range []string{"calls.input     1 rows rewritten", "calls.error     0 rows rewritten", "events.detail   0 rows rewritten", "command_parts   0 rows changed with their command"} {
 		if !strings.Contains(stdout, line) {
 			t.Errorf("redact stdout lacks %q:\n%s", line, stdout)
 		}

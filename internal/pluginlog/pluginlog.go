@@ -329,10 +329,13 @@ func rotate(path string) (bool, error) {
 	return true, nil
 }
 
-// AppendLine appends raw, one row ending in a newline, on its own line: after an append cut short (a full disk) it
-// starts with a newline, in the same write, so the torn row is the only one lost. It creates the file 0600; the
-// directory is the caller's.
+// AppendLine appends raw, one row ending in a newline, on its own line: after
+// an append cut short (a full disk) it starts with a newline, in the same
+// write, so the torn row is the only one lost. What no log may hold is
+// overwritten first (Fit). It creates the file 0600; the directory is the
+// caller's.
 func AppendLine(path string, raw []byte) error {
+	raw = Fit(path, raw)
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)

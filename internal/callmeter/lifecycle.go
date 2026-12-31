@@ -47,7 +47,7 @@ type Event struct {
 	CommandName    *string
 	TaskID         *string
 	PromptBytes    *int64
-	Detail         *string // sanitized JSON
+	Detail         *Sanitized // sanitized JSON
 	SeatDir        *string
 	Origin         *string // a UserPromptSubmit's PromptOrigin
 }
@@ -121,8 +121,8 @@ type Turn struct {
 	TS                        int64 // Unix ms UTC
 	Effort                    *string
 	PermissionMode            *string
-	BackgroundTasks           *string // sanitized JSON
-	SessionCrons              *string // sanitized JSON
+	BackgroundTasks           *Sanitized
+	SessionCrons              *Sanitized
 	LastAssistantMessageBytes *int64
 	StopHookActive            *bool
 	SeatDir                   *string
@@ -272,7 +272,7 @@ func (t *Tx) RecoverTurnEnd(ctx context.Context, e Event) (bool, error) {
 		e.PromptID = &promptID.String
 	}
 	e.TS = max(e.TS, asked)
-	e.Detail = Ptr(RecoveredDetail)
+	e.Detail = Ptr(Sanitized(RecoveredDetail))
 	inserted, err := t.InsertEvent(ctx, e)
 	if err != nil {
 		return false, fmt.Errorf("recover the %s of session %q: %w", e.Event, session, err)
@@ -389,7 +389,7 @@ func (t *Tx) RecoverAgentStop(ctx context.Context, stop AgentStop) (bool, error)
 	ts := max(stop.TS, started)
 	e := Event{EventID: hex.EncodeToString(sum[:]), Event: EventSubagentStop, TS: ts, SessionID: fromNull(sessionID),
 		AgentID: Ptr(stop.AgentID), AgentType: fromNull(agentType), PromptID: fromNull(promptID),
-		Detail: Ptr(RecoveredDetail), SeatDir: stop.SeatDir}
+		Detail: Ptr(Sanitized(RecoveredDetail)), SeatDir: stop.SeatDir}
 	inserted, err := t.InsertEvent(ctx, e)
 	if err != nil {
 		return false, fmt.Errorf("recover the SubagentStop of agent %q: %w", stop.AgentID, err)
@@ -599,7 +599,7 @@ func (t *Tx) insertEarliest(ctx context.Context, table, keyName, key string, ts 
 	for _, c := range columns {
 		names = append(names, c.name)
 		marks = append(marks, "?")
-		values = append(values, c.value)
+		values = append(values, c.of(table))
 	}
 	result, err := t.tx.ExecContext(ctx, fmt.Sprintf("INSERT OR IGNORE INTO %s (%s) VALUES (%s)",
 		table, strings.Join(names, ", "), strings.Join(marks, ", ")), values...)
@@ -768,7 +768,7 @@ func (t *Tx) TouchSession(ctx context.Context, s Session) error {
 	}
 	for _, c := range append(own, newest...) {
 		names = append(names, c.name, c.name+"_ts")
-		values = append(values, c.value, s.TS)
+		values = append(values, c.of("sessions"), s.TS)
 		// Earliest-run columns take the smaller pair; transcript_path the larger.
 		// Every SET expression reads the row as it was
 		// before this update, so the column and its ts both judge the stored pair.
@@ -784,7 +784,7 @@ func (t *Tx) TouchSession(ctx context.Context, s Session) error {
 	}
 	for _, c := range attended {
 		names = append(names, c.name)
-		values = append(values, c.value)
+		values = append(values, c.of("sessions"))
 		sets = append(sets, mergeSet("sessions", c.name, KeepMax, nil))
 	}
 	marks := strings.TrimSuffix(strings.Repeat("?, ", len(names)), ", ")

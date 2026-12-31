@@ -70,11 +70,12 @@ const mcpToolPrefix = "mcp__"
 // under operand_bytes; a secret left in the command is replaced by the same
 // placeholder (pluginlog.CutStoreSecrets); a command that cannot be cut safely
 // is stored only as command_bytes. Otherwise the command is stored as typed,
-// email addresses included, and so is a path or pattern. Every other
+// email addresses included, and so is a path, pattern or label, a secret in it
+// cut, and one or an address in a field's name too. Every other
 // field (a dropped field, free text, an object or array, a label over
 // LongField) is replaced by its byte length under {name}_bytes. A string's
 // length is its UTF-8 bytes; any other value's is its JSON encoding's.
-func SanitizeInput(tool string, raw json.RawMessage) (string, error) {
+func SanitizeInput(tool string, raw json.RawMessage) (Sanitized, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return "", fmt.Errorf("sanitize %s input: not a JSON object: %w", tool, err)
@@ -89,6 +90,7 @@ func SanitizeInput(tool string, raw json.RawMessage) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("sanitize %s input field %q: %w", tool, name, err)
 		}
+		name = storedName(name)
 		kind := jsonKind(value)
 		switch {
 		case droppedFields[name]:
@@ -102,15 +104,21 @@ func SanitizeInput(tool string, raw json.RawMessage) (string, error) {
 		case mcp:
 			out[name+"_bytes"] = size
 		case keptFields[name] && kind == '"':
-			out[name] = value
+			if out[name], err = withoutSecrets(value); err != nil {
+				return "", fmt.Errorf("sanitize %s input field %q: %w", tool, name, err)
+			}
 		case name == "url" && kind == '"' && size <= LongField:
 			url, err := cutURL(value)
 			if err != nil {
 				return "", fmt.Errorf("sanitize %s input field %q: %w", tool, name, err)
 			}
-			out[name] = url
+			if out[name], err = withoutSecrets(url); err != nil {
+				return "", fmt.Errorf("sanitize %s input field %q: %w", tool, name, err)
+			}
 		case labelFields[name] && kind == '"' && size <= LongField:
-			out[name] = value
+			if out[name], err = withoutSecrets(value); err != nil {
+				return "", fmt.Errorf("sanitize %s input field %q: %w", tool, name, err)
+			}
 		default:
 			out[name+"_bytes"] = size
 		}
@@ -119,7 +127,25 @@ func SanitizeInput(tool string, raw json.RawMessage) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("sanitize %s input: encode: %w", tool, err)
 	}
-	return string(encoded), nil
+	return Sanitized(encoded), nil
+}
+
+// storedName is the name of a field as it is stored: a tool may key its input
+// by an address or a token.
+func storedName(name string) string { return pluginlog.CutStored(name, false, false) }
+
+// withoutSecrets is a JSON string with the secrets in it cut; one that holds
+// none is returned as it arrived.
+func withoutSecrets(value json.RawMessage) (json.RawMessage, error) {
+	var text string
+	if err := json.Unmarshal(value, &text); err != nil {
+		return nil, fmt.Errorf("decode the string: %w", err)
+	}
+	cut := pluginlog.CutStored(text, true, false)
+	if cut == text {
+		return value, nil
+	}
+	return json.Marshal(cut)
 }
 
 // cutURL is a url string without its userinfo, query and fragment, each of
@@ -250,15 +276,20 @@ func ParseFault(seq int, program, message string) string {
 // parseFaultLine is a stored parse fault: `part N (program): message`.
 var parseFaultLine = regexp.MustCompile(`(?s)^part ([0-9]+) \((.*?)\): (.*)$`)
 
+// ledgerFault opens a parse fault of the cost ledger.
+const ledgerFault = "cost ledger: "
+
 // sizedText is free text already stored as ErrorNotStored and its size.
 var sizedText = regexp.MustCompile(`^` + regexp.QuoteMeta(ErrorNotStored) + ` \([0-9]+ bytes\)$`)
 
 // sanitizeFault is the stored form of a fault's error, as Redact rewrites it:
-// a parse fault as ParseFault writes it, and a parse fault of any other shape
-// as ErrorNotStored and its size. Every other stage's error is kept as it is:
-// it is written by callmeter or its wrapper, never quoted from a command.
+// a parse fault as ParseFault writes it, one of the cost ledger as it is (a
+// count, a path and what the system said of it), and a parse fault of any
+// other shape as ErrorNotStored and its size. Every other stage's error is
+// kept as it is: it is written by callmeter or its wrapper, never quoted from
+// a command.
 func sanitizeFault(stage, text string) string {
-	if stage != StageParse || sizedText.MatchString(text) {
+	if stage != StageParse || sizedText.MatchString(text) || strings.HasPrefix(text, ledgerFault) {
 		return text
 	}
 	m := parseFaultLine.FindStringSubmatch(text)
@@ -296,6 +327,9 @@ var detailKeptStrings = map[string]bool{
 	"command_source": true, "expansion_type": true, "task_id": true, "tool_name": true, "tool_use_id": true,
 	"model": true, "file_path": true, "trigger_file_path": true, "schedule": true, "cron": true,
 }
+
+// detailPaths are the detailKeptStrings that are paths, stored as typed.
+var detailPaths = map[string]bool{"file_path": true, "trigger_file_path": true}
 
 // detailLabels are the keys whose string value may be free text (an error
 // body, a reason in words), kept only when it is a label of its event: per
@@ -361,14 +395,14 @@ func detailHead(raw json.RawMessage) (event, tool string) {
 // tool_name is an mcp__ tool keeps no string at all: its keys mean what its
 // server says, as in SanitizeInput. omit names the top-level keys left out.
 // raw must be a JSON object or array.
-func SanitizeDetail(raw json.RawMessage, omit map[string]bool) (string, error) {
+func SanitizeDetail(raw json.RawMessage, omit map[string]bool) (Sanitized, error) {
 	event, tool := detailHead(raw)
 	return sanitizeEventDetail(event, tool, raw, omit)
 }
 
 // sanitizeEventDetail is SanitizeDetail for a payload of event naming tool,
 // which a stored detail no longer names.
-func sanitizeEventDetail(event, tool string, raw json.RawMessage, omit map[string]bool) (string, error) {
+func sanitizeEventDetail(event, tool string, raw json.RawMessage, omit map[string]bool) (Sanitized, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return "", fmt.Errorf("sanitize detail: not a JSON object or array (%d bytes)", len(trimmed))
@@ -384,7 +418,7 @@ func sanitizeEventDetail(event, tool string, raw json.RawMessage, omit map[strin
 	if err := sanitizeValue(&out, trimmed, event, "", false, false, omit, sizeAll); err != nil {
 		return "", fmt.Errorf("sanitize detail: %w", err)
 	}
-	return out.String(), nil
+	return Sanitized(out.String()), nil
 }
 
 // sanitizeValue writes the sanitized form of value, found under key (inside an
@@ -404,7 +438,7 @@ func sanitizeValue(out *bytes.Buffer, value json.RawMessage, event, key string, 
 			return fmt.Errorf("decode the %q string: %w", key, err)
 		}
 		if !sized && keptString(event, key, s) {
-			encoded, err := json.Marshal(s)
+			encoded, err := json.Marshal(pluginlog.CutStored(s, detailPaths[key], false))
 			if err != nil {
 				return fmt.Errorf("encode the %q string: %w", key, err)
 			}
@@ -447,6 +481,7 @@ func sanitizeObject(out *bytes.Buffer, value json.RawMessage, event string, size
 		}
 		first = false
 		fieldSized := sized || sizeAll[name]
+		name = storedName(name)
 		if field[0] == '"' {
 			var s string
 			if err := json.Unmarshal(field, &s); err != nil {

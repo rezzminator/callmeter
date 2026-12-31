@@ -80,6 +80,9 @@ func main() {
 	} else if os.Getenv(hookentry.HandedOverLossEnv) != "" {
 		syscall.CloseOnExec(3) // the held line's lock is this run's alone, not its children's
 	}
+	if len(os.Args) > 1 && os.Args[1] == "redact" { // it reads the whole store beside busy chats
+		selfcheck.LowestPriority(pluginlog.With(context.Background(), pluginlog.Open(version, os.Getenv, os.Stderr).Bind("")))
+	}
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
 }
 

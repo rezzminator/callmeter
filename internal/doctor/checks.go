@@ -561,7 +561,7 @@ func selfCheckLines(env Env, home string) []Line {
 	const fix = "run `callmeter selfcheck`"
 	age := func(ts int64) time.Duration { return max(env.Now.Sub(time.UnixMilli(ts)), 0).Truncate(time.Second) }
 	line := func(check string, ts int64, text string, bad bool, badFix string) Line {
-		text = fmt.Sprintf("%s ago: %s", age(ts), text)
+		text = fmt.Sprintf("last checked %s ago: %s", report.Age(env.Now, ts), text)
 		switch {
 		case age(ts) > staleCheck:
 			return Line{Warn, check, text + "; older than the weekly check allows", fix}
@@ -589,8 +589,12 @@ func selfCheckLines(env Env, home string) []Line {
 	case !found:
 		lines = append(lines, Line{Warn, "redact-check", "the store and logs were never checked", fix})
 	default:
-		lines = append(lines, line("redact-check", redacted.TS, fmt.Sprintf("%d values that must not be stored or logged", redacted.Found), redacted.Found > 0,
-			"run `callmeter redact`, then `callmeter redact --check`"))
+		text := fmt.Sprintf("%d values that must not be stored or logged", redacted.Found)
+		if len(redacted.Where) > 0 {
+			text += ": " + strings.Join(redacted.Where, "; ")
+		}
+		lines = append(lines, line("redact-check", redacted.TS, text, redacted.Found > 0,
+			"none is ever written: `callmeter redact` removes those of an older version; found again after it, it is a callmeter bug: report the line with the plugin version"))
 	}
 	return lines
 }

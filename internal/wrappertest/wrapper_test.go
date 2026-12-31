@@ -1498,6 +1498,8 @@ func TestMissedLineEvent(t *testing.T) {
 		{"a captured payload's session", `{"session_id":"` + uuid + `","transcript_path":"/tmp/demo-home/t.jsonl","cwd":"/tmp/demo-proj","hook_event_name":"StopFailure"}`, "StopFailure", uuid},
 		{"escaped session decoy inside a prompt first", `{"prompt":"say \"session_id\":\"fake\" now","session_id":"` + uuid + `","hook_event_name":"UserPromptSubmit"}`, "UserPromptSubmit", uuid},
 		{"session first of two", `{"session_id":"outer","tool_input":{"session_id":"inner"},"hook_event_name":"PreToolUse"}`, "PreToolUse", "outer"},
+		{"a session shaped as a token", `{"session_id":"gh` + `p_inventedinvented","hook_event_name":"Stop"}`, "Stop", ""},
+		{"a session with such letters inside a word", `{"session_id":"task-inventedinvented","hook_event_name":"Stop"}`, "Stop", "task-inventedinvented"},
 		{"session outside the id alphabet", `{"session_id":"a b\tc","hook_event_name":"Stop"}`, "Stop", ""},
 		{"session not a string", `{"session_id":42,"hook_event_name":"Stop"}`, "Stop", ""},
 		{"keys after a 1 MB value", `{"tool_response":"` + strings.Repeat("x", 1<<20) + `","session_id":"` + uuid + `","hook_event_name":"PostToolUse"}`, "PostToolUse", uuid},

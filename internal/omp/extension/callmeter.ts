@@ -126,11 +126,14 @@ function missedLog(): string {
 	return join(env.PLUGIN_LOG_DIR ? join(env.PLUGIN_LOG_DIR, "callmeter") : join(homedir(), ".local/state/callmeter/logs"), "missed.log");
 }
 
+/** What a line may name a chat by: an id, and none shaped as a key or token (`secret` in internal/pluginlog/redact.go). */
+const ID = /^(?!.*\b(sk-|gh[pousr]_|xox[a-z]-|AKIA|eyJ)[\w.-]{8})[\w.-]+$/;
+
 /** Leaves one line for the next callmeter run to count. */
 function missed(reason: string, session: string): void {
 	const log = missedLog();
 	mkdirSync(dirname(log), { recursive: true, mode: 0o700 });
-	appendFileSync(log, `${Math.floor(Date.now() / 1000)}\tomp\t${reason} (pid ${process.pid})\t${session}\n`, { mode: 0o600 });
+	appendFileSync(log, `${Math.floor(Date.now() / 1000)}\tomp\t${reason} (pid ${process.pid})\t${ID.test(session) ? session : ""}\n`, { mode: 0o600 });
 }
 
 // ── the binary ──────────────────────────────────────────────────────────────

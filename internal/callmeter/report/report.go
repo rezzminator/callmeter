@@ -779,7 +779,7 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
 // OlderRulesNotes is the note every topic ends with while the last privacy
 // check (`callmeter redact --check`, under home) found values that must not be
-// stored or logged: its age, their count and the commands that clear them,
+// stored or logged: its age, their count and what they mean,
 // never their text. None when it found none or has not run yet: doctor names
 // that.
 func OlderRulesNotes(home string, now time.Time) ([]string, error) {
@@ -789,5 +789,5 @@ func OlderRulesNotes(home string, now time.Time) ([]string, error) {
 		return nil, err
 	}
 	return []string{fmt.Sprintf("the last privacy check (%s ago) found %d values that must not be stored or logged; "+
-		"run `callmeter redact`, then `callmeter redact --check`", age(now, result.TS), result.Found)}, nil
+		"none is ever written, so an older version stored them, and `callmeter redact` removes them, or it is a callmeter bug to report", Age(now, result.TS), result.Found)}, nil
 }

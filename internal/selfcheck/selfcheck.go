@@ -48,8 +48,9 @@ type Reconcile struct {
 
 // Redact is the last privacy check: how many values it found that must not be there.
 type Redact struct {
-	TS    int64 `json:"ts"` // Unix ms
-	Found int64 `json:"found"`
+	TS    int64    `json:"ts"` // Unix ms
+	Found int64    `json:"found"`
+	Where []string `json:"where,omitempty"` // the column or file, the kind and the count of each finding, never a value
 }
 
 func dir(home string) string { return filepath.Join(home, "checks") }
@@ -111,18 +112,17 @@ func due(home string, now time.Time) bool {
 	return false
 }
 
-// claim takes the machine's one place: a lock on checks/claim, which the
-// kernel drops when its last holder dies. nil with no error is "not now":
-// another process holds it, the results are fresh, or the last claim is
-// younger than retryAfter. The lock never waits.
-func claim(home string, now time.Time) (*os.File, error) {
-	path := filepath.Join(dir(home), "claim")
+// Lock takes the machine's one place for what name says: a lock on
+// checks/{name}, which the kernel drops when its last holder dies. nil with no
+// error means another process holds it. It never waits.
+func Lock(home, name string) (*os.File, error) {
+	path := filepath.Join(dir(home), name)
 	if err := os.MkdirAll(dir(home), 0o700); err != nil {
-		return nil, fmt.Errorf("selfcheck: claim: %w", err)
+		return nil, fmt.Errorf("selfcheck: %s: %w", name, err)
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("selfcheck: claim: %w", err)
+		return nil, fmt.Errorf("selfcheck: %s: %w", name, err)
 	}
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
@@ -130,6 +130,18 @@ func claim(home string, now time.Time) (*os.File, error) {
 		}
 		return nil, errors.Join(fmt.Errorf("selfcheck: lock %s: %w", path, err), file.Close())
 	}
+	return file, nil
+}
+
+// claim takes the lock on checks/claim. nil with no error is "not now":
+// another process holds it, the results are fresh, or the last claim is
+// younger than retryAfter.
+func claim(home string, now time.Time) (*os.File, error) {
+	file, err := Lock(home, "claim")
+	if err != nil || file == nil {
+		return nil, err
+	}
+	path := file.Name()
 	raw := make([]byte, 32)
 	n, _ := file.ReadAt(raw, 0) // an empty or short file: whatever it holds
 	last, parseErr := strconv.ParseInt(strings.TrimSpace(string(raw[:n])), 10, 64)
@@ -165,18 +177,23 @@ func Start(home, exe string, now time.Time) (started bool, err error) {
 	return true, errors.Join(cmd.Process.Release(), file.Close())
 }
 
+// LowestPriority gives way to everything else on the machine, for what this
+// goroutine does from now on and the processes it starts. Linux keeps the nice
+// value per thread, so the goroutine stays on the one that lowered it.
+func LowestPriority(ctx context.Context) {
+	runtime.LockOSThread()
+	if err := syscall.Setpriority(syscall.PRIO_PROCESS, 0, 19); err != nil {
+		pluginlog.From(ctx).Failed(pluginlog.Row{Level: "warning", Event: "selfcheck-priority-failed", Where: "internal/selfcheck/selfcheck.go#LowestPriority"}, err, nil)
+	}
+}
+
 // Run runs the steps one after another at the lowest priority. A step that
 // fails is logged and the rest still run; its own outcome is counted by the
 // command. It returns 0 when every step ended well, else 1.
 func Run(ctx context.Context, exe string) int {
 	code := 0
-	// Linux keeps the nice value per thread: the steps are started from the
-	// thread that lowered it, so they inherit it.
-	runtime.LockOSThread()
+	LowestPriority(ctx)
 	defer runtime.UnlockOSThread()
-	if err := syscall.Setpriority(syscall.PRIO_PROCESS, 0, 19); err != nil {
-		pluginlog.From(ctx).Failed(pluginlog.Row{Level: "warning", Event: "selfcheck-priority-failed", Where: "internal/selfcheck/selfcheck.go#Run"}, err, nil)
-	}
 	for _, step := range Steps {
 		if err := exec.CommandContext(ctx, exe, step...).Run(); err != nil {
 			code = 1

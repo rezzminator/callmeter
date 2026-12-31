@@ -25,4 +25,4 @@ The topics are `files`, `writes`, `commands`, `context`, `sequences`, `faults`, 
 5. Show its stdout unchanged.
 6. On exit code 1 or 2, show its stderr verbatim and stop.
 
-The report runs through the command above only. A `note:` line naming `callmeter redact` is for the user to act on: never run that command yourself.
+The report runs through the command above only. A `note:` line naming `callmeter redact` is for the user: rows an older version stored, or a bug to report. Never run that command yourself: it removes text for good.

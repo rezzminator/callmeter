@@ -76,7 +76,7 @@ func Look(ctx context.Context, store *callmeter.Store, f Filter, now time.Time) 
 	case !last.Valid:
 		return nil, &NotLooked{Why: "no hook run was ever recorded here"}
 	case !runs.Valid && last.Int64 < since:
-		return nil, &NotLooked{Why: fmt.Sprintf("no hook run %s, the last event is %s old", span, age(now, last.Int64))}
+		return nil, &NotLooked{Why: fmt.Sprintf("no hook run %s, the last event is %s old", span, Age(now, last.Int64))}
 	}
 	losses, err := CountLosses(ctx, store, since)
 	if err != nil {
@@ -103,7 +103,7 @@ func Look(ctx context.Context, store *callmeter.Store, f Filter, now time.Time) 
 		omp = fmt.Sprintf(", omp chats read %d times", ompRuns)
 	}
 	l.line = strings.Join([]string{
-		fmt.Sprintf("looked at: %s, %d hook runs%s%s, last event %s ago", span, runs.Int64, losses.CountedNote(), omp, age(now, last.Int64)),
+		fmt.Sprintf("looked at: %s, %d hook runs%s%s, last event %s ago", span, runs.Int64, losses.CountedNote(), omp, Age(now, last.Int64)),
 		loss, fmt.Sprintf("%d chats without cost", chats), l.Compared}, "; ")
 	return l, nil
 }
@@ -118,15 +118,15 @@ func compared(home string, now time.Time) string {
 	case !found:
 		return "not yet compared with transcripts"
 	}
-	text := fmt.Sprintf("compared with transcripts %s ago, %d of %d differ", age(now, result.TS), result.Differ, result.Compared)
+	text := fmt.Sprintf("compared with transcripts %s ago, %d of %d differ", Age(now, result.TS), result.Differ, result.Compared)
 	if now.Sub(time.UnixMilli(result.TS)) > selfcheck.Every {
 		text += " (over 7 days old)"
 	}
 	return text
 }
 
-// age is how long before now ts was, in one whole unit: days from two days on.
-func age(now time.Time, ts int64) string {
+// Age is how long before now ts was, in one whole unit: days from two days on.
+func Age(now time.Time, ts int64) string {
 	d := max(now.Sub(time.UnixMilli(ts)), 0)
 	switch {
 	case d < time.Minute:

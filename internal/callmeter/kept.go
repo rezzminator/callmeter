@@ -17,7 +17,7 @@ import (
 // keptFile holds the meter readings of runs whose store was out of reach, one
 // JSON line a run, in the plugin log directory: the status line cannot wait for
 // a store, and the reading is what no later run sees again.
-const keptFile = "readings.kept"
+const keptFile = pluginlog.KeptFile
 
 // keptReadings is one line of keptFile.
 type keptReadings struct {

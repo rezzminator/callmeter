@@ -144,13 +144,13 @@ func (run *callmeterRun) promptIsTaskNotification() bool {
 }
 
 // withTrue adds `"key": true` at the end of the JSON object detail.
-func withTrue(detail, key string) string {
+func withTrue(detail callmeter.Sanitized, key string) callmeter.Sanitized {
 	encoded, _ := json.Marshal(key) // a Go string always encodes
-	body := strings.TrimSuffix(detail, "}")
+	body := strings.TrimSuffix(string(detail), "}")
 	if body != "{" {
 		body += ","
 	}
-	return body + string(encoded) + ":true}"
+	return callmeter.Sanitized(body + string(encoded) + ":true}")
 }
 
 // turnOf is this run's turns row: a Stop or SubagentStop. The message text
@@ -246,7 +246,7 @@ func (run *callmeterRun) readWithdrawn() {
 
 // sanitizedList is a payload list as stored; absent or null is NULL, and one
 // that does not sanitize is a payload fault and NULL.
-func (run *callmeterRun) sanitizedList(name string, raw json.RawMessage) *string {
+func (run *callmeterRun) sanitizedList(name string, raw json.RawMessage) *callmeter.Sanitized {
 	if absent(raw) {
 		return nil
 	}

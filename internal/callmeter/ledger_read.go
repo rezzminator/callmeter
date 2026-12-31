@@ -597,7 +597,7 @@ func (t *Tx) keepLedgerFile(ctx context.Context, f *ledgerFile) error {
 			tail = excluded.tail, calls = excluded.calls, faults = excluded.faults, partial = excluded.partial,
 			skipped_ts = excluded.skipped_ts, hours = excluded.hours
 		RETURNING file_id`,
-		f.path, f.kind, f.size, f.mtime, f.readTo, f.tail, f.calls, f.faults, f.partial, f.skipped, hours).Scan(&f.id); err != nil {
+		bound{column: "ledger_files.path", value: f.path}, f.kind, f.size, f.mtime, f.readTo, f.tail, f.calls, f.faults, f.partial, f.skipped, hours).Scan(&f.id); err != nil {
 		return fmt.Errorf("callmeter store %s: keep how far %s was read: %w", t.path, f.path, err)
 	}
 	return nil

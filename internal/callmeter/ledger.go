@@ -239,7 +239,7 @@ type ledgerFill struct{ apiID, messageID string }
 // applies hundreds of thousands of calls, and parsing each statement again for
 // each row was most of the step's time.
 func (t *Tx) applyLedger(ctx context.Context, fills []ledgerFill, overlay, side []ledgerRow) (err error) {
-	prepare := func(query, what string) *sql.Stmt {
+	prepare := func(query, what string) *doorStmt {
 		if err != nil {
 			return nil
 		}
@@ -261,7 +261,7 @@ func (t *Tx) applyLedger(ctx context.Context, fills []ledgerFill, overlay, side 
 		"price requests from the ledger")
 	upsert := prepare(upsertSideCallSQL, "write ledger requests")
 	defer func() {
-		for _, stmt := range []*sql.Stmt{fill, drop, price, upsert} {
+		for _, stmt := range []*doorStmt{fill, drop, price, upsert} {
 			if stmt == nil {
 				continue
 			}
@@ -334,7 +334,7 @@ const sideCallDiffers = `(requests.session_id IS NOT ?2 OR requests.agent_id IS 
 // request of another source holds the call's requestId, the guard the overlay
 // DELETE of applyLedger shares, so a hook that gave a transcript request the
 // call in between leaves it counted once.
-func (t *Tx) upsertSideCall(ctx context.Context, upsert *sql.Stmt, r ledgerRow) error {
+func (t *Tx) upsertSideCall(ctx context.Context, upsert *doorStmt, r ledgerRow) error {
 	if _, err := upsert.ExecContext(ctx, r.sideCallArgs()...); err != nil {
 		return fmt.Errorf("callmeter store %s: write ledger request %q: %w", t.path, r.id, err)
 	}

@@ -49,7 +49,7 @@ func bash(id, s, a string, ts int64, cwd, command string, delivered int64) callm
 	}
 	return callmeter.Call{
 		ToolUseID: id, SessionID: &s, AgentID: &a, TS: &ts, Tool: callmeter.Ptr("Bash"),
-		Input: callmeter.Ptr(string(input)), Cwd: &cwd, BytesDelivered: &delivered,
+		Input: callmeter.Ptr(callmeter.Sanitized(string(input))), Cwd: &cwd, BytesDelivered: &delivered,
 	}
 }
 

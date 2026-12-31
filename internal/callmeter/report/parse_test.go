@@ -170,7 +170,7 @@ func TestEnsureParsedSkipsANonStringCommand(t *testing.T) {
 		t.Run(value, func(t *testing.T) {
 			store := openStore(t)
 			c := bash("b1", "s", "", ms(time.Hour), workDir(t), "", 10)
-			c.Input = callmeter.Ptr(`{"command":` + value + `,"description_bytes":1}`)
+			c.Input = callmeter.Ptr(callmeter.Sanitized(`{"command":` + value + `,"description_bytes":1}`))
 			seed(t, store, c)
 			got, err := EnsureParsed(context.Background(), store, "", nil)
 			if err != nil {
@@ -428,7 +428,7 @@ func TestEnsureParsedSkipsMalformedStoredJSON(t *testing.T) {
 	store := openStore(t)
 	dir := workDir(t, "a.txt")
 	c := bash("b1", "s", "", ms(time.Hour), dir, "", 10)
-	c.Input = callmeter.Ptr("{")
+	c.Input = callmeter.Ptr(callmeter.Sanitized("{"))
 	seed(t, store, c)
 	seed(t, store, bash("b2", "s", "", ms(time.Hour), dir, "cat a.txt", 10))
 	got, err := EnsureParsed(ctx, store, "", nil)

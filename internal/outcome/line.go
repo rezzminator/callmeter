@@ -78,7 +78,7 @@ func holdLine(logs, op, reason string, ids IDs, now time.Time) (held *os.File, p
 	path = fmt.Sprintf("%s%s%d-%d", MissedPath(logs), HandedInfix, os.Getpid(), now.UnixNano())
 	err = syscall.Flock(int(held.Fd()), syscall.LOCK_EX)
 	if err == nil {
-		_, err = held.Write(formatLine(raisedMark, op, reason, ids, now))
+		_, err = held.Write(pluginlog.Fit(path, formatLine(raisedMark, op, reason, ids, now)))
 	}
 	if err == nil {
 		err = os.Rename(held.Name(), path)

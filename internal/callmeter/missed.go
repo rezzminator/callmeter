@@ -355,7 +355,8 @@ func (s *Store) readMissedCount(ctx context.Context, logs string, now time.Time)
 func (c *missedCount) load(ctx context.Context, db interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }, store string) error {
-	err := db.QueryRowContext(ctx, "SELECT raised, read, unnamed FROM missed_counters WHERE path = ?", c.path).Scan(&c.before, &c.read, &c.unnamed)
+	err := db.QueryRowContext(ctx, "SELECT raised, read, unnamed FROM missed_counters WHERE path = ?",
+		asStored(fmt.Sprint(bound{column: "missed_counters.path", value: c.path}.stored()))).Scan(&c.before, &c.read, &c.unnamed)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		path := c.path
 		*c = missedCount{}
@@ -411,7 +412,7 @@ func (t *Tx) settleMissed(ctx context.Context, c missedCount) (written int, err 
 		c.unnamed--
 	}
 	if _, err := t.tx.ExecContext(ctx, `INSERT INTO missed_counters (path, raised, read, unnamed) VALUES (?1, ?2, ?3, ?4)
-		ON CONFLICT(path) DO UPDATE SET raised = ?2, read = ?3, unnamed = ?4`, c.path, c.raised, c.read, c.unnamed); err != nil {
+		ON CONFLICT(path) DO UPDATE SET raised = ?2, read = ?3, unnamed = ?4`, bound{column: "missed_counters.path", value: c.path}, c.raised, c.read, c.unnamed); err != nil {
 		return fail(err)
 	}
 	return written, nil

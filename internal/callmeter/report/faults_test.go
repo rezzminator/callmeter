@@ -12,11 +12,12 @@ import (
 )
 
 func TestFaultsCountsByStageAndStatusThenLatest(t *testing.T) {
+	const ledgerFault = "cost ledger: " // a parse fault kept as it is
 	ctx := context.Background()
 	store := openStore(t)
 	for i, stage := range []string{callmeter.StagePayload, callmeter.StagePayload, callmeter.StageParse} {
 		if err := store.AddFault(ctx, callmeter.Fault{
-			TS: ms(time.Duration(3-i) * time.Hour), Stage: stage, Error: stage + " broke",
+			TS: ms(time.Duration(3-i) * time.Hour), Stage: stage, Error: ledgerFault + stage + " broke",
 		}); err != nil {
 			t.Fatalf("AddFault: %v", err)
 		}
@@ -44,7 +45,7 @@ func TestFaultsCountsByStageAndStatusThenLatest(t *testing.T) {
 			t.Errorf("count %s = %q, want %s (rows %v)", key, counts[key], want, table.Rows)
 		}
 	}
-	if len(latest) != 2 || latest[0] != "parse broke" {
+	if len(latest) != 2 || latest[0] != ledgerFault+"parse broke" {
 		t.Errorf("latest faults = %v, want 2, newest first", latest)
 	}
 }
@@ -286,7 +287,7 @@ func TestFaultsListsRefusals(t *testing.T) {
 	seedEvent(t, store, callmeter.Event{EventID: "s-hook-sf", Event: "StopFailure", TS: ms(7*time.Hour) + 1, SessionID: p("s-hook"), ErrorType: p("oauth_org_not_allowed")})
 	// SessionEnd rebuilt this one from the transcript (RecoverStopFailure): the
 	// row says so, never passing for the hook's own.
-	seedEvent(t, store, callmeter.Event{EventID: "s-built-sf", Event: "StopFailure", TS: ms(time.Hour) + 1, SessionID: p("s-built"), ErrorType: p("rate_limit"), Detail: p(callmeter.RecoveredDetail)})
+	seedEvent(t, store, callmeter.Event{EventID: "s-built-sf", Event: "StopFailure", TS: ms(time.Hour) + 1, SessionID: p("s-built"), ErrorType: p("rate_limit"), Detail: callmeter.Ptr(callmeter.Sanitized(callmeter.RecoveredDetail))})
 	batch(t, store, func(ctx context.Context, tx *callmeter.Tx) error {
 		_, err := tx.InsertTurn(ctx, callmeter.Turn{EventID: "s-done-stop", Event: "Stop", SessionID: p("s-done"), TS: ms(3*time.Hour) + 1})
 		return err

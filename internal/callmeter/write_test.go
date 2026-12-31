@@ -21,7 +21,7 @@ func postToolUse() Call {
 		SessionID:  Ptr("sess-1"),
 		TS:         Ptr(int64(1000)),
 		Tool:       Ptr("Bash"),
-		Input:      Ptr(`{"command":"seq 1 5"}`),
+		Input:      Ptr(Sanitized(`{"command":"seq 1 5"}`)),
 		Cwd:        Ptr("/tmp/demo-proj"),
 		DurationMS: Ptr(int64(12)),
 		Failed:     Ptr(false),
@@ -100,6 +100,12 @@ func TestFillEmptyNeverOverwrites(t *testing.T) {
 	}
 }
 
+func withInput(input Sanitized) Call {
+	c := postToolUse()
+	c.Input = &input
+	return c
+}
+
 func TestUpsertCallChangingCwdDropsItsParts(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -109,11 +115,12 @@ func TestUpsertCallChangingCwdDropsItsParts(t *testing.T) {
 		want    int
 	}{
 		{"changed cwd", postToolUse(), Call{Cwd: Ptr("/tmp/demo-proj/start")}, Overwrite, 0},
-		{"changed input", postToolUse(), Call{Input: Ptr(`{"command":"true"}`)}, Overwrite, 0},
+		{"changed input", postToolUse(), Call{Input: Ptr(Sanitized(`{"command":"true"}`))}, Overwrite, 0},
 		{"same cwd and input", postToolUse(), Call{Cwd: postToolUse().Cwd, Input: postToolUse().Input}, Overwrite, 1},
-		{"fill nothing", postToolUse(), Call{Cwd: Ptr("/tmp/demo-proj/start"), Input: Ptr(`{"command":"true"}`)}, FillEmpty, 1},
+		{"same input holding an address", withInput(`{"command":"echo x@` + `y.example.test"}`), Call{Input: Ptr(Sanitized(`{"command":"echo x@` + `y.example.test"}`))}, Overwrite, 1},
+		{"fill nothing", postToolUse(), Call{Cwd: Ptr("/tmp/demo-proj/start"), Input: Ptr(Sanitized(`{"command":"true"}`))}, FillEmpty, 1},
 		{"fill cwd", Call{ToolUseID: "toolu_1"}, Call{Cwd: Ptr("/tmp/demo-proj/start")}, FillEmpty, 0},
-		{"fill input", Call{ToolUseID: "toolu_1"}, Call{Input: Ptr(`{"command":"true"}`)}, FillEmpty, 0},
+		{"fill input", Call{ToolUseID: "toolu_1"}, Call{Input: Ptr(Sanitized(`{"command":"true"}`))}, FillEmpty, 0},
 		{"unrelated update", postToolUse(), Call{BytesDelivered: Ptr(int64(42))}, Overwrite, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -192,18 +199,19 @@ func TestUpsertCallInvalidationErrorsRollBack(t *testing.T) {
 	}
 }
 
-func TestUpsertCutsError(t *testing.T) {
+// The write itself holds an error to its rule, whoever its caller is.
+func TestUpsertStoresNoErrorText(t *testing.T) {
 	store := openTestStore(t)
 	if err := store.UpsertCall(
 		context.Background(),
-		Call{ToolUseID: "toolu_1", Error: Ptr(strings.Repeat("é", 600))},
+		Call{ToolUseID: "toolu_1", Error: Ptr("invented free text")},
 		Overwrite,
 	); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := row(t, store, "calls", "tool_use_id = ?", "toolu_1")["error"].(string)
-	if n := len([]rune(got)); n != ErrorLimit {
-		t.Fatalf("stored error holds %d characters, want %d", n, ErrorLimit)
+	if got != ErrorNotStored {
+		t.Fatalf("stored error = %q, want %q", got, ErrorNotStored)
 	}
 }
 

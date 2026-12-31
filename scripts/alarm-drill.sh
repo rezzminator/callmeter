@@ -91,7 +91,7 @@ PY
   wait "$holder"
   holder=
   see "the next run" "" "$(start)"
-  see "one counted loss" 1 "$("$work/callmeter" version >/dev/null && sqlite3 -readonly "$lab/state/callmeter.db" \
+  see "one counted loss" 1 "$("$work/callmeter" version >/dev/null && sqlite3 "$lab/state/callmeter.db" \
     "SELECT COALESCE(SUM(n),0) FROM run_counts WHERE outcome IN ('failed','cut','lost')")"
 }
 

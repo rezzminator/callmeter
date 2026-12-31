@@ -152,11 +152,11 @@ func TestWatchLines(t *testing.T) {
 			"ok last-event: the last event was recorded 5m0s ago",
 			"ok lost-events: none lost since 2026-11-30T12:00:00Z (counted since 2026-12-01 11:58 UTC)",
 			"ok write-hold: the longest write since 2026-11-30T12:00:00Z held the lock 2500 ms, the limit 2500 ms",
-			"ok self-check: 1h0m0s ago: 20 chats compared with transcripts, 0 differ, 0 unknowable (seed 5)",
-			"ok redact-check: 1h0m0s ago: 0 values that must not be stored or logged",
+			"ok self-check: last checked 1 h ago: 20 chats compared with transcripts, 0 differ, 0 unknowable (seed 5)",
+			"ok redact-check: last checked 1 h ago: 0 values that must not be stored or logged",
 		}},
 		{"the check found values", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
-			redact, _ := json.Marshal(selfcheck.Redact{TS: ms - 3_600_000, Found: 2})
+			redact, _ := json.Marshal(selfcheck.Redact{TS: ms - 3_600_000, Found: 2, Where: []string{"calls.input holds x: 2"}})
 			lab.write(selfcheck.RedactPath(lab.home), string(redact))
 		}, []string{
 			"ok modes: the store and its folder are the owner's alone",
@@ -164,7 +164,7 @@ func TestWatchLines(t *testing.T) {
 			"ok lost-events: none lost since 2026-11-30T12:00:00Z (counted since 2026-12-01 11:58 UTC)",
 			"ok write-hold: the longest write since 2026-11-30T12:00:00Z held the lock 2500 ms, the limit 2500 ms",
 			"WARN self-check: not yet compared with transcripts — fix: run `callmeter selfcheck`",
-			"WARN redact-check: 1h0m0s ago: 2 values that must not be stored or logged — fix: run `callmeter redact`, then `callmeter redact --check`",
+			"WARN redact-check: last checked 1 h ago: 2 values that must not be stored or logged: calls.input holds x: 2 — fix: none is ever written: `callmeter redact` removes those of an older version; found again after it, it is a callmeter bug: report the line with the plugin version",
 		}},
 		{"an omp home without the extension", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
 			lab.ompChat("o-missed")
@@ -300,7 +300,7 @@ func TestWatchLines(t *testing.T) {
 			"WARN lost-events: 2 lost since 2026-11-30T12:00:00Z, the first at 2026-12-01T11:59:00Z (store-full) — fix: `callmeter report recording` names each run",
 			"WARN write-hold: hook.Stop held the write lock 2501 ms since 2026-11-30T12:00:00Z, over 2500 ms — fix: `callmeter report recording --op hook.Stop`, then shorten that write",
 			"WARN self-check: could not look: selfcheck: decode {home}/checks/reconcile.json: invalid character 'b' looking for beginning of object key string",
-			"WARN redact-check: 216h0m0s ago: 3 values that must not be stored or logged; older than the weekly check allows — fix: run `callmeter selfcheck`",
+			"WARN redact-check: last checked 9 days ago: 3 values that must not be stored or logged; older than the weekly check allows — fix: run `callmeter selfcheck`",
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

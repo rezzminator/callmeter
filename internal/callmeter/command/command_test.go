@@ -1177,7 +1177,7 @@ func (fixture lab) seedStoredCall(t *testing.T, id, tool, input, errText string)
 	call := callmeter.Call{
 		ToolUseID: id, SessionID: callmeter.Ptr("sess-old"), AgentID: callmeter.Ptr(""),
 		TS: callmeter.Ptr(time.Now().UnixMilli()), Tool: callmeter.Ptr(tool), Cwd: callmeter.Ptr("/work"),
-		Input: callmeter.Ptr(input), Failed: callmeter.Ptr(errText != ""), BytesDelivered: callmeter.Ptr(int64(10)),
+		Input: callmeter.Ptr(callmeter.Sanitized(input)), Failed: callmeter.Ptr(errText != ""), BytesDelivered: callmeter.Ptr(int64(10)),
 		Source: callmeter.Ptr(callmeter.SourceHook), SeatDir: callmeter.Ptr(fixture.seat),
 	}
 	if errText != "" {
@@ -1186,13 +1186,17 @@ func (fixture lab) seedStoredCall(t *testing.T, id, tool, input, errText string)
 	if err := store.UpsertCall(ctx, call, callmeter.Overwrite); err != nil {
 		t.Fatalf("seed call %s: %v", id, err)
 	}
+	// Past the door, which would hold it to its rule.
+	if _, err := store.DB().Exec("UPDATE calls SET error = NULLIF(?1, '') WHERE tool_use_id = ?2", errText, id); err != nil {
+		t.Fatalf("seed the error of call %s: %v", id, err)
+	}
 }
 
 // olderRulesNote is the note every topic prints when the last privacy check,
 // just run, found n values.
 func olderRulesNote(n int) string {
 	return fmt.Sprintf("the last privacy check (N ago) found %d values that must not be stored or logged; "+
-		"run `callmeter redact`, then `callmeter redact --check`", n)
+		"none is ever written, so an older version stored them, and `callmeter redact` removes them, or it is a callmeter bug to report", n)
 }
 
 // checkAge is the age in olderRulesNote, which the clock moves.
@@ -1203,7 +1207,7 @@ var checkAge = regexp.MustCompile(`privacy check \(\d+ s ago\)`)
 // stored before a privacy rule (a text description, a multi-line error, a kept field
 // holding an object, a commit message, an MCP tool's labels, a url's query)
 // every topic prints one note from that stored result, text and --json, never
-// quoting; `callmeter redact` and a new check take it away.
+// quoting; `callmeter redact` takes it away.
 func TestCallmeterCLIReportNotesCallsStoredUnderOlderPrivacyRules(t *testing.T) {
 	fixture := newLab(t)
 	fixture.seedRead(t, "toolu_ok", "sess-1", "/work/one.md", fixture.seat)
@@ -1244,7 +1248,6 @@ func TestCallmeterCLIReportNotesCallsStoredUnderOlderPrivacyRules(t *testing.T) 
 	if code != 0 || !strings.Contains(stdout, "calls.input     5 ") || !strings.Contains(stdout, "calls.error     1 ") {
 		t.Fatalf("redact = %d, want 5 inputs and 1 error rewritten\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
-	check()
 	for _, topic := range allTopics {
 		if _, stdout, _ := fixture.run("report", topic); strings.Contains(stdout, "privacy check") {
 			t.Errorf("report %s after redact still notes older rows:\n%s", topic, stdout)
@@ -1331,7 +1334,7 @@ func TestCallmeterCLIReportNoOlderRulesNoteOverConformingCalls(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SanitizeInput %s: %v", c.id, err)
 		}
-		fixture.seedStoredCall(t, c.id, c.tool, input, callmeter.SanitizeError(c.errText))
+		fixture.seedStoredCall(t, c.id, c.tool, string(input), callmeter.SanitizeError(c.errText))
 	}
 	fixture.seedSession(t, "sess-old")
 	var out, errs bytes.Buffer
@@ -2077,6 +2080,47 @@ func TestCallmeterCLIRedactCheckStoresItsCount(t *testing.T) {
 	}
 }
 
+// redact clears the logs too, then checks and stores what is left, each named;
+// a run beside another does nothing.
+func TestCallmeterCLIRedactClearsTheLogsAndNamesWhatIsLeft(t *testing.T) {
+	fixture := newLab(t)
+	home := filepath.Dir(fixture.storePath)
+	redact := func() string {
+		t.Helper()
+		var out, errs bytes.Buffer
+		if code := Redact([]string{"redact"}, &out, &errs, fixture.getenv); code != 0 {
+			t.Fatalf("redact = %d\n%s\n%s", code, out.String(), errs.String())
+		}
+		return out.String()
+	}
+	fixture.seedStoredCall(t, "toolu_torn", "Bash", `{"command":"ls`, "")
+	if err := os.MkdirAll(fixture.logs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(fixture.logs, "warnings.jsonl")
+	if err := os.WriteFile(log, []byte("{\"msg\":\"to demo@"+"example.test\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := selfcheck.Lock(home, "redact.lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := redact(); !strings.Contains(out, "another run is at it") {
+		t.Errorf("beside another run: %s", out)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	left := "calls.input holds a value that could not be read, so is unchecked: 1"
+	if out := redact(); !strings.HasSuffix(out, log+": 1 lines cleaned of an email address\n"+left+"\ncallmeter redact --check: 1 found\n") {
+		t.Errorf("redact printed %s", out)
+	}
+	var got selfcheck.Redact
+	if found, err := selfcheck.Read(selfcheck.RedactPath(home), &got); err != nil || !found || got.Found != 1 || !slices.Equal(got.Where, []string{left}) {
+		t.Errorf("stored %+v, %t, %v; want 1 found: %s", got, found, err, left)
+	}
+}
+
 // TestCallmeterCLIReportRecoversItsScopeInTheTimeGiven: a report settles the
 // quiet chats of its own scope alone (--session's chat, else the chats in its
 // window), and what the time bound left is named in its first line.
@@ -2211,7 +2255,7 @@ func TestCallmeterCLIRedactReachesTheArchive(t *testing.T) {
 		return block(fixture.storePath,
 			"calls.input     0 rows rewritten", "calls.error     0 rows rewritten", "events.detail   0 rows rewritten",
 			"faults.error    0 rows rewritten", fmt.Sprintf("stop_hook_runs.name %d rows rewritten", names),
-			"command_parts   0 rows deleted (parsed again by the next report)")
+			"command_parts   0 rows changed with their command")
 	}
 	exec := func(path, statement string, args ...any) {
 		t.Helper()
@@ -2244,7 +2288,8 @@ func TestCallmeterCLIRedactReachesTheArchive(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := run(0, "redact"), storeBlock(0); got != want {
+	const ended = "callmeter redact --check: 0 found\n"
+	if got, want := run(0, "redact"), storeBlock(0)+ended; got != want {
 		t.Fatalf("redact with no archive = %q, want %q", got, want)
 	}
 	exec(fixture.storePath, "INSERT INTO stop_hook_runs (entry_id, seq, ts, name) VALUES ('e1', 0, 1, 'I')")
@@ -2255,6 +2300,10 @@ func TestCallmeterCLIRedactReachesTheArchive(t *testing.T) {
 	if err := errors.Join(err, store.Close()); err != nil || removed != 1 {
 		t.Fatalf("Prune = %d, %v; want 1 row archived", removed, err)
 	}
+	if got := name(); !strings.HasPrefix(got, "prompt#") {
+		t.Errorf("archived name = %q, want prompt#…: the copy goes through the door", got)
+	}
+	exec(archive, "UPDATE stop_hook_runs SET name = 'I'") // as an older version archived it
 
 	older := " holds text the privacy rules now remove (`callmeter redact` rewrites it): 1\n"
 	if got, want := run(0, "redact", "--check"), "archive.db stop_hook_runs.name"+older+"callmeter redact --check: 1 found\n"; got != want {
@@ -2262,9 +2311,9 @@ func TestCallmeterCLIRedactReachesTheArchive(t *testing.T) {
 	}
 	archiveBlock := func(names int) string {
 		return block(archive, fmt.Sprintf("stop_hook_runs.name %d rows rewritten", names),
-			"command_parts   0 rows deleted (parsed again by the next report)")
+			"command_parts   0 rows changed with their command")
 	}
-	if got, want := run(0, "redact"), storeBlock(0)+archiveBlock(1); got != want {
+	if got, want := run(0, "redact"), storeBlock(0)+archiveBlock(1)+ended; got != want {
 		t.Errorf("redact = %q, want %q", got, want)
 	}
 	if got := name(); !strings.HasPrefix(got, "prompt#") {
@@ -2279,7 +2328,7 @@ func TestCallmeterCLIRedactReachesTheArchive(t *testing.T) {
 	if err := os.Rename(fixture.storePath, fixture.storePath+".aside"); err != nil {
 		t.Fatal(err)
 	}
-	want := "callmeter redact: no store at " + fixture.storePath + ", nothing to rewrite\n" + archiveBlock(1)
+	want := "callmeter redact: no store at " + fixture.storePath + ", nothing to rewrite\n" + archiveBlock(1) + ended
 	if got := run(0, "redact"); got != want {
 		t.Errorf("redact with no store = %q, want %q", got, want)
 	}

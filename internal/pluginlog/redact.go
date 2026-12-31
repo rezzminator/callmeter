@@ -1,8 +1,10 @@
 package pluginlog
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -94,28 +96,98 @@ var storeSecret = regexp.MustCompile(`(^|[^\p{L}\p{N}_./-])(?:sk-|gh[pousr]_|xox
 	// path or name separator too, as in a URL.
 	`|([_./-])gh[pousr]_[A-Za-z0-9]{36,}`)
 
-// CutStoreSecrets is text with every storeSecret replaced by with, which is
-// itself a quoted shell word: a pair of quotes holding the secret alone goes
-// with it. Its own output comes back unchanged.
-func CutStoreSecrets(text, with string) string {
+// escapedStart is what a JSON escape leaves of itself after its backslash.
+var escapedStart = regexp.MustCompile(`^(?:u[0-9a-fA-F]{4}|[a-z])`)
+
+// addresses is where text holds an email address. In JSON the end of an escape
+// can run into one (`\nname@…`): it is no part of the address, and cutting it
+// would break the JSON.
+func addresses(text string) [][]int {
+	var found [][]int
+	for _, m := range email.FindAllStringIndex(text, -1) {
+		before := text[:m[0]]
+		if (len(before)-len(strings.TrimRight(before, `\`)))%2 == 1 {
+			m[0] += len(escapedStart.FindString(text[m[0]:]))
+		}
+		if m[0] < m[1] && text[m[0]] != '@' {
+			found = append(found, m)
+		}
+	}
+	return found
+}
+
+// storeSecrets is where text holds a storeSecret, past the separator before it.
+func storeSecrets(text string) [][]int {
+	if !holds(text, secretMarks) {
+		return nil
+	}
 	found := storeSecret.FindAllStringSubmatchIndex(text, -1)
-	if found == nil {
+	for i, m := range found {
+		found[i] = []int{max(m[3], m[5]), m[1]}
+	}
+	return found
+}
+
+// marked reports whether text holds one of Marks.
+func marked(text string) bool { return holds(text, Marks) }
+
+func holds(text string, marks []string) bool {
+	return slices.ContainsFunc(marks, func(mark string) bool { return strings.Contains(text, mark) })
+}
+
+// CutStored is a stored text without what StoreSensitive names in it, `[cut]`
+// in its place. In a key it is `[cut-` and 8 hex digits of the SHA-256 of what
+// was cut, the same wherever that key stands, so its rows stay apart from
+// others and joined. A text that is JSON stays JSON, and its own output comes
+// back unchanged. A text without one of Marks costs one look for each.
+func CutStored(text string, commandOrPath, key bool) string {
+	if !marked(text) {
+		return text
+	}
+	with := func(cut string) string {
+		if !key {
+			return "[cut]"
+		}
+		sum := sha256.Sum256([]byte(cut))
+		return fmt.Sprintf("[cut-%x]", sum[:4])
+	}
+	if !commandOrPath {
+		text = replaceAt(text, addresses(text), with)
+	}
+	return replaceAt(text, storeSecrets(text), with)
+}
+
+// replaceAt is text with what with makes of it at each of spots, given in order.
+func replaceAt(text string, spots [][]int, with func(string) string) string {
+	if len(spots) == 0 {
 		return text
 	}
 	var out strings.Builder
 	done := 0
-	for _, m := range found {
-		start, end := max(m[3], m[5]), m[1] // past the separator of either form
+	for _, spot := range spots {
+		out.WriteString(text[done:spot[0]])
+		out.WriteString(with(text[spot[0]:spot[1]]))
+		done = spot[1]
+	}
+	out.WriteString(text[done:])
+	return out.String()
+}
+
+// CutStoreSecrets is text with every storeSecret replaced by with, which is
+// itself a quoted shell word: a pair of quotes holding the secret alone goes
+// with it. Its own output comes back unchanged.
+func CutStoreSecrets(text, with string) string {
+	found := storeSecrets(text)
+	done := 0
+	for i, spot := range found {
+		start, end := spot[0], spot[1]
 		if start > done && end < len(text) && (text[start-1] == '\'' || text[start-1] == '"') && text[end] == text[start-1] &&
 			(start < 2 || text[start-2] != '\\') {
 			start, end = start-1, end+1
 		}
-		out.WriteString(text[done:start])
-		out.WriteString(with)
-		done = end
+		found[i], done = []int{start, end}, end
 	}
-	out.WriteString(text[done:])
-	return out.String()
+	return replaceAt(text, found, func(string) string { return with })
 }
 
 // undeclared stands where the value of a key outside declared would.

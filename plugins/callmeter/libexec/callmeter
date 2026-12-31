@@ -132,6 +132,16 @@ json_field() {
   done
 }
 
+# secret_shaped VALUE holds for a key or token, by the log's own rule (`secret`
+# in internal/pluginlog/redact.go): no line may hold one, an id's alphabet or not.
+secret_shaped() {
+  case .$1 in
+    *[!A-Za-z0-9_]sk-????????* | *[!A-Za-z0-9_]gh[pousr]_????????* | *[!A-Za-z0-9_]xox[a-z]-????????* | \
+      *[!A-Za-z0-9_]AKIA????????* | *[!A-Za-z0-9_]eyJ????????*) return 0 ;;
+  esac
+  return 1
+}
+
 # payload_fields sets event to the hook_event_name of the payload on stdin, or
 # `unknown`, and session, agent and call to its session_id, agent_id and first
 # tool_use_id, or nothing, when stdin is a terminal, was already read, or
@@ -167,6 +177,10 @@ payload_fields() {
   case $call in
     *[!A-Za-z0-9._-]*) call= ;;
   esac
+  if secret_shaped "$event"; then event=unknown; fi
+  if secret_shaped "$session"; then session=; fi
+  if secret_shaped "$agent"; then agent=; fi
+  if secret_shaped "$call"; then call=; fi
 }
 
 # raise_missed adds one to this process's slot of missed.count, in place, and

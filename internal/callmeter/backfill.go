@@ -40,9 +40,11 @@ type BackfillCount struct {
 }
 
 // Backfiller runs one backfill: Limit rows of each kind at most (0 for all),
-// Pause called between two writes; LongestMS is its longest write.
+// Pause called between two writes; LongestMS is its longest write. Home is what
+// `~` means in a command Redact rewrites.
 type Backfiller struct {
 	Store     *Store
+	Home      string
 	Limit     int
 	Pause     func()
 	LongestMS int64

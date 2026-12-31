@@ -14,7 +14,15 @@ Every release of callmeter. Versions follow [semantic versioning](https://semver
 
 ### Changed
 
+- Nothing `callmeter redact --check` looks for is ever written any more: a key, a token or an email address is cut as a row or a log line is written, in every column and by every way in (hooks, transcripts, the cost ledger, meter readings and imports, omp chats, lost runs, the archive), a file path, a search pattern, an id and a field's name included. An email address stays where it was typed in a command or a path. A finding of the weekly check is now a row of an older version or a bug, and `doctor` and the report's note say so.
+- `callmeter redact` clears everything `--check` finds: any column of the store and of `archive.db`, and both log folders, where a value is overwritten in place so a log in use loses no line. A rewritten command keeps the files found when it was first parsed, so the `files` and `writes` topics keep figures of files that are gone since; one that can only be kept as its size is no longer in them. It runs at the lowest priority and ends with the check, so `doctor` no longer shows a count from before it.
+- `callmeter redact --check` reads each table once, not once per text column.
+- `doctor` says plainly how old the two self-check results are (`last checked 6 days ago`), and where the privacy check found something.
 - The `weekly-limit` notes say `Claude Code and omp` where they said `Claude Code`, and spend from unrecorded chats reads `in chats the hooks did not record`.
+
+### Fixed
+
+- A fault of the cost ledger is no longer counted by `redact --check`, nor rewritten by `redact`: it holds a count or a path, never text of a command.
 
 ## [0.10.0] — 2026-12-29
 
