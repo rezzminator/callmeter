@@ -87,12 +87,13 @@ type LimitNow struct {
 
 // AccountLimit is one account's answer.
 type AccountLimit struct {
-	Account string      `json:"account"` // the id's first eight characters
-	Seats   []string    `json:"seats"`
-	Usual   *LimitRange `json:"usual,omitempty"` // the median week; Low and High the lowest and highest
-	Weeks   []LimitWeek `json:"weeks"`
-	Now     *LimitNow   `json:"now,omitempty"`
-	Floor   bool        `json:"floor"` // spend is known to be missing: the true limits are higher
+	Account  string      `json:"account"`  // the id's first eight characters
+	Provider string      `json:"provider"` // whose account it is: "claude" or "chatgpt"
+	Seats    []string    `json:"seats"`
+	Usual    *LimitRange `json:"usual,omitempty"` // the median week; Low and High the lowest and highest
+	Weeks    []LimitWeek `json:"weeks"`
+	Now      *LimitNow   `json:"now,omitempty"`
+	Floor    bool        `json:"floor"` // spend is known to be missing: the true limits are higher
 }
 
 // WeeklyLimit estimates each account's hidden weekly limit in API list
@@ -147,9 +148,13 @@ func estimateWeekly(in *WeeklyLimitInput, since time.Time) (accounts []AccountLi
 			}
 			gaps = append(gaps, gap)
 		}
+		if !usage.OMP {
+			gaps = append(gaps, Gap{usage.Host + ": its callmeter is older than this one and counts no omp chat: update it there if omp runs on it", false})
+		}
 	}
 	nameless := 0
 	seats := map[string][]string{}
+	chatGPT := map[string]bool{} // the accounts that are ChatGPT's
 	for _, m := range readings {
 		if m.Host != "" && !slices.Contains(hosts, m.Host) && !slices.Contains(missing, m.Host) {
 			missing = append(missing, m.Host)
@@ -158,6 +163,9 @@ func estimateWeekly(in *WeeklyLimitInput, since time.Time) (accounts []AccountLi
 			nameless++
 		} else if m.Seat != "" && !slices.Contains(seats[m.Account], m.Seat) {
 			seats[m.Account] = append(seats[m.Account], m.Seat)
+		}
+		if callmeter.IsChatGPTTier(m.Tier) {
+			chatGPT[m.Account] = true
 		}
 	}
 	for _, host := range missing {
@@ -169,10 +177,18 @@ func estimateWeekly(in *WeeklyLimitInput, since time.Time) (accounts []AccountLi
 	readings = slices.DeleteFunc(readings, func(m MeterReading) bool { return m.Account == "" })
 	low := slices.ContainsFunc(gaps, func(g Gap) bool { return g.Low })
 	gaps = append(gaps, spendGaps(spends)...)
-	uncounted := map[string]bool{} // accounts with a request that carries no dollars; "" with one of no account
+	// Accounts with a request that carries no dollars; the family's own name
+	// with a request of no account, which may be any of that family's.
+	uncounted := map[string]bool{}
 	for _, s := range spends {
-		if s.Account == "" || s.Pending || s.Unpriced {
+		switch {
+		case s.Account == "":
+			uncounted[s.family()] = true
+		case s.Pending || s.Unpriced:
 			uncounted[s.Account] = true
+		}
+		if s.ChatGPT && s.Account != "" {
+			chatGPT[s.Account] = true
 		}
 	}
 
@@ -202,7 +218,15 @@ func estimateWeekly(in *WeeklyLimitInput, since time.Time) (accounts []AccountLi
 			gaps = append(gaps, Gap{fmt.Sprintf("account %s: every week it has readings of began before %s, where the time read starts: give two weeks or more with --since, or keep more days in retention_days", shortAccount(account), stampText(since)), false})
 		}
 	}
-	sort.Strings(order)
+	slices.SortFunc(order, func(a, b string) int { // Claude's first
+		if chatGPT[a] != chatGPT[b] {
+			if chatGPT[b] {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
 	slices.SortFunc(gaps[len(in.Gaps):], func(a, b Gap) int { return strings.Compare(a.Text, b.Text) })
 	for _, account := range order {
 		a := accountWeeks{now: in.Now, windows: windows[account], all: newSpendLine(byAccount[account], func(Spend) bool { return true }),
@@ -213,7 +237,11 @@ func estimateWeekly(in *WeeklyLimitInput, since time.Time) (accounts []AccountLi
 			}
 		}
 		result := a.estimate()
-		result.Account, result.Seats, result.Floor = shortAccount(account), seats[account], low || uncounted[account] || uncounted[""]
+		result.Provider = claudeFamily
+		if chatGPT[account] {
+			result.Provider = chatGPTFamily
+		}
+		result.Account, result.Seats, result.Floor = shortAccount(account), seats[account], low || uncounted[account] || uncounted[result.Provider]
 		sort.Strings(result.Seats)
 		for _, text := range a.unseen {
 			result.Floor = true
@@ -222,18 +250,25 @@ func estimateWeekly(in *WeeklyLimitInput, since time.Time) (accounts []AccountLi
 		switch {
 		case a.apart:
 			result.Floor = true
-			gaps = append(gaps, Gap{fmt.Sprintf("account %s: its meter and its counted spend do not rise together: part of its use is not counted (another machine, claude.ai), and a meter cleared mid-week cannot be told", result.Account), true})
+			gaps = append(gaps, Gap{fmt.Sprintf("account %s: its meter and its counted spend do not rise together: part of its use is not counted (another machine, %s), and a meter cleared mid-week cannot be told", result.Account, elsewhere[result.Provider]), true})
 		case !a.judged:
 			gaps = append(gaps, Gap{fmt.Sprintf("account %s has too few readings to tell a meter cleared mid-week from heavy use", result.Account), false})
 		}
 		accounts = append(accounts, result)
 	}
 	if len(hosts) > 0 {
-		gaps = append(gaps, Gap{"counted: Claude Code on " + strings.Join(hosts, ", ") +
-			"; use on any other machine or on claude.ai fills the meter unseen, so name each machine you use", false})
+		unseen := elsewhere[claudeFamily]
+		if slices.ContainsFunc(accounts, func(a AccountLimit) bool { return a.Provider == chatGPTFamily }) {
+			unseen += ", " + elsewhere[chatGPTFamily]
+		}
+		gaps = append(gaps, Gap{"counted: Claude Code and omp on " + strings.Join(hosts, ", ") +
+			"; use on any other machine or on " + unseen + " fills the meter unseen, so name each machine you use", false})
 	}
 	return accounts, gaps
 }
+
+// elsewhere is where an account can be used with nothing of it counted.
+var elsewhere = map[string]string{claudeFamily: "claude.ai", chatGPTFamily: "chatgpt.com or in Codex"}
 
 // spendGaps names the requests whose dollars or account are unknown.
 func spendGaps(spends []Spend) (gaps []Gap) {
@@ -511,7 +546,7 @@ func (a *accountWeeks) running(w *meterWindow, segments []LimitSegment) *LimitNo
 		}
 	}
 	if slices.ContainsFunc(segments, func(s LimitSegment) bool { return s.USD == 0 && s.ToPct-s.FromPct >= minClimb }) {
-		a.unseen = append(a.unseen, "its meter rose this week with no spend counted for it: that use was on another machine or claude.ai")
+		a.unseen = append(a.unseen, "its meter rose this week with no spend counted for it: that use was on another machine, or outside Claude Code and omp")
 	}
 	now.SinceUSD = a.spent(last.To.UnixMilli(), a.now.UnixMilli()) / 1e6
 	now.USD = a.spent(w.start(), a.now.UnixMilli()) / 1e6
@@ -547,6 +582,9 @@ func (a AccountLimit) rows() [][]string {
 		atLeast = "at least "
 	}
 	name := a.Account
+	if a.Provider == chatGPTFamily {
+		name = "ChatGPT " + name
+	}
 	if len(a.Seats) > 0 {
 		name += " (" + strings.Join(a.Seats, ", ") + ")"
 	}
@@ -554,6 +592,9 @@ func (a AccountLimit) rows() [][]string {
 	add := func(what, value string) {
 		rows = append(rows, []string{name, what, value})
 		name = ""
+	}
+	if a.Provider == chatGPTFamily {
+		add("dollars", "OpenAI's API list prices: what the same use would cost there, never a bill of the subscription")
 	}
 	used, leftOut := 0, []LimitWeek{}
 	for _, week := range a.Weeks {
@@ -581,7 +622,7 @@ func (a AccountLimit) rows() [][]string {
 		add("this week", week)
 		spent := atLeast + dollars(n.USD) + " so far"
 		if n.UnhookedUSD > 0 {
-			spent += fmt.Sprintf(", %s of it in homes without the hooks", dollars(n.UnhookedUSD))
+			spent += fmt.Sprintf(", %s of it in chats the hooks did not record", dollars(n.UnhookedUSD))
 		}
 		add("spent", spent)
 		for i, s := range n.Segments {

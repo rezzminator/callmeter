@@ -28,6 +28,10 @@ Topics: `files`, `writes`, `commands`, `context`, `sequences`, `faults`, `sessio
 
 `/callmeter:weekly-limit [HOST ...]` estimates what a subscription's weekly limit is worth in API list dollars, other machines counted over ssh.
 
+## omp chats too
+
+`callmeter omp install` records the chats of omp (Oh My Pi) in the same store and the same reports, and `callmeter omp ingest --all` reads the ones from before; an account used in both programs counts once, its spend summed.
+
 ## Your own questions
 
 `/callmeter:callmeter` teaches Claude to read the store directly, read-only, with SQL or Python: the schema, units, joins and tested recipes for questions no report answers.

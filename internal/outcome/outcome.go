@@ -268,7 +268,7 @@ func (r *Run) Close() {
 func (r *Run) record(edge string, fields pluginlog.Fields) {
 	family, _, _ := strings.Cut(r.op, ".")
 	level := "info"
-	if family == "hook" || family == "meter" {
+	if family == "hook" || family == "meter" || family == "omp" {
 		level = "debug"
 	}
 	r.log.Record(pluginlog.Row{Level: level, Event: family + "-" + edge, Msg: r.op + " " + edge, Where: "internal/outcome/outcome.go#Run",

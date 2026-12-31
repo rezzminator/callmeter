@@ -93,6 +93,10 @@ func (p *callParser) innerShell(program string, rest []arg, script arg, lead []F
 		p.emit(Part{Lang: LangSh, Status: StatusUnparsed, Error: fmt.Sprintf("shell -c nested over %d levels", maxShellDepth)})
 		return
 	}
+	if !p.expand(len(script.text) * parseCost) {
+		p.emit(Part{Lang: LangSh, Status: StatusUnparsed, Error: fmt.Sprintf("shell -c strings over %d bytes in all", maxExpandedBytes/parseCost)})
+		return
+	}
 	file, err := parseShell(script.text, filepath.Base(program) == "zsh")
 	if err != nil {
 		p.emit(Part{Lang: LangSh, Status: StatusError, Error: fmt.Sprintf("%s -c: %v", filepath.Base(program), err)})

@@ -35,12 +35,14 @@ type PyCall struct {
 	Argv   []string          `json:"argv"`
 }
 
-// PyResult is the scan of one snippet. Error is the parser's message when the
-// snippet did not parse, empty otherwise.
+// PyResult is the scan of one snippet. Shell holds the shell command lines it
+// runs, what is no literal in them as `$_`. Error is the parser's message when
+// the snippet did not parse, empty otherwise.
 type PyResult struct {
 	ID      string   `json:"id"`
 	Calls   []PyCall `json:"calls"`
 	Strings []string `json:"strings"`
+	Shell   []string `json:"shell"`
 	Error   string   `json:"error"`
 }
 

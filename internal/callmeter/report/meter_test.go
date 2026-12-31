@@ -59,8 +59,8 @@ func TestMeterPricesEachAccountWindowFromItsRequests(t *testing.T) {
 		"/seats/two|default_claude_max_20x|five_hour|2026-09-23 14:00|1|5|5|-|-|-|-",
 	)
 	wantNotes := []string{
-		"USD counts the Claude requests this store recorded under the account; use on claude.ai, on another host's store, " +
-			"or in side calls fills a meter with no USD here, so USD PER 1% then reads low",
+		"USD counts the requests of Claude Code and omp this store recorded under the account; use on claude.ai, on another host's store, " +
+			"or in Claude Code's side calls fills a meter with no USD here, so USD PER 1% then reads low",
 		"1 requests of a model the price list does not name are left out of USD",
 	}
 	if strings.Join(table.Notes, "\n") != strings.Join(wantNotes, "\n") {

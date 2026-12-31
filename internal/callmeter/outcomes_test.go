@@ -304,6 +304,13 @@ func TestTestRunnerOf(t *testing.T) {
 		`git commit -m "npm test is green"`:                               "",
 		`grep -r "vitest" .`:                                              "",
 		`FOO="a b" go test`:                                               "go",
+		"time go test ./...":                                              "go",
+		"for p in a b; do go test ./$p; done":                             "go",
+		`T="nice -n 5 go test -p 1"; $T ./...`:                            "go",
+		`bash -c "cd web && npm test"`:                                    "npm",
+		"cat > f.txt <<'E'\nit's text\nE\ngo test ./...": "go",
+		"cat > run.sh <<'E'\ngo test ./...\nE":           "",
+		"echo hi | xargs pytest":                         "pytest",
 	}
 	for command, want := range cases {
 		if got := TestRunnerOf(command); got != want {

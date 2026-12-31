@@ -49,8 +49,11 @@ func (t *TranscriptFinder) find(root, sessionID string) (string, error) {
 		}
 		index = map[string]string{}
 		for _, match := range matches {
-			if _, taken := index[filepath.Base(match)]; !taken {
-				index[filepath.Base(match)] = match
+			// omp opens a file's name with its time and a `_`, which no session id holds.
+			name := filepath.Base(match)
+			name = name[strings.LastIndex(name, "_")+1:]
+			if _, taken := index[name]; !taken {
+				index[name] = match
 			}
 		}
 		if t.roots == nil {
@@ -63,11 +66,16 @@ func (t *TranscriptFinder) find(root, sessionID string) (string, error) {
 
 // globTranscript is the first sorted transcript of sessionID under root.
 func globTranscript(root, sessionID string) (string, error) {
-	matches, err := filepath.Glob(filepath.Join(root, "*", sessionID+".jsonl"))
-	if err != nil || len(matches) == 0 {
-		return "", err
+	for _, name := range []string{sessionID + ".jsonl", "*_" + sessionID + ".jsonl"} { // Claude Code's, omp's
+		matches, err := filepath.Glob(filepath.Join(root, "*", name))
+		if err != nil {
+			return "", err
+		}
+		if len(matches) > 0 {
+			return matches[0], nil
+		}
 	}
-	return matches[0], nil
+	return "", nil
 }
 
 func resolveTranscript(stored, seatDir, sessionID string, find func(root, sessionID string) (string, error)) (string, error) {
@@ -81,7 +89,7 @@ func resolveTranscript(stored, seatDir, sessionID string, find func(root, sessio
 		roots = append(roots, filepath.Dir(filepath.Dir(stored)))
 	}
 	if seatDir != "" {
-		roots = append(roots, filepath.Join(seatDir, "projects"))
+		roots = append(roots, filepath.Join(seatDir, "projects"), filepath.Join(seatDir, "sessions"))
 	}
 	for _, root := range roots {
 		match, err := find(root, sessionID)

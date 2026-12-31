@@ -218,8 +218,9 @@ func TestOpenFreshStoreIsEmptyAtCurrentVersion(t *testing.T) {
 }
 
 // unpruned are the tables a prune leaves alone: they hold how far missed.count,
-// the cost ledger and its transcripts were read, no row with an age.
-var unpruned = []string{"missed_counters", "ledger_files", "ledger_calls", "ledger_holds"}
+// the cost ledger and its transcripts, and omp's session files were read, no
+// row with an age.
+var unpruned = []string{"missed_counters", "ledger_files", "ledger_calls", "ledger_holds", "omp_files"}
 
 // storeColumns is the on-disk schema a new store gets: every table with its
 // columns, in order (docs/design.md § The store).
@@ -255,7 +256,10 @@ var storeColumns = map[string]string{
 	"meter_readings": "reading_id,ts,meter,used_percentage,resets_at,account_uuid,organization_uuid,rate_limit_tier,seat_dir," +
 		"host,session_id",
 	"unhooked_requests": "request_id,session_id,ts,model,input_tokens,cache_read_tokens,cache_creation_tokens," +
-		"cache_creation_5m_tokens,cache_creation_1h_tokens,output_tokens,account_uuid,home_dir,api_request_id",
+		"cache_creation_5m_tokens,cache_creation_1h_tokens,output_tokens,account_uuid,home_dir,api_request_id,engine,cost_usd_micros",
+	"call_files":      "tool_use_id,seq,ts,tool,file_path,file_bytes,file_bytes_before,lines_added,lines_removed",
+	"call_commits":    "tool_use_id,seq,ts,commit_sha,commit_branch",
+	"omp_files":       "file_id,session_id,path,size,mtime,read_to,last_entry,state",
 	"unhooked_files":  "path,ts,size",
 	"run_counts":      "hour,op,outcome,cause,n,ms_sum,ms_max,hold_ms_max,first_ts,last_ts",
 	"missed_counters": "path,raised,read,unnamed",
@@ -275,14 +279,14 @@ func TestOpenFreshStoreCreatesTheVersionOneTables(t *testing.T) {
 		}
 	}
 	gotTables := keys(t, store.DB(), "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-	if want := "agent_turns,agents,calls,command_parts,compactions,events,faults,ledger_calls,ledger_files,ledger_holds,meter_readings,missed_counters,request_iterations,requests,run_counts,session_costs," +
+	if want := "agent_turns,agents,call_commits,call_files,calls,command_parts,compactions,events,faults,ledger_calls,ledger_files,ledger_holds,meter_readings,missed_counters,omp_files,request_iterations,requests,run_counts,session_costs," +
 		"sessions,stop_hook_runs,stop_hooks,turn_durations,turns,unhooked_files,unhooked_requests"; gotTables != want {
 		t.Errorf("tables = %s, want %s", gotTables, want)
 	}
 	gotIndexes := keys(t, store.DB(),
 		"SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-	wantIndexes := "agents_session,calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
-		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,meter_readings_account_window,requests_account_ts,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
+	wantIndexes := "agents_session,call_files_path,calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
+		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,meter_readings_account_window,omp_files_session,requests_account_ts,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
 		"turn_durations_session_ts,turns_session_ts,unhooked_requests_api_request_id"
 	if gotIndexes != wantIndexes {
 		t.Errorf("indexes = %s, want %s", gotIndexes, wantIndexes)
@@ -653,6 +657,8 @@ func seedEveryTable(t *testing.T, store *Store, tag string, ts int64) {
 			"INSERT OR REPLACE INTO stop_hook_runs (entry_id, seq, ts, name) VALUES ('stop_%[1]s', 0, %[2]d, 'hook')",
 			"INSERT OR REPLACE INTO turn_durations (entry_id, session_id, ts) VALUES ('dur_%[1]s', 'sess_%[1]s', %[2]d)",
 			"INSERT OR REPLACE INTO unhooked_requests (request_id, ts) VALUES ('unh_%[1]s', %[2]d)",
+			"INSERT OR REPLACE INTO call_commits (tool_use_id, seq, commit_sha) SELECT tool_use_id, 1, '%[1]s' FROM calls WHERE ts = %[2]d",
+			"INSERT OR REPLACE INTO call_files (tool_use_id, seq, file_path) SELECT tool_use_id, 1, '/%[1]s' FROM calls WHERE ts = %[2]d",
 			"INSERT OR REPLACE INTO run_counts VALUES (%[2]d, 'hook.Stop %[1]s', 'done', 'stored', 1, 5, 5, 1, %[2]d, %[2]d)",
 			"INSERT OR REPLACE INTO unhooked_files (path, ts, size) VALUES ('/unh/%[1]s.jsonl', %[2]d, 1)",
 		} {
@@ -789,7 +795,7 @@ var seededRowsPerTable = map[string]int{
 	"calls": 1, "requests": 1, "turns": 1, "events": 3, "faults": 1, "agents": 1, "agent_turns": 1, "sessions": 1,
 	"command_parts": 1, "compactions": 1, "session_costs": 1, "stop_hooks": 1, "stop_hook_runs": 1, "turn_durations": 1,
 	"request_iterations": 1, "meter_readings": 1, "unhooked_requests": 1, "unhooked_files": 1,
-	"run_counts": 1,
+	"run_counts": 1, "call_files": 1, "call_commits": 1,
 }
 
 // stopPruneBetweenPhases seeds an expired row into every table and runs a
@@ -897,7 +903,7 @@ func TestPruneLeavesAnExpiredRowTheArchiveLacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
 	}
-	if want := 19; int(removed) != want { // the 21 seeded rows less the call and its part
+	if want := 19; int(removed) != want { // the seeded rows less the call and its parts
 		t.Errorf("Prune removed %d rows, want %d", removed, want)
 	}
 	archive := openArchive(t, store)
@@ -914,8 +920,8 @@ func TestPruneLeavesAnExpiredRowTheArchiveLacks(t *testing.T) {
 	if removed, err = store.Prune(ctx, cutoff); err != nil {
 		t.Fatalf("second Prune: %v", err)
 	}
-	if removed != 2 {
-		t.Errorf("the second Prune removed %d rows, want the call and its part", removed)
+	if removed != 4 {
+		t.Errorf("the second Prune removed %d rows, want the call, its part, its file and its commit", removed)
 	}
 	for _, table := range []string{"calls", "command_parts"} {
 		if got := count(t, store, table); got != 0 {
@@ -1081,6 +1087,7 @@ func makeVersionOneStore(t *testing.T, path string) {
 		"DROP INDEX IF EXISTS events_agent_ts", "DROP INDEX IF EXISTS faults_tool_use",
 		"DROP VIEW IF EXISTS recording_loss", "DROP TABLE IF EXISTS run_counts", "DROP TABLE IF EXISTS missed_counters",
 		"DROP TABLE IF EXISTS ledger_files", "DROP TABLE IF EXISTS ledger_calls", "DROP TABLE IF EXISTS ledger_holds",
+		"DROP TABLE IF EXISTS call_files", "DROP TABLE IF EXISTS call_commits", "DROP TABLE IF EXISTS omp_files",
 		"ALTER TABLE faults DROP COLUMN op", "ALTER TABLE faults DROP COLUMN outcome", "ALTER TABLE faults DROP COLUMN cause", "ALTER TABLE faults DROP COLUMN agent_id",
 		"INSERT INTO requests (request_id, session_id, ts, model, output_tokens) VALUES ('msg_old', 'sess_old', 5, 'm', 9)",
 	} {
@@ -1108,8 +1115,8 @@ func TestOpenCompletesAVersionOneStore(t *testing.T) {
 	}
 	gotIndexes := keys(t, store.DB(),
 		"SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-	wantIndexes := "agents_session,calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
-		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,meter_readings_account_window,requests_account_ts,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
+	wantIndexes := "agents_session,call_files_path,calls_file_path,calls_prompt,calls_request,calls_session_agent_ts,calls_ts,compactions_session_ts," +
+		"events_agent_ts,events_event_ts,events_session_ts,faults_session_stage,faults_tool_use,meter_readings_account_window,omp_files_session,requests_account_ts,requests_api_request_id,requests_session_agent_pending,requests_session_agent_ts,stop_hooks_session_ts," +
 		"turn_durations_session_ts,turns_session_ts,unhooked_requests_api_request_id"
 	if gotIndexes != wantIndexes {
 		t.Errorf("indexes after the reopen = %s, want %s", gotIndexes, wantIndexes)

@@ -63,6 +63,8 @@ Or inside Claude Code: `/plugin install callmeter --marketplace rezzminator/prof
 - Update by hand: `claude plugin update callmeter@professor`. Remove: `claude plugin uninstall callmeter@professor`.
 - Sends one anonymous install count a day, no prompts or paths; `DO_NOT_TRACK=1` in the environment turns it off ([what it sends](#-install-count)).
 
+Do you also use [omp](https://github.com/can1357/oh-my-pi) (Oh My Pi)? Record its chats in the same store: [omp chats too](#-omp-chats-too).
+
 Its first run downloads the binary for your platform and checks it against the `SHA256SUMS` pinned in the plugin. Work as usual, then ask:
 
 ```text
@@ -118,16 +120,16 @@ Point the plugin's wrapper at your build with `CALLMETER_BIN=/path/to/callmeter`
 | `tokens` | the token split, thinking tokens and cache hit rate per model and agent type |
 | `agents` | every sub-agent turn: start, stop, duration, prompt |
 | `outcomes` | lines changed per file, commits, test runs |
-| `coverage` | transcripts on disk that callmeter never recorded |
+| `coverage` | transcripts and omp chats on disk that callmeter never recorded |
 | `events` | lifecycle events by kind and value |
 | `compactions` | every context compaction: trigger, tokens before and after, tokens freed, seconds spent |
-| `cost` | per chat the sum of its requests' prices, Claude Code's own total, the named difference and the spend before the ledger began (`PRE-LEDGER USD`); `--view agent` per agent, `--view call` per call, each price marked `ledger` (Claude Code's own) or `table` (callmeter's price list); spend no transcript records (web search helpers, summaries) is counted when a cost ledger is set (`CALLMETER_COST_LEDGER_DIR`) |
+| `cost` | per chat the sum of its requests' prices, Claude Code's own total, the named difference and the spend before the ledger began (`PRE-LEDGER USD`); `--view agent` per agent, `--view call` per call, each price marked `ledger` (Claude Code's own), `omp` (omp's own) or `table` (callmeter's price list); spend no transcript records (web search helpers, summaries) is counted when a cost ledger is set (`CALLMETER_COST_LEDGER_DIR`) |
 | `hooks` | Stop-hook overhead: runs, total, average and longest time per hook |
 | `turns` | the wall time of every turn, with its messages, background agents and effort |
 | `resumes` | the cost of resuming a session cold: idle time, context size, whether the prompt cache expired, the estimated cache write |
 | `waiting` | time spent waiting on you: idle prompts and permission prompts, total, median and longest |
 | `cache` | prompt-cache hits, partial hits and misses per main chat and sub-agent and per cache TTL, with the cause the store proves (expired, compacted, model changed) |
-| `meter` | what a subscription's usage meters are worth in API list dollars: per account and reset window, the spend per 1 % and for the whole 100 %; needs `callmeter meter` in the status line command ([design](docs/design.md#the-usage-meters)) |
+| `meter` | what a subscription's usage meters are worth in API list dollars: per account and reset window, the spend per 1 % and for the whole 100 %; needs `callmeter meter` in the status line command, or omp ([design](docs/design.md#the-usage-meters)) |
 | `recording` | what callmeter itself lost and why, per operation, with the ids `callmeter trace {id}` takes; `--op` narrows to one operation |
 | `weekly-limit` | the hidden weekly limit in API list dollars: per account the usual limit, the running week against it and what is left, over every machine you name; also as [`/callmeter:weekly-limit`](#-your-weekly-limit-in-dollars) |
 
@@ -176,8 +178,24 @@ ACCOUNT            WHAT           VALUE
 ```
 
 - It needs readings: put `callmeter meter` in the status line command ([how](docs/design.md#the-usage-meters)), and bring past readings in with `callmeter import-readings FILE` ([format](docs/design.md#importing-past-readings)).
+- An account you use in both Claude Code and [omp](#-omp-chats-too) is one: its spend is the sum. A ChatGPT account used in omp gets its own block, in OpenAI's API list prices.
 - An account used on several machines needs all of them: name each by its ssh name, or once and for all in `hosts` ([Configuration](#️-configuration)). Each needs callmeter and a login that asks no password. Without ssh, run `callmeter report weekly-limit --export > usage.jsonl` there and pass the file with `--from`.
 - `at least` and the `note:` lines say what is missing from a figure: a machine that did not answer, requests with no price or account, homes that could not be read.
+
+## 🥧 omp chats too
+
+omp (Oh My Pi) is another coding agent. callmeter records its chats beside Claude Code's, in the same store and every report:
+
+```sh
+callmeter omp install        # new chats: a small extension in omp's home
+callmeter omp ingest --all   # the chats you already had
+```
+
+- The extension only tells callmeter that a chat moved. It adds no tool, no skill and no prompt text, and never holds omp back.
+- In omp, `/callmeter` and `/weekly-limit` show the reports on screen; the model never sees them.
+- `callmeter omp uninstall` removes it. `callmeter doctor` says whether it is installed and current.
+- `callmeter` is the plugin's binary: [where it is](#install) is under "Run reports from a shell".
+- What omp has no counterpart for (a Stop hook's time, a session's crons) stays empty, each with its reason in [docs/design.md § omp](docs/design.md#omp).
 
 ## 🔎 Ask the store your own questions
 
@@ -190,7 +208,7 @@ A question no report answers (which sub-agent peaked highest, what a whole agent
 ## 📒 What it records
 
 - `calls`: one row per tool call: tool, sanitized input, chat or sub-agent, prompt, effort, permission mode, duration, failure, bytes produced and bytes delivered to the model, the file touched and its size, lines added and removed, commits, test runners.
-- `requests`: one row per model request: model, stop reason, the token split (input, cache read, cache write at 5 m and 1 h, output, and the thinking part of the output when the transcript gives it) and the context size, its price in USD millionths with where it came from (`ledger` or `table`), and the calls a transcript does not record, read from the cost ledger when one is set.
+- `requests`: one row per model request: model, stop reason, the token split (input, cache read, cache write at 5 m and 1 h, output, and the thinking part of the output when the transcript gives it) and the context size, its price in USD millionths with where it came from (`ledger`, `omp` or `table`), and the calls a transcript does not record, read from the cost ledger when one is set.
 - `agents`: one row per sub-agent: type, parent call, first start, last stop, total tokens, tool uses, model.
 - `agent_turns`: one row per sub-agent turn, so an agent woken again by `SendMessage` shows every turn.
 - `turns`: one row per `Stop` and `SubagentStop`: effort, permission mode, background tasks, the size of the last message. A `Stop` rebuilt from the transcript after its hook was lost has these unknown.
@@ -203,8 +221,9 @@ A question no report answers (which sub-agent peaked highest, what a whole agent
 - `command_parts`: every simple command inside a Bash call, with the files it read or wrote, parsed as the call is written.
 - `faults`: every event that could not be recorded and every command part that could not be parsed, by stage; a parse fault keeps the byte count of the parser's message, never its text.
 - `request_iterations`: one row per entry of a request's usage `iterations` other than the message itself, such as a fallback model's answer, with its own token counts.
-- `meter_readings`: one row per distinct usage-meter value the status line reported or an import brought.
-- `unhooked_requests`, `unhooked_files`: the model, tokens and account of requests found in the transcripts of config homes no hook covers, and which transcripts were read; only `weekly-limit` counts them.
+- `call_files`, `call_commits`: one row per further file, or commit, of an omp call that made several.
+- `meter_readings`: one row per distinct usage-meter value the status line or omp reported or an import brought.
+- `unhooked_requests`, `unhooked_files`: the model, tokens and account of requests found in the transcripts of config homes no hook covers and in omp chats nothing recorded, and which transcripts were read; only `weekly-limit` counts them.
 - `request_cache`, a view computed when read: each request's cache outcome against the previous request of its chat or sub-agent: the gap, the cache TTL it could read, hit, partial or miss, and the proven cause.
 
 ## 🔒 Privacy

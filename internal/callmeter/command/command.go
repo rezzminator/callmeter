@@ -21,6 +21,7 @@ import (
 	"github.com/rezzminator/callmeter/internal/callmeter/report"
 	"github.com/rezzminator/callmeter/internal/clock"
 	"github.com/rezzminator/callmeter/internal/config"
+	"github.com/rezzminator/callmeter/internal/omp"
 	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
@@ -338,6 +339,9 @@ func reportAction(
 	}
 	// An own seat that cannot be resolved stays empty: coverage names it in a note.
 	filter.OwnSeat, _ = paths.SeatDir(getenv)
+	for _, home := range omp.Homes(getenv) {
+		filter.OmpHomes = append(filter.OmpHomes, home.Dir)
+	}
 	if weekly {
 		usage, err := localUsage(ctx, db, cfg, filter.Since, getenv, stderr)
 		if err == nil {

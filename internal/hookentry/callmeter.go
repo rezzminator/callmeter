@@ -197,6 +197,11 @@ type callmeterRun struct {
 	// run did not finish.
 	pending, cut bool
 	last         func(*callmeter.Tx) error
+	// feed and fed are set for an event another program's chat gave (Feed), and
+	// lost is then why the store did not take it.
+	feed *Feed
+	fed  *Fed
+	lost error
 }
 
 // afterEventCommit is a test seam, nil in production.
@@ -424,6 +429,13 @@ func (run *callmeterRun) handle(input io.Reader, files callmeterFiles) {
 		run.lose(callmeter.StagePayload, run.payload.ToolUseID, payloadErr, payloadUnreadable)
 		return
 	}
+	run.begin(mistypedErr)
+	run.ingestLedger()
+}
+
+// begin records the event of a payload that decoded, mistypedErr naming the
+// fields that did not.
+func (run *callmeterRun) begin(mistypedErr error) {
 	if mistypedErr != nil {
 		run.fault(callmeter.StagePayload, run.payload.ToolUseID, mistypedErr)
 	}
@@ -434,7 +446,6 @@ func (run *callmeterRun) handle(input io.Reader, files callmeterFiles) {
 		return run.store.SessionModel(run.ctx, run.payload.SessionID)
 	})
 	run.record()
-	run.ingestLedger()
 }
 
 // ingestLedger, after the hooks that settle a session's requests (the main
@@ -564,7 +575,7 @@ func (run *callmeterRun) record() {
 		run.lose(callmeter.StagePayload, p.ToolUseID, fmt.Errorf("%s payload carries no session_id", faultEventName(p.HookEventName)), payloadUnreadable)
 		return
 	}
-	if p.HookEventName == "UserPromptSubmit" || p.HookEventName == eventStop || p.HookEventName == callmeter.EventSessionEnd {
+	if run.fed == nil && (p.HookEventName == "UserPromptSubmit" || p.HookEventName == eventStop || p.HookEventName == callmeter.EventSessionEnd) {
 		run.readWithdrawn()
 	}
 	switch p.HookEventName {
@@ -586,6 +597,9 @@ func (run *callmeterRun) record() {
 		run.event, run.turn = run.eventOf(), run.turnOf()
 		run.refresh = true // the main chat's requests resolve here
 		run.endsTurn = true
+		if run.fed != nil {
+			break // the requests and results before it are stored
+		}
 		run.pending = true
 		run.resolvePending("", p.TranscriptPath)
 		run.resolveAgentsPending(p.TranscriptPath)
@@ -599,7 +613,11 @@ func (run *callmeterRun) record() {
 		}
 		run.event = run.eventOf()
 		run.refresh = p.HookEventName == callmeter.EventSessionStart || p.HookEventName == callmeter.EventSessionEnd
-		if p.HookEventName == callmeter.EventSessionEnd {
+		if p.HookEventName == callmeter.EventSessionEnd && run.fed != nil {
+			run.pending = true
+			run.write("", nil)
+			run.closeOpenRuns()
+		} else if p.HookEventName == callmeter.EventSessionEnd {
 			// Claude Code kills this sync hook at its timeout and at exit, so
 			// the event's own rows commit before any transcript is read. A
 			// session can end mid-turn, before the Stop that reads its
@@ -787,6 +805,9 @@ func (run *callmeterRun) recordCall(failed bool) {
 	} else if len(p.ToolResponse) > 0 && p.ToolName != "" {
 		agent = run.responseColumns(&call)
 	}
+	if run.fed != nil && run.fed.Amend != nil {
+		run.fed.Amend(&call)
+	}
 	run.write(p.ToolUseID, func(tx *callmeter.Tx) error {
 		if err := tx.UpsertCall(run.ctx, call, callmeter.Overwrite); err != nil {
 			return err
@@ -809,7 +830,7 @@ func (run *callmeterRun) recordCall(failed bool) {
 // async hook, so no report has to.
 func (run *callmeterRun) parseCommand() {
 	p := run.payload
-	if p.ToolName != "Bash" || run.gaveUp || !run.wrote {
+	if p.ToolName != "Bash" || run.gaveUp || !run.wrote || run.fed != nil { // a feed's reader parses its commands together
 		return
 	}
 	if err := report.ParseCall(run.ctx, run.store, run.getenv("HOME"), p.ToolUseID); err != nil {
@@ -907,8 +928,8 @@ func (run *callmeterRun) fileColumns(call *callmeter.Call, toolUseID, toolName s
 	if err := callmeter.FileColumnsFromInput(call, toolName, toolInput, p.Cwd); err != nil {
 		run.fault(callmeter.StagePayload, toolUseID, err)
 	}
-	if call.FilePath == nil {
-		return // not a file tool, or no path read
+	if call.FilePath == nil || run.fed != nil {
+		return // not a file tool, or no path read; a fed call's sizes are those of its time (Fed.Amend)
 	}
 	path := *call.FilePath
 	info, err := os.Stat(path)
@@ -1068,7 +1089,13 @@ func (run *callmeterRun) recordBatch() {
 	}
 	// A read that skipped bad lines still holds every other request
 	// (callmeter.LinesSkipped); a failed read holds none.
-	found, err := callmeter.FindRequests(transcript, ids)
+	var found map[string]callmeter.RequestUsage
+	var err error
+	if run.fed != nil {
+		found = run.fed.usageOf(ids)
+	} else {
+		found, err = callmeter.FindRequests(transcript, ids)
+	}
 	run.transcriptRead(p.AgentID, ids[0], err, nil)
 	requests := map[string]*callmeter.Request{}
 	var order []string
@@ -1130,7 +1157,7 @@ func (run *callmeterRun) recordBatch() {
 	// request reached the disk; retry it now rather than at the Stop, which
 	// for a long sub-agent is an hour away. A transcript FindRequests could
 	// not read would only fail the same way again: one fault, not two.
-	if err == nil {
+	if err == nil && run.fed == nil {
 		run.resolvePending(p.AgentID, transcript)
 	}
 }
@@ -1238,7 +1265,13 @@ func (run *callmeterRun) recordAgent(stopped bool) {
 	// only fills, so the Agent result's resolved model stays.
 	var totals, model *callmeter.Agent
 	// Totals read past a bad line are kept beside its fault (callmeter.LinesSkipped).
-	sum, err := run.settledAgentTotals(transcript)
+	var sum callmeter.AgentTotals
+	var err error
+	if run.fed != nil {
+		sum = run.fed.Totals
+	} else {
+		sum, err = run.settledAgentTotals(transcript)
+	}
 	run.transcriptRead(p.AgentID, "", err, fmt.Errorf("agent %s totals: %w", p.AgentID, err))
 	if err == nil || callmeter.LinesSkipped(err) {
 		totals = &callmeter.Agent{
@@ -1297,6 +1330,9 @@ func (run *callmeterRun) recordAgent(stopped bool) {
 			return nil
 		}
 		return tx.UpsertAgent(run.ctx, stop, callmeter.KeepMax)
+	}
+	if run.fed != nil {
+		return
 	}
 	run.resolvePending(p.AgentID, transcript)
 	run.sweepRequests(p.AgentID, transcript, false)
@@ -1749,6 +1785,11 @@ func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) (
 				return err
 			}
 		}
+		if run.fed != nil && run.fed.With != nil {
+			if err := run.fed.With(run.ctx, tx); err != nil {
+				return err
+			}
+		}
 		if len(run.withdrawn) > 0 {
 			if err := tx.DropWithdrawnPrompts(run.ctx, run.payload.SessionID, run.withdrawn); err != nil {
 				return err
@@ -1764,6 +1805,10 @@ func (run *callmeterRun) write(toolUseID string, fn func(*callmeter.Tx) error) (
 	})
 	if err != nil {
 		run.cut = true
+		if run.fed != nil {
+			run.handBack(err)
+			return false
+		}
 		run.faultHeld(&hold, held, false, callmeter.StageStore, toolUseID, err, verdict{})
 		return false
 	}
@@ -1825,6 +1870,10 @@ func (run *callmeterRun) lose(stage, toolUseID string, cause error, lost verdict
 func (run *callmeterRun) faultRow(once bool, stage, toolUseID string, cause error, lost verdict) {
 	if run.gaveUp {
 		run.say(stage, toolUseID, cause, pluginlog.Row{})
+		return
+	}
+	if run.fed != nil && stage == callmeter.StageStore {
+		run.handBack(cause)
 		return
 	}
 	var hold termHold
@@ -1917,6 +1966,10 @@ func (run *callmeterRun) faultHeld(hold *termHold, held, once bool, stage, toolU
 // caller holds off the signal handler.
 func (run *callmeterRun) giveUp(cause error) {
 	if run.out.Counted() {
+		return
+	}
+	if run.fed != nil {
+		run.handBack(cause)
 		return
 	}
 	reason := outcome.StoreUnavailableReason + callmeter.StoreFailureClass(cause)

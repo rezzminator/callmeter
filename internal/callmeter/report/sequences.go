@@ -25,12 +25,16 @@ const UnparsedBashStep = "Bash (unparsed)"
 // runArrow joins a run's steps.
 const runArrow = " → "
 
-// bashTool is the tool whose calls are shaped by their parsed command.
-const bashTool = "Bash"
+// The tools whose calls are shaped by their parsed commands: Bash, and omp's
+// Eval for a cell that ran one.
+const (
+	bashTool = "Bash"
+	evalTool = "Eval"
+)
 
 // seqStep is one call of an agent, normalized.
 type seqStep struct {
-	shape     string // tool, or "Bash {program}"
+	shape     string // tool, or "Bash {program}", "Eval {program}"
 	file      string // "" when the call names no file
 	delivered *int64 // nil when the call has no delivered size
 }
@@ -47,11 +51,11 @@ type runStat struct {
 	known  int64 // occurrences whose every call has a delivered size
 }
 
-// bashStepOf is a Bash call's step: its first non-trivial program's base name
-// and its first attributed file. A call with only trivial parts takes the
-// first program it has.
-func bashStepOf(parts []storedPart) (shape, file string) {
-	if len(parts) == 0 {
+// commandStepOf is the step of a Bash or Eval call: its first non-trivial
+// program's base name and its first attributed file. A call with only trivial
+// parts takes the first program it has.
+func commandStepOf(tool string, parts []storedPart) (shape, file string) {
+	if len(parts) == 0 && tool == bashTool {
 		return UnparsedBashStep, ""
 	}
 	program := ""
@@ -70,9 +74,9 @@ func bashStepOf(parts []storedPart) (shape, file string) {
 		}
 	}
 	if program == "" {
-		return bashTool, file
+		return tool, file
 	}
-	return bashTool + " " + program, file
+	return tool + " " + program, file
 }
 
 // runKeyOf names the run steps[start:start+length]: each step's shape plus
@@ -122,8 +126,8 @@ func Sequences(ctx context.Context, store *callmeter.Store, f Filter, nameOf Nam
 				unknown++
 			}
 			step := seqStep{shape: tool, file: path, delivered: delivered}
-			if tool == bashTool {
-				step.shape, step.file = bashStepOf(parts[id])
+			if tool == bashTool || tool == evalTool {
+				step.shape, step.file = commandStepOf(tool, parts[id])
 				if step.shape == UnparsedBashStep {
 					unparsed++
 				}

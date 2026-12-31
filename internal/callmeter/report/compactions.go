@@ -61,8 +61,12 @@ func Compactions(ctx context.Context, store *callmeter.Store, f Filter, nameOf N
 		return nil, err
 	}
 	if count > 0 {
-		t.Notes = append(t.Notes, fmt.Sprintf("%d compactions (%d auto, %d manual), %d tokens freed, %s s spent compacting",
-			count, auto, manual, freed, secondsCell(float64(duration))))
+		kinds := fmt.Sprintf("%d auto, %d manual", auto, manual)
+		if other := count - auto - manual; other > 0 { // omp's: a chat taken up again with its cache gone
+			kinds += fmt.Sprintf(", %d other", other)
+		}
+		t.Notes = append(t.Notes, fmt.Sprintf("%d compactions (%s), %d tokens freed, %s s spent compacting",
+			count, kinds, freed, secondsCell(float64(duration))))
 	}
 	_, inferred, err := countCompactions(ctx, store, where, args)
 	if err != nil {

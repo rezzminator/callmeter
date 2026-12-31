@@ -126,7 +126,7 @@ var Ops = func() map[string]string {
 	ops := map[string]string{
 		UnknownHook: watchShape, "meter": watchMeter, "report.unknown": watchReport,
 		"import-readings": watchCommands, "install-ping": watchCommands, "classify": watchCommands, "redact": watchCommands, "backfill": watchCommands, "trace": watchCommands,
-		"reconcile": watchCommands, "selfcheck": watchCommands,
+		"reconcile": watchCommands, "selfcheck": watchCommands, "omp": watchEvents,
 	}
 	for _, event := range []string{
 		"PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch", "Stop", "SubagentStop", "SubagentStart",

@@ -45,16 +45,16 @@ func (p *callParser) evalPart(part syntax.WordPart, out *word, quoted bool) {
 	switch x := part.(type) {
 	case *syntax.Lit:
 		if quoted {
-			out.appendAll([]string{dquoteUnescape(x.Value)}, nil)
+			p.appendAll(out, []string{dquoteUnescape(x.Value)}, nil)
 			return
 		}
 		value, glob := unescape(x.Value)
 		if glob {
 			out.glob = true
 		}
-		out.appendAll([]string{value}, nil)
+		p.appendAll(out, []string{value}, nil)
 	case *syntax.SglQuoted:
-		out.appendAll([]string{x.Value}, nil)
+		p.appendAll(out, []string{x.Value}, nil)
 	case *syntax.DblQuoted:
 		for _, inner := range x.Parts {
 			p.evalPart(inner, out, true)
@@ -65,7 +65,7 @@ func (p *callParser) evalPart(part syntax.WordPart, out *word, quoted bool) {
 			out.ok = false
 			return
 		}
-		out.appendAll(vals, unmatched)
+		p.appendAll(out, vals, unmatched)
 	default:
 		out.ok = false
 	}
@@ -84,15 +84,21 @@ func (p *callParser) tilde(lit string, out *word) bool {
 	}
 	value, glob := unescape(rest)
 	out.glob = out.glob || glob
-	out.appendAll([]string{p.call.Home + value}, nil)
+	p.appendAll(out, []string{p.call.Home + value}, nil)
 	return true
 }
 
 // appendAll appends every suffix to every value so far; unmatched marks
 // the suffixes that come from an unmatched glob (nil: none), and a value
-// built from one stays marked.
-func (w *word) appendAll(suffixes []string, unmatched []bool) {
+// built from one stays marked. A word of too many values, or one past the bytes
+// a command may expand to, is unknown before any of it is built.
+func (p *callParser) appendAll(w *word, suffixes []string, unmatched []bool) {
 	if !w.ok {
+		return
+	}
+	size := bytesOf(w.vals)*len(suffixes) + bytesOf(suffixes)*len(w.vals)
+	if len(w.vals)*len(suffixes) > maxExpansions || !p.expand(size) {
+		w.ok = false
 		return
 	}
 	next := make([]string, 0, len(w.vals)*len(suffixes))
@@ -103,11 +109,26 @@ func (w *word) appendAll(suffixes []string, unmatched []bool) {
 			nextUnmatched = append(nextUnmatched, w.unmatched[i] || (j < len(unmatched) && unmatched[j]))
 		}
 	}
-	if len(next) > maxExpansions {
-		w.ok = false
-		return
-	}
 	w.vals, w.unmatched = next, nextUnmatched
+}
+
+func bytesOf(values []string) int {
+	size := 0
+	for _, v := range values {
+		size += len(v)
+	}
+	return size
+}
+
+// expand takes size bytes from what the command may still expand to, and
+// reports false when they are not left: `a=$a$a` doubles a value each time.
+func (p *callParser) expand(size int) bool {
+	if size > maxExpandedBytes-p.expanded {
+		p.expanded = maxExpandedBytes
+		return false
+	}
+	p.expanded += size
+	return true
 }
 
 // param expands a parameter to its values and, beside them, their
@@ -165,7 +186,7 @@ func (p *callParser) text(w *syntax.Word) (string, bool) {
 			case *syntax.DblQuoted:
 				render(x.Parts, true)
 			case *syntax.ParamExp:
-				if vals, _, ok := p.param(x); ok && len(vals) == 1 {
+				if vals, _, ok := p.param(x); ok && len(vals) == 1 && p.expand(len(vals[0])) {
 					b.WriteString(vals[0])
 					continue
 				}

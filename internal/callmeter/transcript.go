@@ -16,7 +16,13 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/rezzminator/callmeter/internal/omp"
 )
+
+// A transcript is Claude Code's, or an omp session file: readLines translates
+// the lines of the latter (omp.Translator), so nothing below it tells the two
+// apart, and the three functions that name a sub-agent's files know both layouts.
 
 // RequestUsage is the model request that issued one tool call, as the
 // transcript records it.
@@ -49,6 +55,9 @@ type RequestUsage struct {
 	// itself (type "message"): a fallback model's answer, another model's call
 	// inside the request. nil when the usage carries none.
 	Iterations []Iteration
+	// CostMicros is omp's own price of the request; nil in Claude Code, whose
+	// transcripts hold none, and where omp has none.
+	CostMicros *int64
 }
 
 // Iteration is one entry of a request's usage.iterations, as the transcript
@@ -68,6 +77,9 @@ type Iteration struct {
 // SubagentTranscriptPath is the transcript of sub-agent agentID of the chat
 // whose transcript is transcriptPath.
 func SubagentTranscriptPath(transcriptPath, agentID string) string {
+	if omp.IsAgentID(agentID) {
+		return omp.AgentPath(transcriptPath, agentID)
+	}
 	return filepath.Join(strings.TrimSuffix(transcriptPath, ".jsonl"), "subagents", "agent-"+agentID+".jsonl")
 }
 
@@ -79,8 +91,14 @@ var GlobLiteral = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`
 // SubagentTranscripts lists the sub-agents whose transcript sits beside the
 // main one: the ids of `{mainTranscript without .jsonl}/subagents/agent-*.jsonl`,
 // in file-name order, the directory matched as written (GlobLiteral). No such
-// directory is no sub-agent.
+// directory is no sub-agent. An omp chat's lie elsewhere (omp.Agents).
 func SubagentTranscripts(mainTranscript string) (agentIDs []string) {
+	if omp.IsSession(mainTranscript) {
+		for _, agent := range omp.Agents(mainTranscript) {
+			agentIDs = append(agentIDs, agent.ID)
+		}
+		return agentIDs
+	}
 	dir := filepath.Join(strings.TrimSuffix(mainTranscript, ".jsonl"), "subagents")
 	// Glob's only error is a malformed pattern, and an escaped directory before
 	// a fixed name makes none.
@@ -164,6 +182,9 @@ func ApplyUsage(request *Request, usage RequestUsage) {
 	request.ContextTokens = Ptr(usage.ContextTokens)
 	request.OutputTokens = Ptr(usage.OutputTokens)
 	request.ThinkingTokens = usage.ThinkingTokens
+	if usage.CostMicros != nil {
+		request.CostMicros, request.CostSource = usage.CostMicros, Ptr(CostSourceOmp)
+	}
 }
 
 type transcriptEntry struct {
@@ -189,6 +210,7 @@ type assistantMessage struct {
 		} `json:"output_tokens_details"`
 		CacheCreation *cacheCreation   `json:"cache_creation"`
 		Iterations    []usageIteration `json:"iterations"`
+		CostMicros    *int64           `json:"cost_usd_micros"` // omp.Translator's
 	} `json:"usage"`
 }
 
@@ -282,8 +304,19 @@ func LinesSkipped(err error) bool {
 // costs that line alone: it is counted in the *BadLines returned, nil when
 // none. A final line with no newline that fails is a writer mid-append, never
 // a bad line. skipFirst drops the first, partial line of a read starting
-// inside the file. Only a failed read ends it early, as the error.
+// inside the file. Only a failed read ends it early, as the error. The lines of
+// an omp session file reach decode as the lines Claude Code would have written.
 func readLines(r io.Reader, path string, offset int64, skipFirst bool, decode func(raw []byte) error) (*BadLines, error) {
+	if translator := omp.NewTranslator(path); translator != nil {
+		claude := decode
+		decode = func(raw []byte) error {
+			lines, err := translator.Lines(raw, offset)
+			for _, line := range lines {
+				err = errors.Join(err, claude(line))
+			}
+			return err
+		}
+	}
 	reader := bufio.NewReaderSize(r, 1<<16)
 	var bad *BadLines
 	for first := true; ; first = false {
@@ -497,6 +530,7 @@ func foldEntry(request *RequestUsage, message *assistantMessage) {
 		request.CacheCreation1h = usage.CacheCreation.Ephemeral1hInputTokens
 	}
 	request.Iterations = iterationsOf(usage.Iterations)
+	request.CostMicros = usage.CostMicros
 }
 
 // TranscriptRequest is one model request a transcript holds, at its final
@@ -531,8 +565,11 @@ type toolUseBlock struct {
 // SubagentMeta reads the agent type and the parent Agent call's tool_use id
 // Claude Code writes beside a sub-agent's transcript
 // (`agent-{agentID}.meta.json`); a missing file is an error wrapping
-// fs.ErrNotExist.
+// fs.ErrNotExist. An omp sub-agent's own file opens with both.
 func SubagentMeta(mainTranscript, agentID string) (agentType, toolUseID string, err error) {
+	if omp.IsAgentID(agentID) {
+		return omp.ReadAgentMeta(omp.AgentPath(mainTranscript, agentID))
+	}
 	path := strings.TrimSuffix(SubagentTranscriptPath(mainTranscript, agentID), ".jsonl") + ".meta.json"
 	raw, err := os.ReadFile(path)
 	if err != nil {

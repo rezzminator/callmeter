@@ -21,6 +21,7 @@ import (
 	"github.com/rezzminator/callmeter/internal/hookentry"
 	"github.com/rezzminator/callmeter/internal/installping"
 	"github.com/rezzminator/callmeter/internal/meterentry"
+	"github.com/rezzminator/callmeter/internal/ompentry"
 	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
@@ -31,7 +32,7 @@ import (
 // version is set at build time: -ldflags "-X main.version={v}".
 var version = "dev"
 
-const usage = `usage: callmeter {hook|meter|import-readings|install-ping|report|trace|classify|redact|reconcile|selfcheck|backfill|doctor|version|help}
+const usage = `usage: callmeter {hook|meter|import-readings|install-ping|report|trace|classify|redact|reconcile|selfcheck|backfill|omp|doctor|version|help}
   hook      record the hook payload on stdin into the call store
   meter     pass the status line payload on stdin through to stdout and record its usage meters; always exits 0
   import-readings  store past usage-meter readings from a JSON-lines file or stdin; a repeat adds nothing
@@ -43,6 +44,7 @@ const usage = `usage: callmeter {hook|meter|import-readings|install-ping|report|
   reconcile  compare one chat (--session) or a random sample (--sample) with the transcripts
   selfcheck  the weekly self check: backfill, reconcile --sample 20, redact --check (the hooks start it)
   backfill  fill the columns of rows stored before them, in small writes; safe to run again
+  omp       record omp (Oh My Pi) chats: ingest their session files, install or uninstall the extension that does it live
   doctor    check the plugin's health: one ok|WARN|FAIL line per check, read-only
   version   print the version
   help      print this text
@@ -109,6 +111,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.
 			return counted(args[0], log, stderr, getenv, func() int { return command.Classify(args, stdin, stdout, stderr, getenv) })
 		case "backfill":
 			return counted(args[0], log, stderr, getenv, func() int { return command.Backfill(args, stdout, stderr, getenv) })
+		case "omp":
+			return counted(args[0], log, stderr, getenv, func() int { return ompentry.CLI(args, stdin, stdout, stderr, getenv) })
 		case "reconcile":
 			return counted(args[0], log, stderr, getenv, func() int {
 				return reconcileCommand(pluginlog.With(context.Background(), log.Bind("")), args[1:], stdout, stderr, getenv)

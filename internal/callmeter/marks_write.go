@@ -100,10 +100,13 @@ const dropSupersededSQL = loopSQL + `DELETE FROM compactions WHERE session_id = 
 			WHERE pre IS NOT NULL AND (context_tokens * 2 > pre OR ` + recordedBetween + `))`
 
 // inferCompactionsSQL selects the requests of one loop whose context is half its
-// predecessor's or less with no compaction recorded between the two.
+// predecessor's or less with no compaction recorded between the two. An omp chat
+// records every one, and its context falls without one where the person cleared
+// it, so none is inferred there.
 const inferCompactionsSQL = loopSQL + `INSERT OR IGNORE INTO compactions (entry_id, session_id, agent_id, ts, pre_tokens, post_tokens, source, seat_dir)
 	SELECT 'inferred:' || request_id, ?1, ?2, ts, pre, context_tokens, 'inferred', ?3 FROM loop
 	WHERE context_tokens * 2 <= pre AND NOT ` + recordedBetween + `
+		AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = ?1 AND s.engine = '` + EngineOmp + `')
 	LIMIT ?4`
 
 func (t *Tx) dropSupersededCompactions(ctx context.Context, sessionID, agentID string) error {

@@ -100,6 +100,10 @@ func (run *callmeterRun) eventOf() *callmeter.Event {
 	case "PermissionRequest", "PermissionDenied":
 		e.ToolName = presentString(p.ToolName)
 	case "UserPromptSubmit":
+		if run.fed != nil {
+			e.PromptBytes, e.Origin = run.fed.PromptBytes, run.fed.Origin
+			break
+		}
 		e.PromptBytes = run.stringBytes("prompt", p.Prompt)
 		var prompt string
 		if json.Unmarshal(p.Prompt, &prompt) == nil {
@@ -107,6 +111,9 @@ func (run *callmeterRun) eventOf() *callmeter.Event {
 		}
 	case "UserPromptExpansion":
 		e.CommandName, e.PromptBytes = presentString(p.CommandName), run.stringBytes("prompt", p.Prompt)
+		if run.fed != nil {
+			e.PromptBytes = run.fed.PromptBytes
+		}
 	case "TaskCreated", "TaskCompleted":
 		e.TaskID = presentString(p.TaskID)
 	}
@@ -387,8 +394,14 @@ func (run *callmeterRun) sessionOf() callmeter.Session {
 		SeatDir:        run.seat.dir,
 		ConfigDir:      run.seat.configDir,
 	}
-	if p.HookEventName == callmeter.EventSessionStart {
+	if run.feed != nil {
+		s.Engine, s.Attended = run.feed.Engine, run.feed.Attended
+	} else if p.HookEventName == callmeter.EventSessionStart {
 		s.Attended = callmeter.Attended(run.getenv("CLAUDE_CODE_ENTRYPOINT"))
+	}
+	if run.feed != nil { // one machine for all of its events
+		s.Host, s.TZName, s.TZOffsetMinutes = run.feed.place(time.UnixMilli(run.now))
+		return s
 	}
 	host, err := os.Hostname()
 	if err != nil {
@@ -422,9 +435,14 @@ type zone struct {
 // guess. The offset is that zone's (the process's local zone without a name)
 // at now.
 func hostZone(getenv paths.Getenv, now time.Time) (zone, error) {
-	var unread error // a zone that is named and does not load is replaced, and said
-	location := time.Local
-	var name *string
+	location, name, err := hostLocation(getenv)
+	_, offset := now.In(location).Zone()
+	return zone{name: name, offsetMinutes: int64(offset / 60)}, err
+}
+
+// hostLocation is hostZone's zone and its name.
+func hostLocation(getenv paths.Getenv) (location *time.Location, name *string, unread error) {
+	location = time.Local // a zone that is named and does not load is replaced, and said
 	if tz := strings.TrimPrefix(getenv("TZ"), ":"); tz != "" && tz != "Local" {
 		if loaded, err := time.LoadLocation(tz); err == nil {
 			location, name = loaded, &tz
@@ -444,6 +462,5 @@ func hostZone(getenv paths.Getenv, now time.Time) (zone, error) {
 			}
 		}
 	}
-	_, offset := now.In(location).Zone()
-	return zone{name: name, offsetMinutes: int64(offset / 60)}, unread
+	return location, name, unread
 }

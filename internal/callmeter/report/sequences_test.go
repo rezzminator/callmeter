@@ -86,7 +86,7 @@ func TestBashStepOfAndRunKeyOf(t *testing.T) {
 		},
 	}
 	for _, c := range cases {
-		if shape, _ := bashStepOf(c.parts); shape != c.shape {
+		if shape, _ := commandStepOf(bashTool, c.parts); shape != c.shape {
 			t.Errorf("%s: shape = %q, want %q", c.name, shape, c.shape)
 		}
 	}

@@ -83,10 +83,10 @@ func TestCostChatComparesTheRequestSumWithClaudeCodesTotal(t *testing.T) {
 	// Priced requests: 0.40 + 0.10 + 0.20 + 0.15 + 0.003 + 0.007 = 0.86; side: 0.15 + 0.003 + 0.007.
 	wantRows(t, table, "chat-s1|0.86|1.00|+0.14|-|0.16|-|-|-|-|-")
 	for _, want := range []string{
-		"REQUESTS USD sums each request's cost: 'ledger' is Claude Code's own price from the cost ledger, 'table' is callmeter's embedded price list at the row's tokens",
-		"DIFF USD is Claude Code's total minus REQUESTS USD: spend Claude Code accounts for that no priced request row does",
+		"REQUESTS USD sums each request's cost: 'ledger' is Claude Code's own price from the cost ledger, 'omp' is omp's own, 'table' is callmeter's embedded price list at the row's tokens",
+		"DIFF USD is Claude Code's total minus REQUESTS USD: spend Claude Code accounts for that no priced request row does; an omp chat's total is omp's own prices up to its last turn's end",
 		"PRE-LEDGER USD is Claude Code's total minus the cost ledger's calls up to the exit that total was written at: spend the ledger never saw (before it began, in a launch without it, or calls it never received), that no agent owns; '-' when the chat has no ledger-priced call or no known exit",
-		"SIDE USD is the part of REQUESTS USD from calls no transcript records (the cost ledger's side calls)",
+		"SIDE USD is the part of REQUESTS USD from calls beside the conversation: the cost ledger's side calls, which no transcript records, and omp's titles, captions, predictions and the like",
 		"1 request has no price (a model the table does not list): not in REQUESTS USD",
 		"1 side call has no ledger price yet: priced from the table, its cache writes taken as 5-minute ones",
 		"1 side call has an unknown agent (the ledger's log half arrived without its span)",
@@ -104,9 +104,9 @@ func TestCostWithoutALedgerSaysSideCallsAreNotCounted(t *testing.T) {
 		ledger *callmeter.LedgerSummary
 		want   string
 	}{
-		{"not looked for", nil, "side calls are not counted: no cost ledger was read"},
-		{"not set", &callmeter.LedgerSummary{}, "side calls are not counted: no cost ledger is set; CALLMETER_COST_LEDGER_DIR names its directory"},
-		{"directory absent", &callmeter.LedgerSummary{Dir: "/ledger"}, "side calls are not counted: no cost ledger at /ledger"},
+		{"not looked for", nil, "Claude Code's side calls are not counted: no cost ledger was read"},
+		{"not set", &callmeter.LedgerSummary{}, "Claude Code's side calls are not counted: no cost ledger is set; CALLMETER_COST_LEDGER_DIR names its directory"},
+		{"directory absent", &callmeter.LedgerSummary{Dir: "/ledger"}, "Claude Code's side calls are not counted: no cost ledger at /ledger"},
 	} {
 		table, err := Cost(context.Background(), store, Filter{Ledger: tc.ledger}, chatOf)
 		if err != nil {
@@ -138,7 +138,7 @@ func TestCostNamesEveryLedgerGap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Cost: %v", err)
 	}
-	hasNote(t, table, "side calls are not counted: this store has not gained the cost columns yet; the next hook or report adds them")
+	hasNote(t, table, "Claude Code's side calls are not counted: this store has not gained the cost columns yet; the next hook or report adds them")
 }
 
 func TestCostAgentViewSumsEachAgentWithItsSideCalls(t *testing.T) {
@@ -148,11 +148,11 @@ func TestCostAgentViewSumsEachAgentWithItsSideCalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Cost: %v", err)
 	}
-	wantHeader(t, table, "CHAT", "AGENT", "TYPE", "REQUESTS", "USD", "LEDGER USD", "TABLE USD", "SIDE USD")
+	wantHeader(t, table, "CHAT", "AGENT", "TYPE", "REQUESTS", "USD", "LEDGER USD", "OMP USD", "TABLE USD", "SIDE USD")
 	wantRows(t, table,
-		"chat-s1|main|-|4|0.60|0.40|0.20|0.00",
-		"chat-s1|a1|Explore|2|0.25|0.25|0.00|0.15",
-		"chat-s1|? (unknown)|-|1|0.01|0.01|0.00|0.01",
+		"chat-s1|main|-|4|0.60|0.40|0.00|0.20|0.00",
+		"chat-s1|a1|Explore|2|0.25|0.25|0.00|0.00|0.15",
+		"chat-s1|? (unknown)|-|1|0.01|0.01|0.00|0.00|0.01",
 	)
 }
 

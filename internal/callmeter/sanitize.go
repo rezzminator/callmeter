@@ -48,6 +48,7 @@ var labelFields = map[string]bool{
 	"subagent_type": true, "model": true, "skill": true, "task_id": true,
 	"shell_id": true, "url": true, "output_mode": true, "type": true,
 	"cell_id": true, "cell_type": true, "edit_mode": true, "to": true,
+	"language": true, // omp's Eval: py or js
 }
 
 // shellTools are the tools whose command field is a shell command line.
@@ -310,6 +311,8 @@ var detailLabels = map[string]map[string]func(string) bool{
 	EventStopFailure: {"error": apiErrorKind.MatchString},
 	EventSessionEnd: {"reason": labelSet(
 		"clear", "resume", "logout", "prompt_input_exit", "bypass_permissions_disabled", "other",
+		// omp's: how its process went, or the chat it moved to.
+		"exit", "sighup", "sigterm", "sigint", "sigquit", "crash", "new", "fork",
 	)},
 }
 

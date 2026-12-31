@@ -278,7 +278,7 @@ func TestUsageErrorsExitTwoWithUsageOnStderr(t *testing.T) {
 func TestHelpPrintsUsageOnStdout(t *testing.T) {
 	for _, arg := range []string{"help", "-h", "--help"} {
 		code, stdout, stderr := newCLI(t).run("", arg)
-		if code != 0 || stderr != "" || !strings.Contains(stdout, "usage: callmeter {hook|meter|import-readings|install-ping|report|trace|classify|redact|reconcile|selfcheck|backfill|doctor|version|help}") ||
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "usage: callmeter {hook|meter|import-readings|install-ping|report|trace|classify|redact|reconcile|selfcheck|backfill|omp|doctor|version|help}") ||
 			!strings.Contains(stdout, "usage: callmeter report") {
 			t.Errorf("callmeter %s = %d, stdout %q, stderr %q; want 0 and the usage on stdout", arg, code, stdout, stderr)
 		}

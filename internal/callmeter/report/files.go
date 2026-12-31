@@ -3,6 +3,7 @@ package report
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
@@ -111,10 +112,12 @@ func Files(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf)
 	if err != nil {
 		return nil, err
 	}
+	// The files of omp's Eval cells, its code's and its commands', are parsed as
+	// a Bash call's are.
 	err = query(ctx, store, "Bash calls",
 		`SELECT c.tool_use_id, COALESCE(c.session_id, ''), COALESCE(c.agent_id, ''), COALESCE(c.ts, 0),
 		c.bytes_delivered
-		FROM calls c WHERE c.tool = 'Bash' AND `+where+` ORDER BY c.ts`, args,
+		FROM calls c WHERE c.tool IN ('Bash', 'Eval') AND `+where+` ORDER BY c.ts`, args,
 		func(r rowSource) error {
 			var id, session, agent string
 			var ts int64
@@ -292,7 +295,9 @@ type writeStat struct {
 }
 
 // Writes ranks files by total growth (file_bytes - file_bytes_before); a Bash
-// write is counted but its growth is unknown.
+// write is counted but its growth is unknown. A call that changed several files
+// (omp's: call_files) is one write of each, a Bash or Eval call's with the
+// growth omp recorded.
 func Writes(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf) (*Table, error) {
 	n := newNames(nameOf)
 	stats := map[string]*writeStat{}
@@ -305,17 +310,31 @@ func Writes(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf
 		return s
 	}
 	where, args := f.where()
+	more := ""
+	moreArgs := append(slices.Clone(writeTools), args...)
+	if store.SchemaComplete() {
+		more = ` UNION ALL SELECT w.file_path, w.file_bytes, w.file_bytes_before, c.tool_use_id, c.tool IN ('Bash', 'Eval')
+			FROM calls c CROSS JOIN call_files w ON w.tool_use_id = c.tool_use_id WHERE w.file_path IS NOT NULL AND ` + where
+		moreArgs = append(moreArgs, args...)
+	}
+	measured := map[[2]string]bool{} // the call and file of each write a command made whose size is known
 	err := query(ctx, store, "write calls",
-		`SELECT c.file_path, c.file_bytes, c.file_bytes_before FROM calls c
-		WHERE c.tool IN (?, ?, ?, ?) AND c.file_path IS NOT NULL AND `+where, append(writeTools, args...),
+		`SELECT c.file_path, c.file_bytes, c.file_bytes_before, c.tool_use_id, 0 FROM calls c
+		WHERE c.tool IN (?, ?, ?, ?) AND c.file_path IS NOT NULL AND `+where+more, moreArgs,
 		func(r rowSource) error {
-			var path string
+			var path, call string
 			var after, before *int64
-			if err := r.Scan(&path, &after, &before); err != nil {
+			var command bool
+			if err := r.Scan(&path, &after, &before, &call, &command); err != nil {
 				return err
 			}
 			s := stat(path)
-			s.tool++
+			if command {
+				s.bash++
+				measured[[2]string{call, path}] = true
+			} else {
+				s.tool++
+			}
 			if after != nil && before != nil {
 				s.growth += *after - *before
 			} else {
@@ -330,11 +349,11 @@ func Writes(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf
 	if err != nil {
 		return nil, err
 	}
-	for _, callParts := range parts {
+	for call, callParts := range parts {
 		seen := map[string]bool{}
 		for _, part := range callParts {
 			for _, ref := range part.files {
-				if ref.Action != cmdparse.ActionWrite || seen[ref.Path] {
+				if ref.Action != cmdparse.ActionWrite || seen[ref.Path] || measured[[2]string{call, ref.Path}] {
 					continue
 				}
 				seen[ref.Path] = true

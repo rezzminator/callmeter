@@ -20,6 +20,8 @@ import (
 	"github.com/rezzminator/callmeter/internal/callmeter"
 	"github.com/rezzminator/callmeter/internal/callmeter/report"
 	"github.com/rezzminator/callmeter/internal/config"
+	"github.com/rezzminator/callmeter/internal/omp"
+	"github.com/rezzminator/callmeter/internal/omp/extension"
 	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/pluginlog"
@@ -210,7 +212,7 @@ func couldNotLook(check, why string) Line {
 
 // watchLines are the checks of what is recorded and whether it can go on.
 func watchLines(env Env, home string, homeErr error) []Line {
-	lines := []Line{defaultLogsLine(env.Getenv)}
+	lines := append([]Line{defaultLogsLine(env.Getenv)}, ompLines(env.Getenv)...)
 	if homeErr != nil {
 		for _, check := range []string{"disk", "modes", "last-event", "lost-events", "write-hold", "coverage", "self-check"} {
 			lines = append(lines, couldNotLook(check, homeErr.Error()))
@@ -231,6 +233,52 @@ func watchLines(env Env, home string, homeErr error) []Line {
 		}
 	}
 	return append(lines, selfCheckLines(env, home)...)
+}
+
+// ompLines hold every omp home of the machine to this binary's extension, the
+// one thing that tells callmeter an omp chat moved. No omp is healthy.
+func ompLines(getenv paths.Getenv) []Line {
+	var lines []Line
+	current := 0
+	for _, shared := range omp.Homes(getenv) {
+		for _, home := range shared.Dirs() {
+			fix := "callmeter omp install --home " + home
+			_, statErr := os.Stat(extension.Path(home))
+			isCurrent, err := extension.Current(home)
+			switch {
+			case errors.Is(statErr, fs.ErrNotExist):
+				lines = append(lines, Line{Warn, "omp", "no extension in " + home + ": its chats are recorded only when `callmeter omp ingest --all` runs", fix})
+			case statErr != nil || err != nil:
+				lines = append(lines, couldNotLook("omp", errors.Join(statErr, err).Error()))
+			case !isCurrent:
+				lines = append(lines, Line{Warn, "omp", "the extension in " + home + " is not this version's", fix})
+			default:
+				current++
+			}
+		}
+	}
+	switch {
+	case len(lines) > 0:
+		return lines
+	case current == 0:
+		return []Line{{Status: OK, Check: "omp", Text: "no omp on this machine"}}
+	}
+	return []Line{{Status: OK, Check: "omp", Text: fmt.Sprintf("the extension is installed and current in %d omp %s", current, plural(current, "home", "homes"))}}
+}
+
+// recordedOmpHomes are the omp homes whose chats the extension sends here: a
+// chat of another is said once, by ompLines.
+func recordedOmpHomes(getenv paths.Getenv) []string {
+	var homes []string
+	for _, shared := range omp.Homes(getenv) {
+		if slices.ContainsFunc(shared.Dirs(), func(home string) bool {
+			_, err := os.Stat(extension.Path(home))
+			return err == nil
+		}) {
+			homes = append(homes, shared.Dir)
+		}
+	}
+	return homes
 }
 
 // defaultLogsLine looks at the default log folder too: a process without
@@ -315,14 +363,16 @@ func lastEventLine(ctx context.Context, env Env, home string, store *callmeter.S
 	return Line{Status: OK, Check: "last-event", Text: fmt.Sprintf("the last event was recorded %s ago", age)}
 }
 
-// newestTranscript is the latest changed chat transcript under the own seat and
-// every seat the store recorded; none is the zero time.
+// newestTranscript is the latest changed chat transcript under the own seat,
+// every seat the store recorded and every omp home with the extension; none is
+// the zero time.
 func newestTranscript(ctx context.Context, getenv paths.Getenv, store *callmeter.Store) (newest string, at time.Time, err error) {
 	seats := map[string]bool{}
 	if seat, err := paths.SeatDir(getenv); err == nil {
 		seats[seat] = true
 	}
-	rows, err := store.DB().QueryContext(ctx, `SELECT DISTINCT seat_dir FROM sessions WHERE seat_dir IS NOT NULL AND seat_dir != ''`)
+	rows, err := store.DB().QueryContext(ctx, `SELECT DISTINCT seat_dir FROM sessions
+		WHERE seat_dir IS NOT NULL AND seat_dir != '' AND engine IS NOT '`+callmeter.EngineOmp+`'`)
 	if err != nil {
 		return "", at, fmt.Errorf("read the recorded seats: %w", err)
 	}
@@ -337,11 +387,17 @@ func newestTranscript(ctx context.Context, getenv paths.Getenv, store *callmeter
 	if err := rows.Err(); err != nil {
 		return "", at, fmt.Errorf("read the recorded seats: %w", err)
 	}
-	if len(seats) == 0 {
+	var folders []string
+	for seat := range seats {
+		folders = append(folders, filepath.Join(seat, "projects"))
+	}
+	for _, home := range recordedOmpHomes(getenv) {
+		folders = append(folders, filepath.Join(home, "sessions"))
+	}
+	if len(folders) == 0 {
 		return "", at, errors.New("no Claude Code config dir is known")
 	}
-	for seat := range seats {
-		projects := filepath.Join(seat, "projects")
+	for _, projects := range folders {
 		dirs, err := os.ReadDir(projects)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -403,7 +459,8 @@ func holdLine(ctx context.Context, env Env, store *callmeter.Store) Line {
 // and never warns, as is one run in a folder of coverage_skip_folders.
 func coverageLine(ctx context.Context, env Env, home string, store *callmeter.Store) Line {
 	own, _ := paths.SeatDir(env.Getenv) // none: the report's note says so
-	table, folders, err := report.CoverageFolders(ctx, store, report.Filter{Since: env.Since, Limit: 1 << 30, OwnSeat: own},
+	table, folders, err := report.CoverageFolders(ctx, store, report.Filter{Since: env.Since, Limit: 1 << 30, OwnSeat: own,
+		OmpHomes: recordedOmpHomes(env.Getenv)},
 		func(string) (string, error) { return "", nil })
 	if err != nil {
 		return couldNotLook("coverage", err.Error())
@@ -421,7 +478,7 @@ func coverageLine(ctx context.Context, env Env, home string, store *callmeter.St
 	// A file or variable Resolve cannot take skips nothing, so no chat is hidden;
 	// the config line reports it.
 	cfg, _, _ := config.Resolve(paths.Config(home), env.Getenv)
-	missing, skipped, temporary, first := 0, 0, 0, ""
+	missing, skipped, temporary, first, firstWhy := 0, 0, 0, "", ""
 	var skip []string
 	for _, folder := range cfg.CoverageSkipFolders {
 		skip = append(skip, spellings(folder)...)
@@ -437,7 +494,7 @@ func coverageLine(ctx context.Context, env Env, home string, store *callmeter.St
 				continue
 			}
 			if missing == 0 {
-				first = fmt.Sprintf("%s in %s (%s)", row[2], row[0], why)
+				first, firstWhy = fmt.Sprintf("%s in %s (%s)", row[2], row[0], why), why
 			}
 			missing++
 		}
@@ -451,8 +508,11 @@ func coverageLine(ctx context.Context, env Env, home string, store *callmeter.St
 		if temporary > 0 {
 			text += fmt.Sprintf("; %d more under the system temp folder, not warned of", temporary)
 		}
-		return Line{Warn, "coverage", text,
-			"check that the plugin is on for that seat, then reload the chat"}
+		fix := "check that the plugin is on for that seat, then reload the chat"
+		if firstWhy == report.WhyNotRead {
+			fix = "run `callmeter omp ingest --all`"
+		}
+		return Line{Warn, "coverage", text, fix}
 	}
 	summary := "every chat on disk is recorded"
 	if len(notes) > 0 {

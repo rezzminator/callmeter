@@ -24,8 +24,9 @@ import (
 // meterWindow.passes for the readings. The meter and weekly-limit topics both
 // stand on it.
 
-// Spend is one Claude request's cost. Its JSON is one line of a usage export:
-// no session, path, model text of a priced request or content is in it.
+// Spend is one request's cost to a subscription account, whichever program
+// made it. Its JSON is one line of a usage export: no session, path, model
+// text of a priced request or content is in it.
 type Spend struct {
 	ID       string `json:"id"`
 	TS       int64  `json:"ts"`
@@ -36,6 +37,49 @@ type Spend struct {
 	Pending  bool   `json:"pending,omitempty"`
 	Unhooked bool   `json:"unhooked,omitempty"` // from a config home the hooks do not cover
 	Inferred bool   `json:"inferred,omitempty"` // the account is its session's or seat's, the row holding none
+	ChatGPT  bool   `json:"chatgpt,omitempty"`  // spent on a ChatGPT account, not a Claude one
+}
+
+// The kinds of account whose weekly limit is told.
+const (
+	claudeFamily  = "claude"
+	chatGPTFamily = "chatgpt"
+)
+
+// familyOf is the kind of account the request s spends, "" for one that spends
+// no weekly limit: another provider's. Bedrock and Vertex sign the message id
+// or prefix the model. omp's row names the account that answered whenever there
+// is one, so without it the request is another provider's or an API key's; in
+// Claude Code a row may lack it for its age, and a gpt-* model is reached
+// through a gateway, which spends no account.
+func (s Spend) familyOf(omp bool) string {
+	model := strings.ToLower(s.Model)
+	gpt := strings.HasPrefix(model, "gpt-")
+	switch {
+	case strings.HasPrefix(s.ID, "msg_bdrk_"), strings.HasPrefix(s.ID, "msg_vrtx_"), strings.Contains(model, "anthropic."),
+		omp && s.Account == "", !omp && gpt:
+		return ""
+	case !omp || model == "" || strings.HasPrefix(model, "claude-"):
+		return claudeFamily
+	case gpt || strings.HasPrefix(model, "codex-"):
+		return chatGPTFamily
+	}
+	return ""
+}
+
+// outside sums the requests that spend no weekly limit.
+type outside struct {
+	requests int
+	micros   int64
+}
+
+func (o *outside) add(micros int64) { o.requests, o.micros = o.requests+1, o.micros+micros }
+
+func (s Spend) family() string {
+	if s.ChatGPT {
+		return chatGPTFamily
+	}
+	return claudeFamily
 }
 
 // spendQuery bounds loadSpends: the time after From up to To (0 for no
@@ -51,22 +95,22 @@ type spendQuery struct {
 // to be given those that name none.
 const usualShare = 0.9
 
-// loadSpends reads the Claude requests of the store; a model reached through a
-// gateway (gpt-*) spends no Claude meter.
-func loadSpends(ctx context.Context, store *callmeter.Store, q spendQuery) ([]Spend, error) {
-	where, args := " ts > ? AND lower(COALESCE(model, '')) NOT LIKE 'gpt-%'", []any{q.From}
+// loadSpends reads the requests of the store that spend a Claude or a ChatGPT
+// account (familyOf), Claude Code's and omp's alike; other sums the rest.
+func loadSpends(ctx context.Context, store *callmeter.Store, q spendQuery) (spends []Spend, other outside, err error) {
+	where, args := " ts > ?", []any{q.From}
 	if q.To > 0 {
 		where, args = where+" AND ts <= ?", append(args, q.To)
 	}
 	// A side call of the cost ledger, keyed by its API request id, gives way to
 	// the unhooked home's transcript that holds the same call.
-	hooked, hookedArgs := where+` AND NOT (source IS 'ledger' AND EXISTS (SELECT 1 FROM unhooked_requests u
+	hooked, hookedArgs := where+` AND (lower(COALESCE(model, '')) NOT LIKE 'gpt-%' OR session_id IN (`+ompSessions+`))
+		AND NOT (source IS 'ledger' AND EXISTS (SELECT 1 FROM unhooked_requests u
 		WHERE u.api_request_id = requests.request_id))`, args
 	if q.Account != "" {
 		hooked, hookedArgs = hooked+" AND account_uuid = ?", append(slices.Clip(args), q.Account)
 	}
 	type origin struct{ session, seat string }
-	var spends []Spend
 	var origins []origin
 	sessions, seats := map[string]map[string]int{}, map[string]map[string]int{} // requests by account
 	sessionSeats := map[string]map[string]int{}                                 // requests by seat
@@ -79,16 +123,23 @@ func loadSpends(ctx context.Context, store *callmeter.Store, q spendQuery) ([]Sp
 		}
 		by[key][account]++
 	}
-	err := query(ctx, store, "request costs",
+	err = query(ctx, store, "request costs",
 		`SELECT request_id, ts, COALESCE(model, ''), cost_usd_micros, COALESCE(pending, 0), COALESCE(account_uuid, ''),
-			COALESCE(session_id, ''), COALESCE(seat_dir, '') FROM requests WHERE`+hooked, hookedArgs,
+			COALESCE(session_id, ''), COALESCE(seat_dir, ''), COALESCE(session_id IN (`+ompSessions+`), 0) FROM requests WHERE`+hooked, hookedArgs,
 		func(r rowSource) error {
 			var s Spend
 			var from origin
 			var micros sql.NullInt64
-			if err := r.Scan(&s.ID, &s.TS, &s.Model, &micros, &s.Pending, &s.Account, &from.session, &from.seat); err != nil {
+			var omp bool
+			if err := r.Scan(&s.ID, &s.TS, &s.Model, &micros, &s.Pending, &s.Account, &from.session, &from.seat, &omp); err != nil {
 				return err
 			}
+			family := s.familyOf(omp)
+			if family == "" {
+				other.add(micros.Int64)
+				return nil
+			}
+			s.ChatGPT = family == chatGPTFamily
 			s.Micros, s.Unpriced = micros.Int64, !micros.Valid && !s.Pending
 			spends, origins = append(spends, s), append(origins, from)
 			count(sessions, from.session, s.Account)
@@ -97,7 +148,7 @@ func loadSpends(ctx context.Context, store *callmeter.Store, q spendQuery) ([]Sp
 			return nil
 		})
 	if err != nil || q.Account != "" {
-		return spends, err
+		return spends, other, err
 	}
 	bySeat := map[string]map[string]int{} // accounts the readings name, for a seat no request names one for
 	err = query(ctx, store, "seat accounts",
@@ -113,14 +164,15 @@ func loadSpends(ctx context.Context, store *callmeter.Store, q spendQuery) ([]Sp
 			return nil
 		})
 	if err != nil {
-		return nil, err
+		return nil, other, err
 	}
 	for seat, accounts := range bySeat {
 		seats[seat] = accounts
 	}
-	// A row with no account (stored before the column, or a side call) takes
-	// its session's, else its seat's, when nearly all that one's named requests
-	// are one account's: a seat is signed in elsewhere for a day now and then.
+	// A row with no account, always Claude Code's (stored before the column, or
+	// a side call), takes its session's, else its seat's, when nearly all that
+	// one's named requests are one account's: a seat is signed in elsewhere for
+	// a day now and then.
 	for i := range spends {
 		if spends[i].Account != "" {
 			continue
@@ -136,26 +188,39 @@ func loadSpends(ctx context.Context, store *callmeter.Store, q spendQuery) ([]Sp
 	}
 	err = query(ctx, store, "unhooked request costs",
 		`SELECT request_id, ts, COALESCE(model, ''), input_tokens, output_tokens, COALESCE(cache_read_tokens, 0),
-			COALESCE(cache_creation_tokens, 0), cache_creation_5m_tokens, cache_creation_1h_tokens, COALESCE(account_uuid, '')
+			COALESCE(cache_creation_tokens, 0), cache_creation_5m_tokens, cache_creation_1h_tokens, COALESCE(account_uuid, ''),
+			COALESCE(engine = 'omp', 0), cost_usd_micros
 		FROM unhooked_requests u WHERE NOT EXISTS (SELECT 1 FROM requests r WHERE r.request_id = u.request_id) AND`+where, args,
 		func(r rowSource) error {
 			s := Spend{Unhooked: true}
-			var input, output *int64
+			var input, output, cost *int64
 			var read, create int64
 			var write5m, write1h *int64
-			if err := r.Scan(&s.ID, &s.TS, &s.Model, &input, &output, &read, &create, &write5m, &write1h, &s.Account); err != nil {
+			var omp bool
+			if err := r.Scan(&s.ID, &s.TS, &s.Model, &input, &output, &read, &create, &write5m, &write1h, &s.Account, &omp, &cost); err != nil {
 				return err
 			}
-			priced := false
-			if input != nil && output != nil {
+			priced := cost != nil
+			switch {
+			case priced:
+				s.Micros = *cost
+			case input != nil && output != nil:
 				s.Micros, priced = callmeter.PriceMicros(s.Model, *input, *output, read, create, write5m, write1h)
 			}
-			s.Unpriced = !priced
+			family := s.familyOf(omp)
+			if family == "" {
+				other.add(s.Micros)
+				return nil
+			}
+			s.ChatGPT, s.Unpriced = family == chatGPTFamily, !priced
 			spends = append(spends, s)
 			return nil
 		})
-	return spends, err
+	return spends, other, err
 }
+
+// ompSessions is the SQL of the chats omp ran.
+const ompSessions = "SELECT session_id FROM sessions WHERE engine = 'omp'"
 
 // usualOf is the name that holds usualShare of the counts, "" with none.
 func usualOf(counts map[string]int) string {
@@ -422,6 +487,8 @@ type Usage struct {
 	Spends   []Spend
 	Readings []MeterReading
 	Gaps     []Gap
+	// OMP: the machine's callmeter counts omp's chats too; an older one does not.
+	OMP bool
 }
 
 // weeklyMeter is the meter over every model's week. A model's own weekly meter
@@ -433,15 +500,23 @@ func LoadUsage(ctx context.Context, store *callmeter.Store, host string, since t
 	if !store.SchemaComplete() {
 		return nil, fmt.Errorf("callmeter report: the store's schema is incomplete: %w", store.SchemaError())
 	}
-	usage := &Usage{Host: hostLabel(host), From: since.UnixMilli(), Written: clock.Real.Now().UnixMilli()}
+	usage := &Usage{Host: hostLabel(host), From: since.UnixMilli(), Written: clock.Real.Now().UnixMilli(), OMP: true}
+	// omp's chats are read from their files however old, so they never tell
+	// since when Claude Code's are recorded; alone, they do say how far back.
 	var first sql.NullInt64
-	if err := store.DB().QueryRowContext(ctx, "SELECT MIN(ts) FROM requests").Scan(&first); err != nil {
+	if err := store.DB().QueryRowContext(ctx, `SELECT COALESCE(
+		(SELECT MIN(ts) FROM requests WHERE session_id IS NULL OR session_id NOT IN (`+ompSessions+`)), MIN(ts)) FROM requests`).Scan(&first); err != nil {
 		return nil, fmt.Errorf("callmeter report: read the first request's time: %w", err)
 	}
 	usage.Since = first.Int64
 	var err error
-	if usage.Spends, err = loadSpends(ctx, store, spendQuery{From: since.UnixMilli()}); err != nil {
+	var other outside
+	if usage.Spends, other, err = loadSpends(ctx, store, spendQuery{From: since.UnixMilli()}); err != nil {
 		return nil, err
+	}
+	if other.requests > 0 {
+		usage.Gaps = append(usage.Gaps, Gap{Text: fmt.Sprintf("%d requests worth %s went through another provider or an API key (Bedrock, Vertex, …), or omp named no account for them: "+
+			"they spend no weekly limit told here and are left out; the `cost` topic has them", other.requests, dollars(float64(other.micros)/1e6))})
 	}
 	notes, err := recordingNotes(ctx, store, Filter{Since: since})
 	if err != nil {
@@ -454,11 +529,24 @@ func LoadUsage(ctx context.Context, store *callmeter.Store, host string, since t
 	for i := range usage.Readings {
 		m := &usage.Readings[i]
 		if m.Seat != "" {
-			m.Seat = filepath.Base(m.Seat)
+			m.Seat = seatName(m.Seat)
 		}
 		m.Host = hostLabel(m.Host)
 	}
 	return usage, err
+}
+
+// seatName is a seat's directory name; an omp home, always named agent, is
+// `omp`, or `omp {profile}`.
+func seatName(dir string) string {
+	base, parent := filepath.Base(dir), filepath.Dir(dir)
+	if base != "agent" {
+		return base
+	}
+	if filepath.Base(filepath.Dir(parent)) == "profiles" {
+		return "omp " + filepath.Base(parent)
+	}
+	return "omp"
 }
 
 // hostLabel is a host name's first label: the rest changes with the network.
@@ -478,6 +566,7 @@ type exportLine struct {
 	Since   int64         `json:"since,omitempty"`
 	From    int64         `json:"from,omitempty"`
 	Written int64         `json:"written,omitempty"`
+	OMP     bool          `json:"omp,omitempty"`
 	Spend   *Spend        `json:"spend,omitempty"`
 	Reading *MeterReading `json:"reading,omitempty"`
 	Gap     *Gap          `json:"gap,omitempty"`
@@ -493,7 +582,7 @@ func (u *Usage) Export(w io.Writer) error {
 		rows++
 		return encoder.Encode(line)
 	}
-	err := encoder.Encode(exportLine{Format: exportFormat, Host: u.Host, Since: u.Since, From: u.From, Written: u.Written})
+	err := encoder.Encode(exportLine{Format: exportFormat, Host: u.Host, Since: u.Since, From: u.From, Written: u.Written, OMP: u.OMP})
 	for i := 0; i < len(u.Spends) && err == nil; i++ {
 		spend := u.Spends[i]
 		if !spend.Unpriced {
@@ -527,7 +616,7 @@ func ReadExport(r io.Reader) (*Usage, error) {
 	if head.Format != exportFormat {
 		return nil, fmt.Errorf("usage export format %d, this callmeter reads %d: bring both machines to one version", head.Format, exportFormat)
 	}
-	usage := &Usage{Host: head.Host, Since: head.Since, From: head.From, Written: head.Written}
+	usage := &Usage{Host: head.Host, Since: head.Since, From: head.From, Written: head.Written, OMP: head.OMP}
 	for rows := 0; ; rows++ {
 		var line exportLine
 		if err := decoder.Decode(&line); err != nil {

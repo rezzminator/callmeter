@@ -232,18 +232,22 @@ func toStoreParts(parts []cmdparse.Part) []callmeter.CommandPart {
 	}
 	out := make([]callmeter.CommandPart, len(parts))
 	for i := range parts {
-		part := &parts[i]
-		files := make([]string, len(part.Files))
-		for j, ref := range part.Files {
-			files[j] = EncodeFileRef(ref)
-		}
-		out[i] = callmeter.CommandPart{
-			Seq: part.Seq, Lang: part.Lang, Program: part.Program,
-			Args: part.Args, Files: files, ParseStatus: part.Status,
-			Conditional: part.Conditional, Parser: cmdparse.Version,
-		}
+		out[i] = StorePart(parts[i])
 	}
 	return out
+}
+
+// StorePart is the row of one parsed part.
+func StorePart(part cmdparse.Part) callmeter.CommandPart {
+	files := make([]string, len(part.Files))
+	for i, ref := range part.Files {
+		files[i] = EncodeFileRef(ref)
+	}
+	return callmeter.CommandPart{
+		Seq: part.Seq, Lang: part.Lang, Program: part.Program,
+		Args: part.Args, Files: files, ParseStatus: part.Status,
+		Conditional: part.Conditional, Parser: cmdparse.Version,
+	}
 }
 
 // storedExists is each Existence's stored character: 0 missing, 1 present,
@@ -285,6 +289,12 @@ type storedPart struct {
 	conditional bool
 }
 
+// runsCommand reports whether a part is a command line's; the code of an Eval
+// cell, which loadParts leaves without a program, is none.
+func runsCommand(parts []storedPart) bool {
+	return slices.ContainsFunc(parts, func(p storedPart) bool { return p.program != "" })
+}
+
 // loadParts reads the parts of every call the filter keeps, in call then seq
 // order, keyed by call id. A stored value that does not decode costs only
 // itself: args that do not decode leave the part's args unknown (its shape is
@@ -296,7 +306,10 @@ func loadParts(ctx context.Context, store *callmeter.Store, f Filter) (map[strin
 	out := map[string][]storedPart{}
 	var badArgs, badFiles, badRefs int64
 	err := query(ctx, store, "command parts",
-		`SELECT p.tool_use_id, COALESCE(p.program, ''), COALESCE(p.args, '[]'), COALESCE(p.files, '[]'), p.conditional
+		// The first part of an Eval cell in Python is its code: the files it
+		// touches, and no program the model called.
+		`SELECT p.tool_use_id, CASE WHEN c.tool = 'Eval' AND p.seq = 0 AND p.lang = 'python' AND COALESCE(p.args, '[]') IN ('[]', 'null')
+			THEN '' ELSE COALESCE(p.program, '') END, COALESCE(p.args, '[]'), COALESCE(p.files, '[]'), p.conditional
 		FROM calls c CROSS JOIN command_parts p ON c.tool_use_id = p.tool_use_id
 		WHERE `+where+` ORDER BY p.tool_use_id, p.seq`, args,
 		func(r rowSource) error {

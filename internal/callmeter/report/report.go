@@ -43,6 +43,9 @@ type Filter struct {
 	// the coverage topic scans its projects/ beside every seat the store
 	// recorded. Empty when it could not be resolved.
 	OwnSeat string
+	// OmpHomes are the omp homes of this machine whose sessions/ the coverage
+	// topic scans beside those the store recorded.
+	OmpHomes []string
 	// CostView is the cost topic's view: "chat" (the default), "agent" or "call".
 	CostView string
 	// Op narrows the recording topic to one operation.

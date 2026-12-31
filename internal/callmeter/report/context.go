@@ -36,12 +36,13 @@ type requestGrowth struct {
 	delta int64
 }
 
-// growthCallLabel names one call the way a context row reads it: a Bash
-// call by its command shape, a file call by the file's base name.
+// growthCallLabel names one call the way a context row reads it: a Bash call,
+// and an Eval one that ran a command, by its command shape, a file call by the
+// file's base name.
 func growthCallLabel(tool, filePath string, parts []storedPart) string {
 	switch {
-	case tool == bashTool:
-		return bashTool + " " + callShape(parts)
+	case tool == bashTool, tool == evalTool && runsCommand(parts):
+		return tool + " " + callShape(parts)
 	case filePath != "":
 		return tool + " " + filepath.Base(filePath)
 	default:

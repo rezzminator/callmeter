@@ -340,3 +340,37 @@ func TestTranscriptNamesStoredPathThatCannotBeReadIsAnError(t *testing.T) {
 		t.Errorf("nameOf with a searchable copy = %q, %v; want its title and no error", name, err)
 	}
 }
+
+// TestTranscriptNamesOmpChat: an omp chat is named by its file's first line,
+// however often it was renamed since, and by its last title_change where that
+// line holds none; its file is found under the home when no path is stored.
+func TestTranscriptNamesOmpChat(t *testing.T) {
+	const header = `{"type":"session","version":3,"id":"o1","timestamp":"2026-09-01T10:00:00.000Z","title":"at first"}`
+	const renamed = `{"type":"title_change","id":"a","title":"given once","source":"user"}`
+	for name, test := range map[string]struct{ first, want string }{
+		"the first line":  {`{"type":"title","v":1,"title":"now\nthis","source":"user","pad":""}`, "now this"},
+		"no current name": {`{"type":"title","v":1,"title":"","pad":""}`, "given once"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newNamesLab(t)
+			home := filepath.Join(t.TempDir(), ".omp", "agent")
+			path := filepath.Join(home, "sessions", "-w", "2026-09-01T10-00-00-000Z_o1.jsonl")
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(strings.Join([]string{test.first, header, renamed}, "\n")+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fixture.db.Exec("INSERT INTO requests (request_id, session_id, seat_dir) VALUES ('r', 'o1', ?)", home); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := fixture.names.nameOf("o1"); err != nil || got != test.want {
+				t.Errorf("found under the home = %q, %v; want %q", got, err, test.want)
+			}
+			storeSession(t, fixture, "o1", path)
+			if got, err := fixture.names.nameOf("o1"); err != nil || got != test.want {
+				t.Errorf("by its stored path = %q, %v; want %q", got, err, test.want)
+			}
+		})
+	}
+}

@@ -50,6 +50,7 @@ type message struct {
 	endTS                                 int64 // the line that set a turn-ending stop_reason (set, not tool_use); 0: none
 	usage                                 tokens
 	write5m, write1h                      *int64 // the cache write split by lifetime, when the line carries one
+	micros                                *int64 // omp's own price of the request, USD micros
 	toolIDs                               map[string]bool
 }
 

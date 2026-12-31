@@ -22,6 +22,7 @@ func (e *NotLooked) Error() string { return "could not look: " + e.Why }
 type Looked struct {
 	Since        int64  `json:"since_ms"` // 0 is all time
 	HookRuns     int64  `json:"hook_runs"`
+	OmpRuns      int64  `json:"omp_runs,omitempty"`         // how often omp chats were read
 	CountedSince int64  `json:"counted_since_ms,omitempty"` // runs are counted from here, when inside the window
 	LastEvent    int64  `json:"last_event_ms"`
 	Lost         int64  `json:"lost"`
@@ -64,9 +65,11 @@ func Look(ctx context.Context, store *callmeter.Store, f Filter, now time.Time) 
 	}
 	// Counted by the hour: the hour the window opens in counts whole.
 	var runs, last sql.NullInt64
+	var ompRuns int64
 	if err := store.DB().QueryRowContext(ctx, `SELECT
 			(SELECT SUM(n) FROM run_counts WHERE op LIKE 'hook.%' AND last_ts >= ?1),
-			COALESCE((SELECT MAX(last_ts) FROM sessions), (SELECT MAX(last_ts) FROM run_counts WHERE op LIKE 'hook.%'))`, since).Scan(&runs, &last); err != nil {
+			COALESCE((SELECT SUM(n) FROM run_counts WHERE op = 'omp' AND last_ts >= ?1), 0),
+			COALESCE((SELECT MAX(last_ts) FROM sessions), (SELECT MAX(last_ts) FROM run_counts WHERE op LIKE 'hook.%'))`, since).Scan(&runs, &ompRuns, &last); err != nil {
 		return nil, fmt.Errorf(step, err)
 	}
 	switch {
@@ -89,14 +92,18 @@ func Look(ctx context.Context, store *callmeter.Store, f Filter, now time.Time) 
 		WHERE r.session_id IS NOT NULL AND `+reqWhere+` GROUP BY r.session_id HAVING MIN(COALESCE(r.pending, 0)) = 1)`, reqArgs...).Scan(&chats); err != nil {
 		return nil, fmt.Errorf(step, err)
 	}
-	l := &Looked{Since: since, HookRuns: runs.Int64, LastEvent: last.Int64, Lost: losses.Lost, Chats: chats,
+	l := &Looked{Since: since, HookRuns: runs.Int64, OmpRuns: ompRuns, LastEvent: last.Int64, Lost: losses.Lost, Chats: chats,
 		Compared: compared(store.Home(), now)}
 	l.CountedSince = losses.CountedSince
 	if len(losses.causes) > 0 {
 		l.LostCause = losses.causes[0]
 	}
+	omp := ""
+	if ompRuns > 0 {
+		omp = fmt.Sprintf(", omp chats read %d times", ompRuns)
+	}
 	l.line = strings.Join([]string{
-		fmt.Sprintf("looked at: %s, %d hook runs%s, last event %s ago", span, runs.Int64, losses.CountedNote(), age(now, last.Int64)),
+		fmt.Sprintf("looked at: %s, %d hook runs%s%s, last event %s ago", span, runs.Int64, losses.CountedNote(), omp, age(now, last.Int64)),
 		loss, fmt.Sprintf("%d chats without cost", chats), l.Compared}, "; ")
 	return l, nil
 }

@@ -30,12 +30,13 @@ var CostViews = []string{"chat", "agent", "call"}
 // cost per model. A figure the store does not hold is "-", never zero.
 //
 // agent: per chat and agent, its requests, price and the parts of it priced by
-// the ledger, priced from the table and from side calls.
+// the ledger, by omp, priced from the table and from side calls.
 //
 // call: the dearest requests, each with its price and where the price came from.
 //
 // A request's price is cost_usd_micros: cost_source 'ledger' is Claude Code's
-// own price of the call from the cost ledger, 'table' callmeter's embedded price
+// own price of the call from the cost ledger, 'omp' omp's own from its session
+// file, 'table' callmeter's embedded price
 // list at the row's tokens, and NULL a model the list does not name. A GPT
 // request's table price is a list-equivalent, not a bill: that route runs on a
 // ChatGPT subscription, and every view notes the GPT part of its sum.
@@ -130,7 +131,7 @@ func costChats(ctx context.Context, store *callmeter.Store, f Filter, n *names) 
 	var err error
 	if !store.SchemaComplete() {
 		t.Notes, err = gainedNotes(ctx, store, f, n, "session_costs table")
-		t.Notes = append(t.Notes, "side calls are not counted: this store has not gained the cost columns yet; the next hook or report adds them")
+		t.Notes = append(t.Notes, "Claude Code's side calls are not counted: this store has not gained the cost columns yet; the next hook or report adds them")
 		return t, err
 	}
 	chats := map[string]*chatCost{}
@@ -177,7 +178,7 @@ func costChats(ctx context.Context, store *callmeter.Store, f Filter, n *names) 
 	}
 	var less, unknown int
 	for id, c := range chats {
-		if marks[id].startSource != "fork" || c.cc == nil {
+		if marks[id].startSource != "fork" || marks[id].omp || c.cc == nil {
 			continue
 		}
 		parent, known, err := forkParentCost(ctx, store, marks, id)
@@ -296,9 +297,9 @@ func costChats(ctx context.Context, store *callmeter.Store, f Filter, n *names) 
 	}
 	if len(t.Rows) > 0 {
 		t.Notes = append(t.Notes,
-			"REQUESTS USD sums each request's cost: 'ledger' is Claude Code's own price from the cost ledger, 'table' is callmeter's embedded price list at the row's tokens",
-			"DIFF USD is Claude Code's total minus REQUESTS USD: spend Claude Code accounts for that no priced request row does",
-			"SIDE USD is the part of REQUESTS USD from calls no transcript records (the cost ledger's side calls)",
+			"REQUESTS USD sums each request's cost: 'ledger' is Claude Code's own price from the cost ledger, 'omp' is omp's own, 'table' is callmeter's embedded price list at the row's tokens",
+			"DIFF USD is Claude Code's total minus REQUESTS USD: spend Claude Code accounts for that no priced request row does; an omp chat's total is omp's own prices up to its last turn's end",
+			"SIDE USD is the part of REQUESTS USD from calls beside the conversation: the cost ledger's side calls, which no transcript records, and omp's titles, captions, predictions and the like",
 			"PRE-LEDGER USD is Claude Code's total minus the cost ledger's calls up to the exit that total was written at: spend the ledger never saw (before it began, in a launch without it, or calls it never received), that no agent owns; '-' when the chat has no ledger-priced call or no known exit")
 	}
 	gaps, err := costGaps(ctx, store, reqWhere, reqArgs)
@@ -373,20 +374,20 @@ func plural(n int64, one, many string) string {
 	return fmt.Sprintf(many, n)
 }
 
-// ledgerNotes names the cost ledger's state: whether side calls are counted at
-// all, and every gap its ingest found.
+// ledgerNotes names the cost ledger's state: whether Claude Code's side calls
+// are counted at all, and every gap its ingest found.
 func ledgerNotes(l *callmeter.LedgerSummary) []string {
 	switch {
 	case l != nil && l.Err != "":
-		return []string{"side calls are not counted: the cost ledger could not be read: " + l.Err}
+		return []string{"Claude Code's side calls are not counted: the cost ledger could not be read: " + l.Err}
 	case l == nil:
-		return []string{"side calls are not counted: no cost ledger was read"}
+		return []string{"Claude Code's side calls are not counted: no cost ledger was read"}
 	case !l.Present && l.Dir == "":
-		return []string{"side calls are not counted: no cost ledger is set; " + paths.EnvCostLedgerDir + " names its directory"}
+		return []string{"Claude Code's side calls are not counted: no cost ledger is set; " + paths.EnvCostLedgerDir + " names its directory"}
 	case !l.Present:
-		return []string{"side calls are not counted: no cost ledger at " + l.Dir}
+		return []string{"Claude Code's side calls are not counted: no cost ledger at " + l.Dir}
 	case l.SchemaIncomplete:
-		return []string{"side calls are not counted: this store has not gained the cost columns yet; the next hook or report adds them"}
+		return []string{"Claude Code's side calls are not counted: this store has not gained the cost columns yet; the next hook or report adds them"}
 	}
 	notes := []string{fmt.Sprintf("cost ledger %s: %d calls in the window, %d held by a transcript, %d side calls", l.Dir, l.Rows, l.Held, l.Side)}
 	if l.Faults > 0 {
@@ -421,7 +422,7 @@ func costAgents(ctx context.Context, store *callmeter.Store, f Filter, n *names)
 	t := &Table{
 		Empty:  "callmeter: no requests in window",
 		Title:  f.title("cost · agent view", n),
-		Header: []string{"CHAT", "AGENT", "TYPE", "REQUESTS", "USD", "LEDGER USD", "TABLE USD", "SIDE USD"},
+		Header: []string{"CHAT", "AGENT", "TYPE", "REQUESTS", "USD", "LEDGER USD", "OMP USD", "TABLE USD", "SIDE USD"},
 	}
 	if !store.SchemaComplete() {
 		notes, err := gainedNotes(ctx, store, f, n, "cost columns")
@@ -433,6 +434,7 @@ func costAgents(ctx context.Context, store *callmeter.Store, f Filter, n *names)
 	err := query(ctx, store, "agent costs",
 		`SELECT r.session_id, COALESCE(r.agent_id, ''), COALESCE(NULLIF(a.agent_type, ''), '-'), COUNT(*), SUM(r.cost_usd_micros),
 			COALESCE(SUM(CASE WHEN r.cost_source = 'ledger' THEN r.cost_usd_micros END), 0),
+			COALESCE(SUM(CASE WHEN r.cost_source = '`+callmeter.CostSourceOmp+`' THEN r.cost_usd_micros END), 0),
 			COALESCE(SUM(CASE WHEN r.cost_source = 'table' THEN r.cost_usd_micros END), 0),
 			COALESCE(SUM(CASE WHEN r.source = 'ledger' THEN r.cost_usd_micros END), 0)
 		FROM requests r LEFT JOIN agents a ON a.agent_id = r.agent_id
@@ -443,8 +445,8 @@ func costAgents(ctx context.Context, store *callmeter.Store, f Filter, n *names)
 			var session, agent, agentType string
 			var count int64
 			var total sql.NullInt64
-			var ledger, table, side int64
-			if err := r.Scan(&session, &agent, &agentType, &count, &total, &ledger, &table, &side); err != nil {
+			var ledger, omp, table, side int64
+			if err := r.Scan(&session, &agent, &agentType, &count, &total, &ledger, &omp, &table, &side); err != nil {
 				return err
 			}
 			switch agent {
@@ -455,7 +457,8 @@ func costAgents(ctx context.Context, store *callmeter.Store, f Filter, n *names)
 			}
 			sessions = append(sessions, &session)
 			t.Rows = append(t.Rows, []string{"", agent, agentType, itoa(count), usd(total, 2),
-				usd(sql.NullInt64{Int64: ledger, Valid: true}, 2), usd(sql.NullInt64{Int64: table, Valid: true}, 2),
+				usd(sql.NullInt64{Int64: ledger, Valid: true}, 2), usd(sql.NullInt64{Int64: omp, Valid: true}, 2),
+				usd(sql.NullInt64{Int64: table, Valid: true}, 2),
 				usd(sql.NullInt64{Int64: side, Valid: true}, 2)})
 			return nil
 		})
@@ -471,7 +474,7 @@ func costAgents(ctx context.Context, store *callmeter.Store, f Filter, n *names)
 		return nil, err
 	}
 	t.Notes = append(t.Notes,
-		"USD sums each request's cost: LEDGER USD the part Claude Code priced itself (cost ledger), TABLE USD the part priced from callmeter's embedded price list, SIDE USD the part from calls no transcript records",
+		"USD sums each request's cost: LEDGER USD the part Claude Code priced itself (cost ledger), OMP USD the part omp priced itself, TABLE USD the part priced from callmeter's embedded price list, SIDE USD the part from calls beside the conversation",
 		"an agent's USD includes its own side calls (web searches, summaries, suggestions), not its sub-agents' requests",
 		"the spend before the ledger belongs to no agent: the chat view's PRE-LEDGER USD names it")
 	t.Notes = append(t.Notes, gaps...)
@@ -531,7 +534,7 @@ func costCalls(ctx context.Context, store *callmeter.Store, f Filter, n *names) 
 	if err != nil {
 		return nil, err
 	}
-	t.Notes = append(t.Notes, "USD is the request's cost; PRICE FROM is 'ledger' (Claude Code's own price from the cost ledger), 'table' (callmeter's embedded price list at the row's tokens; for a GPT model a list-equivalent, not a bill) or - (a model the list does not name); SIDE CALL marks calls no transcript records")
+	t.Notes = append(t.Notes, "USD is the request's cost; PRICE FROM is 'ledger' (Claude Code's own price from the cost ledger), 'omp' (omp's own), 'table' (callmeter's embedded price list at the row's tokens; for a GPT model a list-equivalent, not a bill) or - (a model the list does not name); SIDE CALL marks calls beside the conversation")
 	t.Notes = append(t.Notes, gaps...)
 	t.Notes = append(t.Notes, ledgerNotes(f.Ledger)...)
 	return t, nil
@@ -602,6 +605,7 @@ func lessModelCosts(fork, parent *string) *string {
 // attended and what its session_costs row holds.
 type chatMark struct {
 	startSource    string
+	omp            bool // its total never holds a parent's
 	attended       *int64
 	first, started int64
 	written        int64
@@ -613,20 +617,20 @@ type chatMark struct {
 // chatMarks reads the mark of every chat with a total, outside the window too:
 // a fork's parent may have started before it.
 func chatMarks(ctx context.Context, store *callmeter.Store) (map[string]chatMark, error) {
-	attended := "NULL"
+	attended, omp := "NULL", "0"
 	if store.SchemaComplete() {
-		attended = "s.attended"
+		attended, omp = "s.attended", "s.engine IS 'omp'"
 	}
 	marks := map[string]chatMark{}
 	err := query(ctx, store, "chat marks",
-		`SELECT c.session_id, COALESCE(s.start_source, ''), `+attended+`, COALESCE(s.first_ts, 0), COALESCE(c.started, 0),
+		`SELECT c.session_id, COALESCE(s.start_source, ''), `+omp+`, `+attended+`, COALESCE(s.first_ts, 0), COALESCE(c.started, 0),
 			COALESCE(c.ts, 0), c.cost_usd, c.model_costs
 		FROM session_costs c LEFT JOIN sessions s ON s.session_id = c.session_id`, nil,
 		func(r rowSource) error {
 			var id string
 			var m chatMark
 			var cost *float64
-			if err := r.Scan(&id, &m.startSource, &m.attended, &m.first, &m.started, &m.written, &cost, &m.models); err != nil {
+			if err := r.Scan(&id, &m.startSource, &m.omp, &m.attended, &m.first, &m.started, &m.written, &cost, &m.models); err != nil {
 				return err
 			}
 			if cost != nil {

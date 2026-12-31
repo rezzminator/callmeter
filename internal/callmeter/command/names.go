@@ -26,6 +26,9 @@ const idLen = 8
 // entry; every other line is skipped without being decoded.
 var titleMarkers = [][]byte{
 	[]byte(`"type":"custom-title"`), []byte(`"type":"ai-title"`), []byte(`"type":"summary"`),
+	// omp's: its file's first line always holds the current name, the
+	// title_change entries after it the names given.
+	[]byte(`"type":"title"`), []byte(`"type":"title_change"`),
 }
 
 // titleEntry is the part of a transcript title line the lookup reads.
@@ -34,6 +37,7 @@ type titleEntry struct {
 	CustomTitle string `json:"customTitle"`
 	AITitle     string `json:"aiTitle"`
 	Summary     string `json:"summary"`
+	Title       string `json:"title"` // omp's
 }
 
 // titles are the last title of each kind a transcript holds.
@@ -41,9 +45,10 @@ type titles struct{ custom, ai, summary string }
 
 // transcriptNames resolves a session id to its chat name from the session's
 // transcript, read-only: the sessions.transcript_path the store recorded for
-// it first, then {seat}/projects/*/{session_id}.jsonl over every seat the store
+// it first, then {seat}/projects/*/{session_id}.jsonl, or in an omp home
+// {seat}/sessions/*/*_{session_id}.jsonl, over every seat the store
 // recorded for the session and the seat the report itself runs under. The
-// answer is the last customTitle, else the last aiTitle, else the
+// answer is the last customTitle (in an omp file its title), else the last aiTitle, else the
 // last summary, else the session id's first characters. A transcript that is
 // absent names nothing. A source that cannot be read (the store's seats, a
 // transcript that exists but cannot be read) is passed over for the next one;
@@ -213,11 +218,14 @@ func (names *transcriptNames) withOwnSeat(seats []string) ([]string, error) {
 }
 
 // titlesOf reads the titles of session's transcript under seat: the first
-// {seat}/projects/{project}/{session}.jsonl in project-name order that reads.
-// A seat with no projects directory or no such transcript holds none; a copy
-// that cannot be read is passed over for the next project, and its error is
-// returned when no later copy reads.
+// {seat}/projects/{project}/{session}.jsonl in project-name order that reads,
+// else the omp file of that session. A seat with no projects directory or no
+// such transcript holds none; a copy that cannot be read is passed over for the
+// next project, and its error is returned when no later copy reads.
 func titlesOf(seat, session string) (titles, error) {
+	if found, err := filepath.Glob(filepath.Join(seat, "sessions", "*", "*_"+session+".jsonl")); err == nil && len(found) > 0 {
+		return readTitles(found[0])
+	}
 	projects := filepath.Join(seat, "projects")
 	entries, err := os.ReadDir(projects)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -309,6 +317,14 @@ func (found *titles) add(entry titleEntry) {
 	case "summary":
 		if title := cleanTitle(entry.Summary); title != "" {
 			found.summary = title
+		}
+	case "title":
+		if title := cleanTitle(entry.Title); title != "" {
+			found.custom = title
+		}
+	case "title_change":
+		if title := cleanTitle(entry.Title); title != "" {
+			found.ai = title // told only where the first line has no name
 		}
 	}
 }

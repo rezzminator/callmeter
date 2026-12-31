@@ -91,6 +91,13 @@ func reconcile(ctx context.Context, cfg config) (*report, error) {
 	if err != nil {
 		return nil, err
 	}
+	ompRep := &report{}
+	if err := compareOmp(ctx, ompRep, st, cfg); err != nil {
+		return nil, err
+	}
+	allow.apply(ompRep.mismatches)
+	rep.mismatches = append(rep.mismatches, ompRep.mismatches...)
+	rep.sessionsCompared += ompRep.sessionsCompared
 	// What the run could not read outside any one pass: snapshot rows and
 	// projects dirs.
 	unread := append(slices.Clone(st.unread), unreadDirs...)

@@ -81,6 +81,12 @@ const (
 	maxCommandBytes = 65536
 	maxShellDepth   = 8
 	maxGlobLookups  = 4096
+	// maxExpandedBytes bounds the text the variables of one command expand to,
+	// every copy counted.
+	maxExpandedBytes = 16 << 20
+	// parseCost is how many expanded bytes one byte of a -c string counts for:
+	// it is parsed, not only copied.
+	parseCost = 64
 )
 
 // maxGlobEntries and maxGlobTime are variables only so a test can shrink
@@ -159,12 +165,15 @@ type Part struct {
 	// recorded. ScriptWrites is true when the script the part ran opens a file
 	// for writing: a Python snippet that calls open() with a literal write mode
 	// or write_text/write_bytes, a node snippet that calls a write API of fs.
-	// All five are read by callclass and none is stored in command_parts.
+	// All five are read by callclass and none is stored in command_parts. Shell
+	// holds the shell command lines a Python snippet runs (pyscan.py), in the
+	// order written, not stored either.
 	Redirects      []string
 	StdoutRedirect bool
 	StdinText      bool
 	ArgsKnown      []bool
 	ScriptWrites   bool
+	Shell          []string
 }
 
 // ParseBatch parses every call and returns its parts keyed by Call.ID. The
@@ -238,7 +247,7 @@ func ParseBatch(ctx context.Context, calls []Call, py PythonRunner) (map[string]
 			// The snippet's strings resolve in the directory its part ran in.
 			p.dir = pp.dir
 			part.Files = mergeFiles(append(part.Files, p.pyFiles(res)...))
-			part.ScriptWrites = pyWrites(res)
+			part.ScriptWrites, part.Shell = pyWrites(res), res.Shell
 			p.flushNotes(part)
 		}
 		out[call.ID] = p.parts
@@ -283,6 +292,7 @@ type callParser struct {
 	// glob reads and file stats together, maxGlobTime past their first IO
 	// (zero before it), paused while the call is not being parsed.
 	shellDepth   int
+	expanded     int // bytes of variables expanded so far, up to maxExpandedBytes
 	globLookups  int
 	globEntries  int
 	globDeadline time.Time
@@ -296,7 +306,13 @@ type pyPart struct {
 }
 
 func parseCall(call Call) *callParser {
-	p := &callParser{
+	p := newCallParser(call)
+	p.parse()
+	return p
+}
+
+func newCallParser(call Call) *callParser {
+	return &callParser{
 		call:      call,
 		vars:      map[string][]string{},
 		unmatched: map[string][]bool{},
@@ -305,17 +321,19 @@ func parseCall(call Call) *callParser {
 		dir:       call.Cwd,
 		printer:   syntax.NewPrinter(),
 	}
-	if len(call.Command) > maxCommandBytes {
+}
+
+func (p *callParser) parse() {
+	if len(p.call.Command) > maxCommandBytes {
 		p.parts = []Part{{Seq: 0, Lang: LangSh, Status: StatusUnparsed, Error: fmt.Sprintf("command over %d bytes", maxCommandBytes)}}
-		return p
+		return
 	}
-	file, err := parseShell(call.Command, true)
+	file, err := parseShell(p.call.Command, true)
 	if err != nil {
 		p.parts = []Part{{Seq: 0, Lang: LangSh, Status: StatusError, Error: err.Error()}}
-		return p
+		return
 	}
 	syntax.Walk(file, p.visit)
-	return p
 }
 
 // parseShell parses src as bash and, only when that fails and zsh may have run

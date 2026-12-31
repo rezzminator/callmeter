@@ -199,18 +199,21 @@ func (b *Backfiller) RunStops(ctx context.Context) (BackfillCount, error) {
 }
 
 // Accounts fills account_uuid only where every request of the config folder
-// (seat_dir) that names an account names the same one.
+// (seat_dir) that names an account names the same one. omp's are left alone: its
+// home holds logins and API keys side by side, and its reader says which paid
+// (internal/omp).
 func (b *Backfiller) Accounts(ctx context.Context) (BackfillCount, error) {
 	count := BackfillCount{Kind: BackfillAccount}
+	const claudes = "NOT EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = requests.session_id AND s.engine = '" + EngineOmp + "')"
 	const one = `SELECT seat_dir, MIN(account_uuid) AS account FROM requests
-		WHERE account_uuid IS NOT NULL AND seat_dir IS NOT NULL GROUP BY seat_dir HAVING COUNT(DISTINCT account_uuid) = 1`
+		WHERE account_uuid IS NOT NULL AND seat_dir IS NOT NULL AND ` + claudes + ` GROUP BY seat_dir HAVING COUNT(DISTINCT account_uuid) = 1`
 	rows, err := b.keys(ctx, "requests without an account",
-		"SELECT r.request_id, one.account FROM requests r JOIN ("+one+") one ON one.seat_dir = r.seat_dir WHERE r.account_uuid IS NULL")
+		"SELECT request_id, one.account FROM requests JOIN ("+one+") one ON one.seat_dir = requests.seat_dir WHERE account_uuid IS NULL AND "+claudes)
 	if err != nil {
 		return count, err
 	}
 	var without int64
-	if err := b.Store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE account_uuid IS NULL").Scan(&without); err != nil {
+	if err := b.Store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE account_uuid IS NULL AND "+claudes).Scan(&without); err != nil {
 		return count, fmt.Errorf("callmeter store %s: count requests without an account: %w", b.Store.path, err)
 	}
 	count.CouldNot = without - int64(len(rows))
@@ -229,6 +232,7 @@ func (b *Backfiller) Compactions(ctx context.Context) (BackfillCount, error) {
 				LAG(context_tokens) OVER w AS pre, LAG(ts) OVER w AS previous
 			FROM requests WHERE session_id IS NOT NULL AND source IS NOT 'ledger' AND pending IS NOT 1
 				AND context_tokens > 0 AND ts IS NOT NULL
+				AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = requests.session_id AND s.engine = '`+EngineOmp+`')
 			WINDOW w AS (PARTITION BY session_id, agent_id ORDER BY ts, request_id))
 		SELECT DISTINCT session_id, COALESCE(agent_id, '') FROM loops WHERE context_tokens * 2 <= pre
 			AND NOT EXISTS (SELECT 1 FROM compactions i WHERE i.entry_id = 'inferred:' || loops.request_id)

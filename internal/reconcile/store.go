@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -102,6 +104,71 @@ type storeData struct {
 	latest       int64
 	earliest     int64           // the earliest session's first row; 0: no session
 	seats        map[string]bool // every sessions.seat_dir the snapshot records
+	omp          []chat          // the chats omp ran, compared each on its own and in no map above
+}
+
+// partOmp takes the rows of omp's chats out of the maps: the comparisons over
+// them know Claude Code's hooks and transcripts alone. A fault stays: it is one
+// whoever ran the chat.
+func (d *storeData) partOmp(ctx context.Context, db *sql.DB) error {
+	mine := map[string]bool{}
+	err := queryEach(ctx, db, `SELECT session_id, COALESCE(transcript_path,''), COALESCE(first_ts,0) FROM sessions WHERE engine = 'omp' ORDER BY session_id`,
+		func(r *sql.Rows) error {
+			c := chat{omp: true}
+			if err := r.Scan(&c.id, &c.transcriptPath, &c.firstTS); err != nil {
+				return err
+			}
+			mine[c.id] = true
+			d.omp = append(d.omp, c)
+			return nil
+		})
+	if err != nil {
+		return err
+	}
+	maps.DeleteFunc(d.sessions, func(id string, _ *sSession) bool { return mine[id] })
+	maps.DeleteFunc(d.requests, func(_ string, r *sRequest) bool { return mine[r.session] })
+	maps.DeleteFunc(d.parts, func(id string, _ []sPart) bool { return d.calls[id] != nil && mine[d.calls[id].session] })
+	maps.DeleteFunc(d.calls, func(_ string, c *sCall) bool { return mine[c.session] })
+	maps.DeleteFunc(d.turns, func(id string, _ []sTurn) bool { return d.agents[id] != nil && mine[d.agents[id].session] })
+	maps.DeleteFunc(d.agents, func(_ string, a *sAgent) bool { return mine[a.session] })
+	maps.DeleteFunc(d.turnSessions, func(id string, _ bool) bool { return mine[id] })
+	d.events = slices.DeleteFunc(d.events, func(e sEvent) bool { return mine[e.session] })
+	d.earliest = 0
+	for _, s := range d.sessions {
+		if s.firstTS > 0 && (d.earliest == 0 || s.firstTS < d.earliest) {
+			d.earliest = s.firstTS
+		}
+	}
+	return nil
+}
+
+// compareOmp judges each omp chat of the window as `callmeter reconcile` does.
+func compareOmp(ctx context.Context, rep *report, st *storeData, cfg config) (err error) {
+	if len(st.omp) == 0 {
+		return nil
+	}
+	db, err := sqlitedb.OpenReadWrite(cfg.db, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("open snapshot: %w", err)
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	if _, err := db.ExecContext(ctx, "PRAGMA query_only=ON"); err != nil {
+		return fmt.Errorf("snapshot %s: set query_only: %w", cfg.db, err)
+	}
+	for _, c := range st.omp {
+		if c.firstTS < cfg.since || c.firstTS > cfg.until {
+			continue
+		}
+		verdict, why, err := compareChat(ctx, db, c, nil, nil)
+		if err != nil {
+			return fmt.Errorf("chat %s: %w", c.id, err)
+		}
+		rep.sessionsCompared++
+		if verdict != VerdictEqual {
+			rep.add("omp-chat-"+verdict, c.id, 0, strings.Join(why, "; "))
+		}
+	}
+	return nil
 }
 
 type sPart struct {
@@ -252,6 +319,9 @@ func loadStore(ctx context.Context, path string) (*storeData, error) {
 		if skipped > 0 {
 			d.unread = append(d.unread, unreadable("", fmt.Sprintf("snapshot %s: %d %s rows skipped, the first: %v", path, skipped, s.name, first)))
 		}
+	}
+	if err := d.partOmp(ctx, db); err != nil {
+		return nil, fmt.Errorf("snapshot %s: read the omp chats: %w", path, err)
 	}
 	return d, nil
 }

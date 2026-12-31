@@ -83,20 +83,26 @@ var priceTable = []priceRow{
 	openAIRow("gpt-6-luna", 0.1, 0.5, 0.01, 0.2, 0.75, 0.02),
 	openAIRow("gpt-6-sol", 2, 10, 0.2, 4, 15, 0.4),
 	openAIRow("gpt-6.1-sol", 2, 10, 0.1, 4, 15, 0.2),
+	// As omp 19.9 prices them, at every context length.
+	{"gpt-6.1-terra", rates{1, 5, 0.05, 1, 1}, nil},
+	{"gpt-6.2-sol", rates{2, 10, 0.1, 2, 2}, nil},
+	{"gpt-6.3-astra", rates{8, 40, 0.4, 8, 8}, nil},
 }
 
 var (
 	snapshotDate = regexp.MustCompile(`-(?:\d{8}|\d{4}-\d{2}-\d{2})$`)
 	contextTag   = regexp.MustCompile(`\[[^\]]*\]$`)
+	// bedrockName opens a model's id on Amazon Bedrock: `us.anthropic.`, `openai.`.
+	bedrockName = regexp.MustCompile(`^(?:[a-z]+\.)?(?:anthropic|openai)\.`)
 )
 
-// priceRowOf is the row that prices model: its id lower-cased, without a
-// trailing context tag ("[1m]"), a Claude id with dots read as dashes (a GPT id
+// priceRowOf is the row that prices model: its id lower-cased, without
+// Bedrock's opening and a trailing context tag ("[1m]"), a Claude id with dots read as dashes (a GPT id
 // keeps its dots: gpt-6.1-sol is the model's real id), else the same id
 // without a trailing snapshot date.
 func priceRowOf(model string) (priceRow, bool) {
 	id := strings.ToLower(strings.TrimSpace(model))
-	id = contextTag.ReplaceAllString(id, "")
+	id = bedrockName.ReplaceAllString(contextTag.ReplaceAllString(id, ""), "")
 	switch {
 	case strings.HasPrefix(id, "claude-"):
 		id = strings.ReplaceAll(id, ".", "-")

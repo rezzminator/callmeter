@@ -3,6 +3,7 @@ package report
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
 )
@@ -72,17 +73,19 @@ func Turns(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf)
 	return t, nil
 }
 
-// shortID is the first 8 characters of an id; NULL and "" are "-".
+// shortID is the first 8 characters of an id, of an omp one those after its
+// chat's; NULL and "" are "-".
 func shortID(id *string) string {
 	if id == nil || *id == "" {
 		return "-"
 	}
+	own := (*id)[strings.LastIndex(*id, ":")+1:]
 	runes := 0
-	for i := range *id {
+	for i := range own {
 		if runes == 8 {
-			return (*id)[:i]
+			return own[:i]
 		}
 		runes++
 	}
-	return *id
+	return own
 }

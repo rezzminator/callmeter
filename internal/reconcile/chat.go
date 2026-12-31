@@ -36,6 +36,7 @@ type chat struct {
 	id, transcriptPath string
 	firstTS            int64
 	live               bool // a hook ran within the quiet window
+	omp                bool
 }
 
 // Command runs `callmeter reconcile`: --session {id} compares one chat,
@@ -104,15 +105,15 @@ func compareChats(ctx context.Context, path string, projects []string, session s
 	// A chat still running differs only by what has not landed yet: a sample
 	// takes those quiet for quietAfterMS.
 	quiet := now.UnixMilli() - quietAfterMS
-	err = queryEach(ctx, db, `SELECT session_id, COALESCE(transcript_path,''), COALESCE(first_ts,0), COALESCE(last_ts, first_ts, 0), COALESCE(seat_dir,'') FROM sessions ORDER BY session_id`,
+	err = queryEach(ctx, db, `SELECT session_id, COALESCE(transcript_path,''), COALESCE(first_ts,0), COALESCE(last_ts, first_ts, 0), COALESCE(seat_dir,''), COALESCE(engine = 'omp', 0) FROM sessions ORDER BY session_id`,
 		func(r *sql.Rows) error {
 			var c chat
 			var last int64
 			var seat string
-			if err := r.Scan(&c.id, &c.transcriptPath, &c.firstTS, &last, &seat); err != nil {
+			if err := r.Scan(&c.id, &c.transcriptPath, &c.firstTS, &last, &seat, &c.omp); err != nil {
 				return err
 			}
-			if seat != "" {
+			if seat != "" && !c.omp { // an omp chat's file is the one its row names
 				seats[seat] = true
 			}
 			c.live = last >= quiet
@@ -211,7 +212,11 @@ func compareChat(ctx context.Context, db *sql.DB, c chat, index map[string]strin
 	}
 	w := newWorld(c.firstTS, math.MaxInt64)
 	w.from[c.id] = c.firstTS
-	if path != "" {
+	switch {
+	case path == "":
+	case c.omp:
+		w.readOmp(c.id, path)
+	default:
 		w.readSession(c.id, path)
 	}
 	if len(w.unread) > 0 {
@@ -272,7 +277,11 @@ func compareChat(ctx context.Context, db *sql.DB, c chat, index map[string]strin
 			d.add("requests with another tool count", 1)
 		}
 		if cost, ok := costs[id]; ok {
-			if price, known := callmeter.PriceMicros(m.model, m.usage.input, m.usage.output, m.usage.cacheRead, m.usage.cacheCreation, m.write5m, m.write1h); known {
+			price, known := callmeter.PriceMicros(m.model, m.usage.input, m.usage.output, m.usage.cacheRead, m.usage.cacheCreation, m.write5m, m.write1h)
+			if m.micros != nil {
+				price, known = *m.micros, true
+			}
+			if known {
 				priceTranscript += price
 				priceStore += cost
 			}
@@ -395,8 +404,8 @@ func recordedEarly(main *transcript, submits []sEvent) map[string]bool {
 }
 
 // loadChat reads one chat's rows, and the stored price of each request the
-// price table priced (a price from Claude Code's own ledger is no reading of
-// the table, so it is not compared).
+// price table or omp priced (a price from Claude Code's own ledger is in no
+// transcript, so it is not compared).
 func loadChat(ctx context.Context, db *sql.DB, session string) (*storeData, map[string]int64, error) {
 	st := &storeData{calls: map[string]*sCall{}, requests: map[string]*sRequest{}}
 	costs := map[string]int64{}
@@ -405,7 +414,7 @@ func loadChat(ctx context.Context, db *sql.DB, session string) (*storeData, map[
 		scan        func(*sql.Rows) error
 	}{
 		{"requests", `SELECT request_id, COALESCE(session_id,''), COALESCE(agent_id,''), COALESCE(ts,0), COALESCE(input_tokens,0), COALESCE(output_tokens,0), COALESCE(cache_read_tokens,0), COALESCE(cache_creation_tokens,0), COALESCE(calls,-1), COALESCE(pending,0),
-			CASE WHEN cost_source = '` + callmeter.CostSourceTable + `' THEN cost_usd_micros END FROM requests WHERE session_id = ? AND source IS NOT 'ledger'`,
+			CASE WHEN cost_source IN ('` + callmeter.CostSourceTable + `', '` + callmeter.CostSourceOmp + `') THEN cost_usd_micros END FROM requests WHERE session_id = ? AND source IS NOT 'ledger'`,
 			func(r *sql.Rows) error {
 				q := &sRequest{}
 				var cost sql.NullInt64

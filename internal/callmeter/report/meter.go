@@ -3,6 +3,8 @@ package report
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,18 +12,18 @@ import (
 )
 
 // Meter prices the subscription usage meters: one row per account, meter and
-// reset window the status line reported (meter_readings, written by
-// `callmeter meter`), newest window first. Each row holds the window's
+// reset window reported (meter_readings, from Claude Code's status line and
+// from omp), newest window first. Each row holds the window's
 // readings: how many, the first and last percentage, the dollars the
-// account's Claude requests cost from the window's start to the last reading
+// account's requests in either program cost from the window's start to the last reading
 // (USD, requests.account_uuid; a meter named for a model counts that model's
 // requests alone), that spend per 1% of the meter (USD PER 1% = USD / LAST %),
 // the meter's whole 100% at that rate (FULL USD), and the spend per 1% between
 // the first and last reading alone (SLOPE USD PER 1%), which leaves out what
 // was spent before the first reading. A meter cleared before its reset time
 // starts a new row there, its USD counted from that row's first reading. A
-// window whose length is unknown (a meter other than five_hour, seven_day* and
-// weekly*), a reading keyed by its seat for want of an account, or a percentage
+// window whose length is unknown (meterLength), a reading keyed by its seat for
+// want of an account, or a percentage
 // too small to divide by is "-".
 func Meter(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf) (*Table, error) {
 	n := newNames(nameOf)
@@ -67,8 +69,11 @@ func Meter(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf)
 		}
 	}
 	if len(windows) > 0 {
-		t.Notes = append(t.Notes, "USD counts the Claude requests this store recorded under the account; "+
-			"use on claude.ai, on another host's store, or in side calls fills a meter with no USD here, so USD PER 1% then reads low")
+		t.Notes = append(t.Notes, "USD counts the requests of Claude Code and omp this store recorded under the account; "+
+			"use on claude.ai, on another host's store, or in Claude Code's side calls fills a meter with no USD here, so USD PER 1% then reads low")
+	}
+	if slices.ContainsFunc(windows, func(w *meterWindow) bool { return callmeter.IsChatGPTTier(w.tier) }) {
+		t.Notes = append(t.Notes, "a chatgpt TIER is a ChatGPT account's: its USD is OpenAI's API list price of the same use, never a bill of the subscription")
 	}
 	if unpriced > 0 {
 		t.Notes = append(t.Notes, fmt.Sprintf("%d requests of a model the price list does not name are left out of USD", unpriced))
@@ -79,22 +84,37 @@ func Meter(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf)
 // meterLength is how long a meter's window runs before its reset: zero when
 // the name says nothing callmeter knows.
 func meterLength(meter string) time.Duration {
+	window, _, _ := strings.Cut(meter, ":")
 	switch {
-	case meter == "five_hour":
+	case window == "five_hour":
 		return 5 * time.Hour
-	case strings.HasPrefix(meter, "seven_day"), strings.HasPrefix(meter, "weekly"):
+	case strings.HasPrefix(window, "seven_day"), strings.HasPrefix(window, "weekly"):
 		return 7 * 24 * time.Hour
+	}
+	// a ChatGPT plan's window of another length: {n}_hour, {n}_day
+	count, unit, _ := strings.Cut(window, "_")
+	n, err := strconv.Atoi(count)
+	switch {
+	case err != nil:
+	case unit == "hour":
+		return time.Duration(n) * time.Hour
+	case unit == "day":
+		return time.Duration(n) * 24 * time.Hour
 	}
 	return 0
 }
 
 // meterModel is the model a meter counts alone (seven_day_fable,
-// weekly_scoped:fable), "" for a meter over every model.
+// weekly_scoped:fable, five_hour:spark), "" for a meter over every model.
 func meterModel(meter string) string {
 	if _, model, ok := strings.Cut(meter, ":"); ok {
 		return model
 	}
-	return strings.TrimPrefix(strings.TrimPrefix(meter, "seven_day"), "_")
+	model, ok := strings.CutPrefix(meter, "seven_day_")
+	if !ok {
+		return ""
+	}
+	return model
 }
 
 // lastRead is the time of the window's last reading, Unix ms.
@@ -109,12 +129,23 @@ func (w *meterWindow) spendLine(ctx context.Context, store *callmeter.Store) (li
 	if w.account == "" || meterLength(w.meter) == 0 {
 		return line, false, nil
 	}
-	spends, err := loadSpends(ctx, store, spendQuery{From: w.start(), To: w.points[len(w.points)-1].ts, Account: w.account})
+	spends, _, err := loadSpends(ctx, store, spendQuery{From: w.start(), To: w.points[len(w.points)-1].ts, Account: w.account})
 	if err != nil {
 		return line, false, fmt.Errorf("callmeter report: price meter %s of account %s: %w", w.meter, w.account, err)
 	}
-	model := strings.ToLower(meterModel(w.meter))
-	return newSpendLine(spends, func(s Spend) bool { return strings.Contains(strings.ToLower(s.Model), model) }), true, nil
+	models := meteredWith(strings.ToLower(meterModel(w.meter)))
+	return newSpendLine(spends, func(s Spend) bool {
+		return slices.ContainsFunc(models, func(model string) bool { return strings.Contains(strings.ToLower(s.Model), model) })
+	}), true, nil
+}
+
+// meteredWith is every model the meter named by model counts: Anthropic counts
+// Fable and Mythos in one weekly window, named by either.
+func meteredWith(model string) []string {
+	if shared := []string{"fable", "mythos"}; slices.Contains(shared, model) {
+		return shared
+	}
+	return []string{model}
 }
 
 // row is one pass's row. The spend of a pass after a cleared meter runs from

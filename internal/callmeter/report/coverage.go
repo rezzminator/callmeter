@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -31,6 +33,7 @@ type transcript struct {
 	path                   string
 	modified               time.Time
 	bytes                  int64
+	omp                    bool
 }
 
 // The classes of an unrecorded transcript, read from the transcript itself, in
@@ -41,10 +44,11 @@ const (
 	whyNotRun      = "before-window" // its latest entry predates the window: the file alone changed
 	whyNoHook      = "no-hook"       // no stop-hook summary names callmeter's hook
 	whyHookRan     = "hook-ran"      // callmeter's hook ran, yet the store holds nothing
+	WhyNotRead     = "not-read"      // an omp chat no `callmeter omp ingest` has read
 	whyUnreadable  = "unreadable"    // the transcript could not be read; a note names it
 )
 
-var whyOrder = []string{whyBeforeStore, whyNoTurn, whyNotRun, whyNoHook, whyHookRan, whyUnreadable}
+var whyOrder = []string{whyBeforeStore, whyNoTurn, whyNotRun, whyNoHook, whyHookRan, WhyNotRead, whyUnreadable}
 
 // hookBinary ends the command plugins/callmeter/hooks/hooks.json registers for
 // every hook event, Stop included, as a stop-hook summary names it.
@@ -53,8 +57,9 @@ const hookBinary = "/libexec/callmeter"
 // Coverage lists the transcripts modified in the window that the store never
 // recorded, latest first: one row per transcript under
 // {seat}/projects/{project}/{session}.jsonl, for the report's own seat and every
-// seat a stored session ran in. A sub-agent's transcript (under subagents/) is
-// not a chat of its own and is never listed. A session is recorded when the
+// seat a stored session ran in, and under {home}/sessions/{folder}/*_{session}.jsonl
+// for every omp home. A sub-agent's transcript (under subagents/, in omp under
+// its chat's own folder) is not a chat of its own and is never listed. A session is recorded when the
 // sessions or calls table holds its id. The first note counts the transcripts
 // modified, recorded and unrecorded; a projects directory that cannot be read
 // is a note naming it, never a smaller count. Each row names when the transcript
@@ -76,7 +81,7 @@ func CoverageFolders(ctx context.Context, store *callmeter.Store, f Filter, name
 		Title:  f.title("coverage", n),
 		Header: []string{"SEAT", "PROJECT", "SESSION", "STARTED", "MODIFIED", "BYTES", "WHY"},
 	}
-	seats, err := coverageSeats(ctx, store, f.OwnSeat)
+	seats, homes, err := coverageSeats(ctx, store, f)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -89,7 +94,7 @@ func CoverageFolders(ctx context.Context, store *callmeter.Store, f Filter, name
 		return nil, nil, err
 	}
 	walk := &walker{since: f.Since, session: f.Session, remaining: walkLimit}
-	for _, dir := range projectsDirs(seats) {
+	for _, dir := range append(projectsDirs(seats, false), projectsDirs(homes, true)...) {
 		if err := walk.seat(ctx, dir); err != nil {
 			return nil, nil, err
 		}
@@ -109,7 +114,7 @@ func CoverageFolders(ctx context.Context, store *callmeter.Store, f Filter, name
 		if err := ctx.Err(); err != nil {
 			return nil, nil, fmt.Errorf("callmeter report: classify transcripts: %w", err)
 		}
-		at, cwd, class, err := classify(found.path, earliest, f.Since)
+		at, cwd, class, err := classify(found, earliest, f.Since)
 		if err != nil {
 			readNotes = append(readNotes, fmt.Sprintf("cannot read %s: %v", found.path, err))
 		}
@@ -164,51 +169,62 @@ func CoverageFolders(ctx context.Context, store *callmeter.Store, f Filter, name
 	return t, folders, nil
 }
 
-// coverageSeats are the Claude Code config dirs to scan: the report's own seat
-// and every distinct seat_dir the sessions table holds, clean and sorted.
-func coverageSeats(ctx context.Context, store *callmeter.Store, own string) ([]string, error) {
-	set := map[string]bool{}
-	if own != "" {
-		set[filepath.Clean(own)] = true
+// coverageSeats are the Claude Code config dirs to scan, the report's own seat
+// and every distinct seat_dir the sessions table holds, and the omp homes,
+// f's and those of the sessions omp ran, each clean and sorted.
+func coverageSeats(ctx context.Context, store *callmeter.Store, f Filter) (seats, homes []string, err error) {
+	set, omp := map[string]bool{}, map[string]bool{}
+	if f.OwnSeat != "" {
+		set[filepath.Clean(f.OwnSeat)] = true
 	}
-	err := query(ctx, store, "session seats",
-		"SELECT DISTINCT seat_dir FROM sessions WHERE seat_dir IS NOT NULL AND seat_dir != ''", nil,
+	for _, home := range f.OmpHomes {
+		omp[filepath.Clean(home)] = true
+	}
+	err = query(ctx, store, "session seats",
+		"SELECT DISTINCT seat_dir, COALESCE(engine = '"+callmeter.EngineOmp+"', 0) FROM sessions WHERE seat_dir IS NOT NULL AND seat_dir != ''", nil,
 		func(r rowSource) error {
 			var seat string
-			if err := r.Scan(&seat); err != nil {
+			var isOmp bool
+			if err := r.Scan(&seat, &isOmp); err != nil {
 				return err
 			}
-			set[filepath.Clean(seat)] = true
+			if isOmp {
+				omp[filepath.Clean(seat)] = true
+			} else {
+				set[filepath.Clean(seat)] = true
+			}
 			return nil
 		})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	seats := make([]string, 0, len(set))
-	for seat := range set {
-		seats = append(seats, seat)
-	}
-	sort.Strings(seats)
-	return seats, nil
+	return slices.Sorted(maps.Keys(set)), slices.Sorted(maps.Keys(omp)), nil
 }
 
-// projectsDir is one real projects directory and every seat that reaches it.
+// projectsDir is one real projects directory, or an omp home's sessions one,
+// and every seat that reaches it.
 type projectsDir struct {
 	path  string // the directory to read, symlinks resolved
 	shown string // the first seat's {seat}/projects, what a note names
 	seats []string
+	omp   bool
 }
 
 // projectsDirs resolves each seat's projects directory through symlinks and
 // groups the seats that share one, so a transcript is walked once and names every
 // seat. A directory that does not resolve (missing, unreadable, a symlink
 // loop) stays a group of its own under its unresolved path, which the walk
-// notes when it cannot read it: one seat never costs the others.
-func projectsDirs(seats []string) []projectsDir {
+// notes when it cannot read it: one seat never costs the others. omp homes
+// keep the same two levels under sessions/.
+func projectsDirs(seats []string, omp bool) []projectsDir {
 	var dirs []projectsDir
 	index := map[string]int{}
+	name := "projects"
+	if omp {
+		name = "sessions"
+	}
 	for _, seat := range seats {
-		projects := filepath.Join(seat, "projects")
+		projects := filepath.Join(seat, name)
 		real, err := filepath.EvalSymlinks(projects)
 		if err != nil {
 			real = projects
@@ -217,7 +233,7 @@ func projectsDirs(seats []string) []projectsDir {
 		if !ok {
 			i = len(dirs)
 			index[real] = i
-			dirs = append(dirs, projectsDir{path: real, shown: projects})
+			dirs = append(dirs, projectsDir{path: real, shown: projects, omp: omp})
 		}
 		dirs[i].seats = append(dirs[i].seats, seat)
 	}
@@ -279,6 +295,8 @@ func whyMeaning(class string, earliest time.Time) string {
 		return "no stop-hook summary names callmeter's hook: the plugin was not loaded for that launch, or no turn ended"
 	case whyHookRan:
 		return "callmeter's hook ran, yet this store holds no record: another CALLMETER_HOME, or a capture gap"
+	case WhyNotRead:
+		return "omp chats callmeter has not read: `callmeter omp ingest --all` reads them, `callmeter omp install` keeps new ones read"
 	default:
 		return "the transcript could not be read"
 	}
@@ -296,9 +314,11 @@ var openTranscript = os.Open
 // stop_hook_summary names callmeter's hook, no-hook otherwise. Only the
 // timestamp, the cwd and the hook commands are decoded; nothing of the
 // transcript leaves this function but the time, the folder and the class. A
-// read failure is the unreadable class and the error.
-func classify(path string, earliest, since time.Time) (time.Time, string, string, error) {
-	file, err := openTranscript(path)
+// read failure is the unreadable class and the error. An omp chat is read from
+// its file whenever it ran, so it is never before-store; it ran a turn when it
+// holds a message, and one that did is not-read.
+func classify(found transcript, earliest, since time.Time) (time.Time, string, string, error) {
+	file, err := openTranscript(found.path)
 	if err != nil {
 		return time.Time{}, "", whyUnreadable, err
 	}
@@ -306,6 +326,10 @@ func classify(path string, earliest, since time.Time) (time.Time, string, string
 	reader := bufio.NewReaderSize(file, 64<<10)
 	var started time.Time
 	var ran, hookRan bool // an entry at or after since; callmeter's hook named
+	turn := !found.omp    // omp's file opens with a timestamped header, before any turn
+	if found.omp {
+		earliest = time.Time{}
+	}
 	var cwd string
 	for {
 		line, readErr := reader.ReadBytes('\n')
@@ -331,8 +355,9 @@ func classify(path string, earliest, since time.Time) (time.Time, string, string
 					}
 				}
 			}
+			turn = turn || bytes.HasPrefix(line, []byte(`{"type":"message"`))
 			hookRan = hookRan || bytes.Contains(line, []byte(`"stop_hook_summary"`)) && namesCallmeterHook(line)
-			if ran && hookRan {
+			if ran && turn && (hookRan || found.omp) {
 				break
 			}
 		}
@@ -344,10 +369,12 @@ func classify(path string, earliest, since time.Time) (time.Time, string, string
 		}
 	}
 	switch {
-	case started.IsZero():
+	case started.IsZero(), !turn:
 		return started, cwd, whyNoTurn, nil
 	case !ran:
 		return started, cwd, whyNotRun, nil
+	case found.omp:
+		return started, cwd, WhyNotRead, nil
 	case hookRan:
 		return started, cwd, whyHookRan, nil
 	}
@@ -427,6 +454,9 @@ func (s *walker) seat(ctx context.Context, d projectsDir) error {
 				continue
 			}
 			session := strings.TrimSuffix(file.Name(), ".jsonl")
+			if d.omp { // {time}_{session id}
+				session = session[strings.LastIndex(session, "_")+1:]
+			}
 			if s.session != "" && session != s.session {
 				continue
 			}
@@ -443,7 +473,7 @@ func (s *walker) seat(ctx context.Context, d projectsDir) error {
 				continue
 			}
 			s.found = append(s.found, transcript{
-				seat: seat, project: entry.Name(), session: session, path: path, modified: info.ModTime(), bytes: info.Size(),
+				seat: seat, project: entry.Name(), session: session, path: path, modified: info.ModTime(), bytes: info.Size(), omp: d.omp,
 			})
 		}
 	}

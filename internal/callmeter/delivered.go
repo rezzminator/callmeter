@@ -2,6 +2,7 @@ package callmeter
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -318,6 +319,7 @@ func resultsOf(line []byte, ids []string, tools map[string]string, found map[str
 		ToolUseID string          `json:"tool_use_id"`
 		Content   json.RawMessage `json:"content"`
 		IsError   bool            `json:"is_error"`
+		Failure   string          `json:"failure"` // omp.Translator's: the text the failure is classed by
 	}
 	if err := json.Unmarshal(content, &blocks); err != nil {
 		return fmt.Errorf("decode message content: %w", err)
@@ -345,10 +347,11 @@ func resultsOf(line []byte, ids []string, tools map[string]string, found map[str
 			lost = append(lost, fmt.Errorf("tool_result %s: %w", block.ToolUseID, err))
 			continue
 		}
-		outcome, refused := CallOutcome(tools[block.ToolUseID], text)
+		said := cmp.Or(block.Failure, text)
+		outcome, refused := CallOutcome(tools[block.ToolUseID], said)
 		failed := block.IsError || refused
 		if failed && outcome == "" {
-			outcome = FailureClass(tools[block.ToolUseID], text)
+			outcome = FailureClass(tools[block.ToolUseID], said)
 		}
 		result := Result{Bytes: int64(len(text)), Failed: failed, Outcome: outcome, Refused: refused}
 		if hasUseResult && !failed { // a failed call's whole output is its text

@@ -1625,7 +1625,7 @@ func TestCallmeterCLIReportCostWithoutALedgerSaysSideCallsAreNotCounted(t *testi
 	if code != 0 || stderr != "" {
 		t.Fatalf("report cost = %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
-	if !strings.Contains(stdout, "note: side calls are not counted: no cost ledger is set; CALLMETER_COST_LEDGER_DIR names its directory") {
+	if !strings.Contains(stdout, "note: Claude Code's side calls are not counted: no cost ledger is set; CALLMETER_COST_LEDGER_DIR names its directory") {
 		t.Errorf("report cost lacks the side-calls-not-counted note naming the ledger variable:\n%s", stdout)
 	}
 }
@@ -1642,7 +1642,7 @@ func TestCallmeterCLIReportCostNamesALedgerItCannotRead(t *testing.T) {
 	}
 	fixture.getenv = mapEnv(map[string]string{paths.EnvHome: filepath.Dir(fixture.storePath), "HOME": fixture.userHome, paths.EnvCostLedgerDir: file})
 	code, stdout, stderr := fixture.run("report", "cost")
-	if code != 0 || !strings.Contains(stderr, "cost ledger") || !strings.Contains(stdout, "note: side calls are not counted: the cost ledger could not be read") {
+	if code != 0 || !strings.Contains(stderr, "cost ledger") || !strings.Contains(stdout, "note: Claude Code's side calls are not counted: the cost ledger could not be read") {
 		t.Errorf("report cost = %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
 	if code, _, _ := fixture.run("report", "tokens"); code != 0 {
@@ -1993,21 +1993,21 @@ func TestCallmeterCLIWeeklyLimitCountsEveryMachine(t *testing.T) {
 		answers           sshAnswer
 		notes             []string // among the report's
 	}{
-		{"this machine and its host", "box", "$400 so far, $100 of it in homes without the hooks",
+		{"this machine and its host", "box", "$400 so far, $100 of it in chats the hooks did not record",
 			sshAnswer{"box": {Stdout: []byte(export("box", "box-1", 200))}}, nil},
-		{"a second host and a saved export", "other --from " + saved, "$1,100 so far, $100 of it in homes without the hooks",
+		{"a second host and a saved export", "other --from " + saved, "$1,100 so far, $100 of it in chats the hooks did not record",
 			sshAnswer{"box": {Stdout: []byte(export("box", "box-1", 200))}, "other": {Stdout: []byte(export("other", "other-1", 400))}}, nil},
-		{"an old export that starts late", "--from " + stale, "at least $700 so far, $100 of it in homes without the hooks",
+		{"an old export that starts late", "--from " + stale, "at least $700 so far, $100 of it in chats the hooks did not record",
 			sshAnswer{"box": {Stdout: []byte(export("box", "box-1", 200))}},
 			[]string{"export " + stale + " reads only from " + now.UTC().Format("2006-01-02") + ": its earlier use is not counted",
 				"export " + stale + " was written at 1970-01-01 00:00: use on that machine since then is not counted"}},
-		{"a host that is down", "", "at least $200 so far, $100 of it in homes without the hooks",
+		{"a host that is down", "", "at least $200 so far, $100 of it in chats the hooks did not record",
 			sshAnswer{"box": {ExitCode: 255, Stderr: []byte("banner\nssh: connect to host box: timed out\n")}},
 			[]string{"host box is NOT counted: exit code 255: ssh: connect to host box: timed out"}},
-		{"a host with an older callmeter", "", "at least $200 so far, $100 of it in homes without the hooks",
+		{"a host with an older callmeter", "", "at least $200 so far, $100 of it in chats the hooks did not record",
 			sshAnswer{"box": {ExitCode: 2, Stderr: []byte("usage")}},
 			[]string{"host box is NOT counted: its callmeter is older than this one and has no weekly-limit: update the plugin there"}},
-		{"a host cut off", "", "at least $200 so far, $100 of it in homes without the hooks",
+		{"a host cut off", "", "at least $200 so far, $100 of it in chats the hooks did not record",
 			sshAnswer{"box": {Stdout: []byte(`{"callmeter_usage":1,"host":"box"}`)}},
 			[]string{"host box is NOT counted: the usage export breaks off after 0 rows: EOF"}},
 	} {
@@ -2044,7 +2044,7 @@ func TestCallmeterCLIWeeklyLimitCountsEveryMachine(t *testing.T) {
 	bare := newLab(t)
 	remote = sshAnswer{"box": {Stdout: []byte(export("box", "box-1", 200))}}
 	// No hook run was recorded here, so the report says so and exits 1 under box's numbers.
-	if code, stdout, stderr := bare.run("report", "weekly-limit", "box"); code != 1 || !strings.Contains(stdout, "counted: Claude Code on") || !strings.Contains(stdout, ", box;") {
+	if code, stdout, stderr := bare.run("report", "weekly-limit", "box"); code != 1 || !strings.Contains(stdout, "counted: Claude Code and omp on") || !strings.Contains(stdout, ", box;") {
 		t.Errorf("with no store here = %d, want box counted\n%s\n%s", code, stdout, stderr)
 	}
 	for _, args := range [][]string{{"weekly-limit", "-", "--export"}, {"weekly-limit", "--", "-oProxyCommand=x"}, {"files", "--export"}, {"files", "--from", saved}} {

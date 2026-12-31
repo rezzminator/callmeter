@@ -2,6 +2,20 @@
 
 Every release of callmeter. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `v<version>`, with a GitHub release carrying the section below and the four platform binaries.
 
+## [Unreleased]
+
+### Added
+
+- callmeter records omp (Oh My Pi) chats with everything it records of Claude Code: calls, requests with their tokens and price, sub-agents, turns, compactions and events, in the same store and the same reports. `callmeter omp install` puts a small extension into omp's home that tells callmeter when a chat moved; it adds no tool, no skill and no prompt text, and the commands `/callmeter` and `/weekly-limit`, whose output the model never sees. `callmeter omp ingest --all` reads the chats from before it. What omp has no counterpart for is listed in the design, § omp.
+- `/callmeter:weekly-limit` and the `meter` topic count an account used in both Claude Code and omp as one, its spend the sum of both. A ChatGPT account used in omp gets a block of its own, its dollars marked as OpenAI's API list prices. omp chats nothing recorded are found and counted as the homes without the hooks are; `--export` and the machines asked over ssh carry omp too, and one whose callmeter is too old to count it is named.
+- omp's limits are stored as Claude Code's are, live from each response and from the history omp keeps, so past weeks have readings too.
+- The `cost` topic's agent view has the column `OMP USD`, the part omp priced itself; `coverage` lists omp chats nothing has read (`not-read`).
+- `callmeter doctor` has the check `omp`: the extension installed and current in every omp home; a machine without omp is `ok`.
+
+### Changed
+
+- The `weekly-limit` notes say `Claude Code and omp` where they said `Claude Code`, and spend from unrecorded chats reads `in chats the hooks did not record`.
+
 ## [0.10.0] — 2026-12-29
 
 ### Added

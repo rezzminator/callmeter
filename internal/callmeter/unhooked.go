@@ -15,6 +15,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/rezzminator/callmeter/internal/omp"
+	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
 // An unhooked home is a Claude Code config home whose runs load no callmeter
@@ -22,7 +25,9 @@ import (
 // account it is signed in to all the same. IngestUnhooked finds those homes on
 // disk and keeps the usage of their requests in unhooked_requests, apart from
 // the hooks' own requests table, so no other topic's numbers move and the usage
-// outlives a home that is deleted.
+// outlives a home that is deleted. An omp home is found the same way, by its
+// sessions directory and agent.db, and gives the chats `callmeter omp ingest`
+// never read.
 
 // unhookedDepth is how many directories below a root a home is looked for.
 const unhookedDepth = 8
@@ -61,17 +66,22 @@ type UnhookedSummary struct {
 	Unrecorded int
 }
 
-// configHome is one Claude Code config home found on disk.
+// configHome is one Claude Code config home, or omp home, found on disk.
 type configHome struct {
 	dir         string
-	projects    string // its projects directory, symlinks resolved
+	projects    string // its projects directory, omp's sessions one, symlinks resolved
 	accountFile string
+	omp         bool // each request of its files names its own account
 }
 
 // homeAt is the config home at dir, whose entries are names; false when dir is
 // none. Claude Code keeps the account file inside a CLAUDE_CONFIG_DIR, and
 // beside the .claude of a user home.
 func homeAt(dir string, names map[string]bool) (configHome, bool) {
+	if names["sessions"] && names[filepath.Base(omp.AgentDB(dir))] {
+		sessions, err := filepath.EvalSymlinks(filepath.Join(dir, "sessions"))
+		return configHome{dir: dir, projects: sessions, omp: true}, err == nil
+	}
 	if !names["projects"] {
 		return configHome{}, false
 	}
@@ -148,7 +158,7 @@ func findHomes(ctx context.Context, search UnhookedSearch) (homes []configHome, 
 				out.home = &home
 			}
 			for _, entry := range entries {
-				if name := entry.Name(); entry.IsDir() && !unhookedSkip[name] && !(isHome && name == "projects") {
+				if name := entry.Name(); entry.IsDir() && !unhookedSkip[name] && !(isHome && name == filepath.Base(home.projects)) {
 					out.next = append(out.next, filepath.Join(dir, name))
 				}
 			}
@@ -212,6 +222,16 @@ func eachParallel[T, R any](items []T, fn func(T) R) []R {
 type unhookedFile struct {
 	path, session, home, account string
 	size, written                int64
+	omp                          bool
+}
+
+// unhookedRequest is one request of such a transcript; an omp one names its own
+// account and price.
+type unhookedRequest struct {
+	RequestUsage
+	account *string // nil: the file's
+	micros  *int64
+	again   bool // an answer omp took back, its usage written again under this id
 }
 
 // IngestUnhooked finds the config homes under the search's roots and stores
@@ -220,7 +240,7 @@ type unhookedFile struct {
 // only the chats the store has no request of. A request belongs to the account
 // its home was signed in to when it was first read; a home with no signed-in
 // account leaves it NULL. A transcript unchanged since it was last read is not
-// read again.
+// read again. The limits each omp home keeps are stored too (ImportUsageHistory).
 func (s *Store) IngestUnhooked(ctx context.Context, search UnhookedSearch) (summary UnhookedSummary, err error) {
 	if !s.complete {
 		return summary, fmt.Errorf("callmeter store %s: unhooked homes not read: the schema is incomplete", s.path)
@@ -233,8 +253,10 @@ func (s *Store) IngestUnhooked(ctx context.Context, search UnhookedSearch) (summ
 		return summary, err
 	}
 	for seat := range seats {
-		if projects, err := filepath.EvalSymlinks(filepath.Join(seat, "projects")); err == nil {
-			recorded[projects] = true
+		for _, name := range []string{"projects", "sessions"} {
+			if projects, err := filepath.EvalSymlinks(filepath.Join(seat, name)); err == nil {
+				recorded[projects] = true
+			}
 		}
 	}
 	sessions, err := s.stringsOf(ctx, "SELECT DISTINCT session_id FROM requests WHERE session_id IS NOT NULL AND source IS NOT '"+SourceLedger+"'")
@@ -253,6 +275,26 @@ func (s *Store) IngestUnhooked(ctx context.Context, search UnhookedSearch) (summ
 	var files []unhookedFile
 	for _, projects := range order {
 		group := shared[projects]
+		if group[0].omp {
+			if !recorded[projects] {
+				summary.Homes++
+			}
+			for _, home := range group {
+				if _, err := s.ImportUsageHistory(ctx, home.dir, thisHost()); err != nil {
+					pluginlog.From(ctx).Failed(pluginlog.Row{Level: "warning", Event: "unhooked-failed",
+						Where: "internal/callmeter/unhooked.go#IngestUnhooked"}, err, nil)
+					summary.Unreadable++
+				}
+			}
+			found, unreadable := ompChats(group[0].dir, search.Since)
+			summary.Unreadable += unreadable
+			for _, file := range found {
+				if !sessions[file.session] {
+					files = append(files, file)
+				}
+			}
+			continue
+		}
 		var accounts []string
 		unread := false
 		for _, home := range group {
@@ -293,6 +335,71 @@ func (s *Store) IngestUnhooked(ctx context.Context, search UnhookedSearch) (summ
 		summary.Unrecorded += len(chats)
 	}
 	return summary, s.readUnhooked(ctx, files, &summary)
+}
+
+// thisHost is the machine's name, nil when it cannot be read.
+func thisHost() *string {
+	if name, err := os.Hostname(); err == nil {
+		return &name
+	}
+	return nil
+}
+
+// ompChats lists the chats of an omp home written at or after since, each its
+// main file with the size and time of all its files: a sub-agent's may be the
+// one that grew.
+func ompChats(home string, since time.Time) (files []unhookedFile, unreadable int) {
+	mains, err := omp.SessionFiles(home)
+	if err != nil {
+		return nil, 1
+	}
+	for _, main := range mains {
+		name := strings.TrimSuffix(filepath.Base(main), ".jsonl")
+		file := unhookedFile{path: main, home: home, omp: true, session: name[strings.LastIndex(name, "_")+1:]}
+		paths := []string{main}
+		for _, agent := range omp.Agents(main) {
+			paths = append(paths, agent.Path)
+		}
+		for _, path := range paths {
+			info, err := os.Stat(path)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // removed since it was listed
+			}
+			if err != nil {
+				unreadable++
+				continue
+			}
+			file.size += info.Size()
+			file.written = max(file.written, info.ModTime().UnixMilli())
+		}
+		if file.written >= since.UnixMilli() {
+			files = append(files, file)
+		}
+	}
+	return files, unreadable
+}
+
+// requestsOf reads one file's requests; partial says some of it could not be
+// read, failed that none could.
+func requestsOf(file unhookedFile) (requests []unhookedRequest, partial, failed bool) {
+	if !file.omp {
+		read, _, err := ReadRequests(file.path)
+		for _, request := range read {
+			requests = append(requests, unhookedRequest{RequestUsage: request.RequestUsage})
+		}
+		return requests, LinesSkipped(err), err != nil && !LinesSkipped(err)
+	}
+	read, err := omp.Requests(file.home, file.path)
+	if errors.Is(err, omp.ErrNoHeader) {
+		return nil, false, false // no chat, or none yet
+	}
+	for _, r := range read {
+		requests = append(requests, unhookedRequest{account: &r.Account, micros: r.CostMicros, again: r.Purpose == omp.PurposeDiscarded, RequestUsage: RequestUsage{
+			MessageID: r.ID, APIRequestID: r.APIRequestID, TS: r.TS, Model: r.Model, InputTokens: r.Input, CacheReadTokens: r.CacheRead,
+			CacheCreationTokens: r.CacheWrite, CacheCreation5m: r.CacheWrite5m, CacheCreation1h: r.CacheWrite1h, OutputTokens: r.Output,
+		}})
+	}
+	return requests, err != nil && len(requests) > 0, err != nil && len(requests) == 0
 }
 
 // transcriptsUnder lists the transcripts of a projects directory written at or
@@ -352,7 +459,7 @@ func (s *Store) readUnhooked(ctx context.Context, files []unhookedFile, summary 
 	}
 	files = slices.DeleteFunc(files, func(f unhookedFile) bool { return read[f.path] == stamp{f.written, f.size} })
 	type parsed struct {
-		requests []RequestUsage
+		requests []unhookedRequest
 		partial  bool // some of it did not decode
 		failed   bool // none of it could: read again next time
 	}
@@ -361,12 +468,8 @@ func (s *Store) readUnhooked(ctx context.Context, files []unhookedFile, summary 
 			return err
 		}
 		results := eachParallel(batch, func(file unhookedFile) parsed {
-			requests, _, err := ReadRequests(file.path)
-			out := parsed{partial: LinesSkipped(err), failed: err != nil && !LinesSkipped(err)}
-			for _, request := range requests {
-				out.requests = append(out.requests, request.RequestUsage)
-			}
-			return out
+			requests, partial, failed := requestsOf(file)
+			return parsed{requests: requests, partial: partial, failed: failed}
 		})
 		// A file is marked read after its last request, so one cut short is read
 		// again; one that failed is never marked.
@@ -406,26 +509,50 @@ func (s *Store) readUnhooked(ctx context.Context, files []unhookedFile, summary 
 
 // insertUnhooked stores one request of a transcript. A request already there
 // keeps its account and takes the usage of the read that holds more output: a
-// copied transcript may stop early.
-func (t *Tx) insertUnhooked(ctx context.Context, file unhookedFile, request RequestUsage) error {
+// copied transcript may stop early. An omp request takes the account of the
+// latest read that names one: the pin that says who paid follows the answer.
+func (t *Tx) insertUnhooked(ctx context.Context, file unhookedFile, request unhookedRequest) error {
 	at := request.TS
 	if at == 0 {
 		at = file.written // no readable time of its own
 	}
 	row := Request{}
-	ApplyUsage(&row, request)
+	ApplyUsage(&row, request.RequestUsage)
+	account, engine := file.account, EngineClaude
+	if request.account != nil {
+		account = *request.account
+	}
+	if file.omp {
+		engine = EngineOmp
+	}
 	if _, err := t.tx.ExecContext(ctx, `INSERT INTO unhooked_requests (request_id, session_id, ts, model, input_tokens,
 				cache_read_tokens, cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, output_tokens,
-				account_uuid, home_dir, api_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				account_uuid, home_dir, api_request_id, engine, cost_usd_micros) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (request_id) DO UPDATE SET model = excluded.model, input_tokens = excluded.input_tokens,
 				cache_read_tokens = excluded.cache_read_tokens, cache_creation_tokens = excluded.cache_creation_tokens,
 				cache_creation_5m_tokens = excluded.cache_creation_5m_tokens,
 				cache_creation_1h_tokens = excluded.cache_creation_1h_tokens, output_tokens = excluded.output_tokens,
+				engine = excluded.engine, cost_usd_micros = excluded.cost_usd_micros,
 				api_request_id = COALESCE(excluded.api_request_id, api_request_id)
 			WHERE excluded.output_tokens > COALESCE(output_tokens, -1)`,
 		request.MessageID, file.session, at, row.Model, row.InputTokens, row.CacheReadTokens, row.CacheCreationTokens,
-		row.CacheCreation5mTokens, row.CacheCreation1hTokens, row.OutputTokens, nullable(file.account), file.home, row.APIRequestID); err != nil {
+		row.CacheCreation5mTokens, row.CacheCreation1hTokens, row.OutputTokens, nullable(account), file.home, row.APIRequestID,
+		engine, request.micros); err != nil {
 		return fmt.Errorf("callmeter store %s: insert unhooked request %q: %w", t.path, request.MessageID, err)
+	}
+	if request.again {
+		if _, err := t.tx.ExecContext(ctx, `DELETE FROM unhooked_requests WHERE session_id = ? AND request_id != ? AND ts = ? AND model IS ?
+				AND input_tokens IS ? AND output_tokens IS ? AND cache_read_tokens IS ? AND cache_creation_tokens IS ?`,
+			file.session, request.MessageID, at, row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheCreationTokens); err != nil {
+			return fmt.Errorf("callmeter store %s: drop the answer unhooked request %q stands for: %w", t.path, request.MessageID, err)
+		}
+	}
+	if !file.omp || account == "" {
+		return nil
+	}
+	if _, err := t.tx.ExecContext(ctx, "UPDATE unhooked_requests SET account_uuid = ?1 WHERE request_id = ?2 AND account_uuid IS NOT ?1",
+		account, request.MessageID); err != nil {
+		return fmt.Errorf("callmeter store %s: name the account of unhooked request %q: %w", t.path, request.MessageID, err)
 	}
 	return nil
 }

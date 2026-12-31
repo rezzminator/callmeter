@@ -1,6 +1,7 @@
 package callmeter
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -20,9 +21,6 @@ const (
 	EventStop          = "Stop"
 	EventStopFailure   = "StopFailure"
 )
-
-// engineClaude is the sessions.engine every row of this binary carries.
-const engineClaude = "claude"
 
 // Event is one events row: a hook event that is neither a tool call nor a
 // turn edge. A nil field is NULL. The payload's prompt and message text never
@@ -157,7 +155,8 @@ type Session struct {
 	Host            *string
 	TZName          *string
 	TZOffsetMinutes *int64
-	Attended        *bool // what a SessionStart's environment says (Attended)
+	Attended        *bool  // what a SessionStart's environment says (Attended)
+	Engine          string // EngineOmp, or "" for EngineClaude
 }
 
 // InsertEvent writes e under the clash rule of insertEarliest (a payload
@@ -725,7 +724,7 @@ func nullID(id string) sql.NullString { return sql.NullString{String: id, Valid:
 
 // TouchSession folds one hook run into its sessions row: first_ts keeps the
 // minimum and last_ts the maximum of every run's clock reading, and engine is
-// claude. Each of the run's own columns holds the value of the earliest run
+// the program the chat ran in. Each of the run's own columns holds the value of the earliest run
 // that carried it, with that run's ts in {column}_ts: a run's value replaces
 // the stored one when the stored one is NULL, when the run's ts is below the
 // stored {column}_ts, or when the ts are equal and the run's value is smaller.
@@ -759,7 +758,7 @@ func (t *Tx) TouchSession(ctx context.Context, s Session) error {
 	}
 
 	names := []string{"session_id", "first_ts", "last_ts", "engine"}
-	values := []any{s.SessionID, s.TS, s.TS, engineClaude}
+	values := []any{s.SessionID, s.TS, s.TS, cmp.Or(s.Engine, EngineClaude)}
 	sets := []string{
 		mergeSet("sessions", "first_ts", KeepMin, nil),
 		mergeSet("sessions", "last_ts", KeepMax, nil),

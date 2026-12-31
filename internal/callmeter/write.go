@@ -110,6 +110,9 @@ type Request struct {
 	ConfigDir             *string
 	SeatDir               *string
 	AccountUUID           *string // the seat's signed-in account when the hook wrote the row (ReadAccount)
+	CostMicros            *int64  // omp's own price; nil leaves the price to priceRequest
+	CostSource            *string // CostSourceOmp with a CostMicros
+	QuerySource           *string // what the request was for, where its transcript says it
 	// Iterations go to request_iterations, keyed by the request and each one's
 	// Seq, once the request's row is written; none for a provisional key.
 	Iterations []Iteration
@@ -243,6 +246,9 @@ func (r Request) columns() []column {
 	cs = add(cs, "source", r.Source)
 	cs = add(cs, "config_dir", r.ConfigDir)
 	cs = add(cs, "seat_dir", r.SeatDir)
+	cs = add(cs, "cost_usd_micros", r.CostMicros)
+	cs = add(cs, "cost_source", r.CostSource)
+	cs = add(cs, "query_source", r.QuerySource)
 	return add(cs, "account_uuid", r.AccountUUID)
 }
 
@@ -278,6 +284,29 @@ type Tx struct {
 	path     string
 	complete bool // the store has every table and column of its schema (Store.SchemaComplete)
 	onCommit []func()
+	owner    string // the one session it may change the calls and requests of (Store.OnlyFor), "" any
+}
+
+// others reports whether the row of table keyed id is another session's than the
+// one this transaction writes for.
+func (t *Tx) others(ctx context.Context, table, key, id string) (bool, error) {
+	if t.owner == "" {
+		return false, nil
+	}
+	var session sql.NullString
+	err := t.tx.QueryRowContext(ctx, "SELECT session_id FROM "+table+" WHERE "+key+" = ?", id).Scan(&session)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("callmeter store %s: read the owner of %s %q: %w", t.path, table, id, err)
+	}
+	return session.Valid && session.String != t.owner, nil
+}
+
+func (t *Tx) othersCall(ctx context.Context, id string) (bool, error) {
+	return t.others(ctx, "calls", "tool_use_id", id)
+}
+
+func (t *Tx) othersRequest(ctx context.Context, id string) (bool, error) {
+	return t.others(ctx, "requests", "request_id", id)
 }
 
 // OnCommit runs f once the transaction has committed, never for one rolled
@@ -318,7 +347,7 @@ func (s *Store) BatchHeld(ctx context.Context, held func(), fn func(*Tx) error) 
 	if held != nil {
 		held()
 	}
-	wrapped := &Tx{tx: tx, path: s.path, complete: s.SchemaComplete()}
+	wrapped := &Tx{tx: tx, path: s.path, complete: s.SchemaComplete(), owner: s.owner}
 	if err := fn(wrapped); err != nil {
 		return errors.Join(err, tx.Rollback())
 	}
@@ -412,6 +441,9 @@ func (s *Store) ReplaceCommandParts(ctx context.Context, toolUseID string, parts
 // request or its delivered size sets its request's call results again
 // (refreshCallResults), and those of a request it no longer names.
 func (t *Tx) UpsertCall(ctx context.Context, c Call, mode Mode) error {
+	if other, err := t.othersCall(ctx, c.ToolUseID); other || err != nil {
+		return err
+	}
 	if !t.complete || (c.RequestID == nil && c.BytesDelivered == nil) {
 		return t.upsertCall(ctx, c, mode)
 	}
@@ -470,8 +502,12 @@ func (t *Tx) upsertCall(ctx context.Context, c Call, mode Mode) error {
 // UpsertRequest writes r's provided columns by request_id, then its
 // iterations (writeIterations).
 func (t *Tx) UpsertRequest(ctx context.Context, r Request, mode Mode) error {
+	if other, err := t.othersRequest(ctx, r.RequestID); other || err != nil {
+		return err
+	}
 	if !t.complete {
 		r.ThinkingTokens, r.APIRequestID, r.AccountUUID = nil, nil, nil
+		r.CostMicros, r.CostSource, r.QuerySource = nil, nil, nil
 	}
 	if err := t.upsert(ctx, "requests", "request_id", r.RequestID, r.columns(), mode); err != nil {
 		return err
@@ -486,8 +522,9 @@ func (t *Tx) UpsertRequest(ctx context.Context, r Request, mode Mode) error {
 }
 
 // priceRequest sets the cost of the stored request when it is written, at the
-// tokens the row holds after its merge. Claude Code's own price comes first:
-// a price the cost ledger gave (cost_source 'ledger') stays, and a ledger row
+// tokens the row holds after its merge. The program's own price comes first: one
+// omp gave (cost_source 'omp') stays; so does
+// a price the cost ledger gave (cost_source 'ledger'), and a ledger row
 // already stored under the request's API request id (a side call row, written
 // when the ledger line arrived before the request) gives its price and query
 // source to the request and goes, the transcript row being the call. Else the
@@ -513,7 +550,7 @@ func (t *Tx) priceRequest(ctx context.Context, requestID string) error {
 	if err != nil {
 		return fmt.Errorf("callmeter store %s: read request %q to price it: %w", t.path, requestID, err)
 	}
-	if source.String == SourceLedger {
+	if source.String == SourceLedger || source.String == CostSourceOmp {
 		return nil
 	}
 	if apiID.String != "" && apiID.String != requestID {
@@ -700,6 +737,9 @@ func (t *Tx) upsertWhere(
 // r.RequestID and recounts its calls (RecountRequest): a batch delivered twice,
 // once provisional and once resolved, counts its calls once.
 func (t *Tx) ResolveRequest(ctx context.Context, provisionalID string, r Request) error {
+	if other, err := t.othersRequest(ctx, r.RequestID); other || err != nil {
+		return err
+	}
 	if provisionalID == "" || r.RequestID == "" {
 		return fmt.Errorf(
 			"callmeter store %s: resolve request needs both keys, got %q -> %q",
@@ -937,6 +977,7 @@ func (t *Tx) settleRequest(ctx context.Context, r Request, toolUseIDs []string, 
 func (r Request) settleColumns(complete bool) []column {
 	if !complete {
 		r.ThinkingTokens, r.APIRequestID = nil, nil
+		r.CostMicros, r.CostSource, r.QuerySource = nil, nil, nil
 	}
 	columns := r.columns()
 	for i := range columns {
@@ -985,6 +1026,9 @@ const clearParseFaultsSQL = "DELETE FROM faults WHERE tool_use_id = ? AND stage 
 func (t *Tx) ReplaceCommandParts(ctx context.Context, toolUseID string, parts []CommandPart) error {
 	if toolUseID == "" {
 		return fmt.Errorf("callmeter store %s: replace command parts without a tool_use_id", t.path)
+	}
+	if other, err := t.othersCall(ctx, toolUseID); other || err != nil {
+		return err
 	}
 	if _, err := t.tx.ExecContext(ctx, "DELETE FROM command_parts WHERE tool_use_id = ?", toolUseID); err != nil {
 		return fmt.Errorf("callmeter store %s: clear command parts of %q: %w", t.path, toolUseID, err)

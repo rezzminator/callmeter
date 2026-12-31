@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/rezzminator/callmeter/internal/callmeter/cmdparse"
 )
 
 // The tools whose outcome OutcomeColumns reads.
@@ -137,12 +139,23 @@ func CommitFromText(c *Call, command, text string) {
 	if !gitCommitCommand.MatchString(command) {
 		return
 	}
-	for _, line := range strings.Split(text, "\n") {
+	if commits := CommitsIn(text); len(commits) > 0 {
+		c.CommitBranch, c.CommitSHA = &commits[0].Branch, &commits[0].SHA
+	}
+}
+
+// Commit is one commit a call made.
+type Commit struct{ Branch, SHA string }
+
+// CommitsIn lists the commits whose summaries text holds.
+func CommitsIn(text string) []Commit {
+	var commits []Commit
+	for line := range strings.Lines(text) {
 		if match := commitLine.FindStringSubmatch(line); match != nil {
-			c.CommitBranch, c.CommitSHA = Ptr(match[1]), Ptr(match[2])
-			return
+			commits = append(commits, Commit{Branch: match[1], SHA: match[2]})
 		}
 	}
+	return commits
 }
 
 // BashCommand is the command a Bash call's tool_input carries.
@@ -158,15 +171,12 @@ func BashCommand(input json.RawMessage) (string, error) {
 
 // TestRunnerOf names the test runner a shell command starts: go, pytest, npm,
 // pnpm, yarn, bun, vitest, jest or cargo, "" when none. It reads the first
-// segment (split on `;`, `&&`, `||`, `|`, `&` and a newline, never inside quotes)
-// whose leading words — after NAME=value assignments and env, timeout or nice
-// wrappers — are `go [-C dir] test`, `pytest`, `python[3] -m pytest`,
-// `{npm,pnpm,yarn,bun} [run] test`, `npm t`, `[npx ]{vitest,jest}` or
-// `cargo test`. A runner's name mentioned as an argument (`echo go test`) is
+// program (cmdparse.Programs) that is `go [-C dir] test`, `pytest`, `python[3]
+// -m pytest`, `{npm,pnpm,yarn,bun} [run] test`, `npm t`, `[npx ]{vitest,jest}`
+// or `cargo test`. A runner's name mentioned as an argument (`echo go test`) is
 // not a run.
 func TestRunnerOf(command string) string {
-	for _, segment := range shellSegments(command) {
-		words := leadingWords(segment)
+	for _, words := range cmdparse.Programs(command) {
 		if runner := runnerOfWords(words); runner != "" {
 			return runner
 		}
@@ -174,71 +184,9 @@ func TestRunnerOf(command string) string {
 	return ""
 }
 
-var (
-	assignment    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
-	pythonCommand = regexp.MustCompile(`^python3?(\.[0-9]+)?$`)
-)
+var pythonCommand = regexp.MustCompile(`^python3?(\.[0-9]+)?$`)
 
 func runnerOfWords(words []string) string {
-	// Wrapper options mirror env, timeout and nice in cmdparse/wrappers.go.
-unwrap:
-	for len(words) > 0 {
-		if assignment.MatchString(words[0]) {
-			words = words[1:]
-			continue
-		}
-		var valueShort string
-		var valueLong map[string]bool
-		var assigns, operand, dash bool
-		switch words[0] {
-		case "env":
-			valueShort, assigns, dash = "uCS", true, true
-			valueLong = map[string]bool{"--unset": true, "--chdir": true, "--split-string": true}
-		case "timeout":
-			valueShort, operand = "ks", true
-			valueLong = map[string]bool{"--kill-after": true, "--signal": true}
-		case "nice":
-			valueShort = "n"
-			valueLong = map[string]bool{"--adjustment": true}
-		default:
-			break unwrap
-		}
-		words = words[1:]
-		flags, operandSeen := true, false
-		skip := 0
-	options:
-		for skip < len(words) {
-			word := words[skip]
-			skip++
-			switch {
-			case flags && word == "--":
-				flags = false
-			case flags && dash && word == "-":
-			case flags && strings.HasPrefix(word, "--"):
-				name, _, hasValue := strings.Cut(word, "=")
-				if !hasValue && valueLong[name] && skip < len(words) {
-					skip++
-				}
-			case flags && len(word) > 1 && word[0] == '-':
-				for j := 1; j < len(word); j++ {
-					if strings.IndexByte(valueShort, word[j]) < 0 {
-						continue
-					}
-					if j == len(word)-1 && skip < len(words) {
-						skip++
-					}
-					break
-				}
-			case assigns && assignment.MatchString(word):
-			case operand && !operandSeen:
-				operandSeen = true
-			default:
-				skip--
-				break options
-			}
-		}
-		words = words[skip:]
-	}
 	at := func(i int) string {
 		if i < len(words) {
 			return words[i]
@@ -263,75 +211,4 @@ unwrap:
 		return "cargo"
 	}
 	return ""
-}
-
-// shellSegments splits command at the separators outside quotes.
-func shellSegments(command string) []string {
-	var segments []string
-	var current strings.Builder
-	var quote rune
-	escaped := false
-	for _, r := range command {
-		switch {
-		case escaped:
-			escaped = false
-		case r == '\\' && quote != '\'':
-			escaped = true
-		case quote != 0:
-			if r == quote {
-				quote = 0
-			}
-		case r == '\'' || r == '"':
-			quote = r
-		case r == ';' || r == '&' || r == '|' || r == '\n':
-			segments = append(segments, current.String())
-			current.Reset()
-			continue
-		}
-		current.WriteRune(r)
-	}
-	return append(segments, current.String())
-}
-
-// leadingWords splits one segment into words at whitespace outside quotes,
-// dropping the quote characters and the parentheses or braces a subshell or
-// group puts around a command.
-func leadingWords(segment string) []string {
-	var words []string
-	var current strings.Builder
-	var quote rune
-	escaped, inWord := false, false
-	flush := func() {
-		if word := strings.Trim(current.String(), "(){}"); inWord && word != "" {
-			words = append(words, word)
-		}
-		current.Reset()
-		inWord = false
-	}
-	for _, r := range segment {
-		switch {
-		case escaped:
-			escaped = false
-			current.WriteRune(r)
-			inWord = true
-		case r == '\\' && quote != '\'':
-			escaped = true
-		case quote != 0:
-			if r == quote {
-				quote = 0
-			} else {
-				current.WriteRune(r)
-			}
-		case r == '\'' || r == '"':
-			quote = r
-			inWord = true
-		case r == ' ' || r == '\t':
-			flush()
-		default:
-			current.WriteRune(r)
-			inWord = true
-		}
-	}
-	flush()
-	return words
 }

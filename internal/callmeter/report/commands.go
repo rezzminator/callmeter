@@ -171,7 +171,8 @@ func percentile(sorted []int64, p int) int64 {
 	return sorted[max(rank, 1)-1]
 }
 
-// Commands ranks Bash command shapes by bytes delivered.
+// Commands ranks the shapes of the commands Bash calls, and omp's Eval cells,
+// ran by bytes delivered. A cell that ran none is no command.
 func Commands(ctx context.Context, store *callmeter.Store, f Filter, nameOf NameOf) (*Table, error) {
 	n := newNames(nameOf)
 	parts, partNotes, err := loadParts(ctx, store, f)
@@ -182,18 +183,21 @@ func Commands(ctx context.Context, store *callmeter.Store, f Filter, nameOf Name
 	var unknown int64 // Bash calls with no delivered size
 	where, args := f.where()
 	err = query(ctx, store, "Bash calls",
-		`SELECT c.tool_use_id, c.bytes_delivered, COALESCE(c.bytes_real, c.bytes_delivered),
+		`SELECT c.tool_use_id, c.tool, c.bytes_delivered, COALESCE(c.bytes_real, c.bytes_delivered),
 		COALESCE(c.persisted_path, ''),
 		(SELECT COUNT(*) FROM calls r WHERE r.tool = 'Read' AND c.persisted_path IS NOT NULL
 			AND r.file_path = c.persisted_path AND r.file_path LIKE '%/tool-results/%'
 			AND r.session_id IS c.session_id AND r.agent_id IS c.agent_id AND r.ts >= c.ts)
-		FROM calls c WHERE c.tool = 'Bash' AND `+where, args,
+		FROM calls c WHERE c.tool IN ('Bash', 'Eval') AND `+where, args,
 		func(r rowSource) error {
-			var id, persisted string
+			var id, tool, persisted string
 			var delivered, realBytes *int64
 			var followUps int64
-			if err := r.Scan(&id, &delivered, &realBytes, &persisted, &followUps); err != nil {
+			if err := r.Scan(&id, &tool, &delivered, &realBytes, &persisted, &followUps); err != nil {
 				return err
+			}
+			if tool == evalTool && !runsCommand(parts[id]) {
+				return nil
 			}
 			key := callShape(parts[id])
 			s, ok := stats[key]

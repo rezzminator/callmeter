@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rezzminator/callmeter/internal/callmeter"
+	"github.com/rezzminator/callmeter/internal/omp/extension"
 	"github.com/rezzminator/callmeter/internal/outcome"
 	"github.com/rezzminator/callmeter/internal/paths"
 	"github.com/rezzminator/callmeter/internal/selfcheck"
@@ -119,6 +120,18 @@ func (lab *doctorLab) chat(session, cwd, last string, age time.Duration) {
 	lab.age(path, now.Add(-age))
 }
 
+// ompChat writes an omp home holding one chat that ran a minute ago, and
+// returns the home.
+func (lab *doctorLab) ompChat(session string) string {
+	home := filepath.Join(filepath.Dir(lab.logs), "user", ".omp", "agent")
+	lab.write(filepath.Join(home, "agent.db"), "")
+	path := lab.write(filepath.Join(home, "sessions", "-w", "2026_"+session+".jsonl"),
+		`{"type":"session","id":"`+session+`","timestamp":"2026-12-01T11:58:00Z","cwd":"/w"}`+"\n"+
+			`{"type":"message","id":"1","timestamp":"2026-12-01T11:59:00Z","message":{"role":"user"}}`+"\n")
+	lab.age(path, now.Add(-time.Minute))
+	return home
+}
+
 func TestWatchLines(t *testing.T) {
 	ms := now.UnixMilli()
 	for _, tc := range []struct {
@@ -152,6 +165,29 @@ func TestWatchLines(t *testing.T) {
 			"ok write-hold: the longest write since 2026-11-30T12:00:00Z held the lock 2500 ms, the limit 2500 ms",
 			"WARN self-check: not yet compared with transcripts — fix: run `callmeter selfcheck`",
 			"WARN redact-check: 1h0m0s ago: 2 values that must not be stored or logged — fix: run `callmeter redact`, then `callmeter redact --check`",
+		}},
+		{"an omp home without the extension", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			lab.ompChat("o-missed")
+		}, []string{
+			"WARN omp: no extension in {home}/../user/.omp/agent: its chats are recorded only when `callmeter omp ingest --all` runs — fix: callmeter omp install --home {home}/../user/.omp/agent",
+			"ok coverage: since 2026-11-30T12:00:00Z: 0 transcripts modified in window, 0 recorded, 0 unrecorded",
+		}},
+		{"an omp home with another version's extension", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			lab.write(extension.Path(lab.ompChat("o-missed")), "// callmeter's recorder for omp \nold\n")
+		}, []string{
+			"WARN omp: the extension in {home}/../user/.omp/agent is not this version's — fix: callmeter omp install --home {home}/../user/.omp/agent",
+			"WARN coverage: 1 chat changed since 2026-11-30T12:00:00Z never recorded, the latest o-missed in {home}/../user/.omp/agent (not-read) — fix: run `callmeter omp ingest --all`",
+		}},
+		{"an omp home with this version's extension", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
+			if err := extension.Install(lab.ompChat("o1")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.DB().Exec(`INSERT INTO sessions(session_id, engine, seat_dir, first_ts, last_ts) VALUES ('o1', 'omp', '/gone', ?1, ?1)`, ms-120_000); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{
+			"ok omp: the extension is installed and current in 1 omp home",
+			"ok coverage: since 2026-11-30T12:00:00Z: 1 transcripts modified in window, 1 recorded, 0 unrecorded",
 		}},
 		{"a recorded config dir that is gone holds no chat", func(t *testing.T, lab *doctorLab, store *callmeter.Store) {
 			if _, err := store.DB().Exec(`INSERT INTO sessions(session_id, seat_dir, first_ts, last_ts) VALUES ('s1', ?, ?2, ?2)`,
@@ -287,6 +323,9 @@ func TestWatchLines(t *testing.T) {
 			checks := []string{"modes", "last-event", "lost-events", "write-hold", "self-check", "redact-check"}
 			if strings.Contains(tc.want[0], " coverage: ") {
 				checks = []string{"coverage"}
+			}
+			if strings.Contains(tc.want[0], " omp: ") {
+				checks = []string{"omp", "coverage"}
 			}
 			var got []string
 			for _, line := range lab.run() {

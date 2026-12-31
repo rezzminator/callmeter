@@ -49,13 +49,24 @@ const SourceHook = "hook"
 // from a transcript, no hook (RecoverQuiet).
 const SourceTranscript = "transcript"
 
-// SourceLedger is the source of a requests row ingested from the cost ledger: a
-// call no transcript records (a side call), priced by Claude Code itself.
+// SourceLedger is the source of a requests row that is a side call, no part of
+// the conversation: one ingested from the cost ledger, which no transcript
+// records, priced by Claude Code itself, or one of omp's own (CostSourceOmp).
 const SourceLedger = "ledger"
 
-// CostSourceTable is the cost_source of a request priced from the embedded
-// price table; SourceLedger is that of one priced by Claude Code itself.
-const CostSourceTable = "table"
+// The cost_source of a request: CostSourceTable for one priced from the embedded
+// price table, CostSourceOmp for one omp priced itself; SourceLedger is that of
+// one Claude Code priced itself.
+const (
+	CostSourceTable = "table"
+	CostSourceOmp   = "omp"
+)
+
+// The sessions.engine of a chat: the program it ran in.
+const (
+	EngineClaude = "claude"
+	EngineOmp    = "omp"
+)
 
 // Fault stages: where a failure to record or parse happened. StageBinary and
 // StageTerminated rows come only from ingesting missed.log (IngestMissed):
@@ -389,7 +400,9 @@ CREATE TABLE IF NOT EXISTS unhooked_requests (
 	output_tokens INTEGER,
 	account_uuid TEXT,
 	home_dir TEXT,
-	api_request_id TEXT
+	api_request_id TEXT,
+	engine TEXT,
+	cost_usd_micros INTEGER
 );
 CREATE INDEX IF NOT EXISTS unhooked_requests_api_request_id ON unhooked_requests(api_request_id);
 CREATE TABLE IF NOT EXISTS unhooked_files (
@@ -397,6 +410,38 @@ CREATE TABLE IF NOT EXISTS unhooked_files (
 	ts INTEGER,
 	size INTEGER
 );
+CREATE TABLE IF NOT EXISTS call_files (
+	tool_use_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	ts INTEGER,
+	tool TEXT,
+	file_path TEXT,
+	file_bytes INTEGER,
+	file_bytes_before INTEGER,
+	lines_added INTEGER,
+	lines_removed INTEGER,
+	PRIMARY KEY (tool_use_id, seq)
+);
+CREATE INDEX IF NOT EXISTS call_files_path ON call_files(file_path);
+CREATE TABLE IF NOT EXISTS call_commits (
+	tool_use_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	ts INTEGER,
+	commit_sha TEXT,
+	commit_branch TEXT,
+	PRIMARY KEY (tool_use_id, seq)
+);
+CREATE TABLE IF NOT EXISTS omp_files (
+	file_id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL,
+	path TEXT NOT NULL,
+	size INTEGER NOT NULL,
+	mtime INTEGER NOT NULL,
+	read_to INTEGER NOT NULL,
+	last_entry TEXT NOT NULL,
+	state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS omp_files_session ON omp_files(session_id);
 CREATE TABLE IF NOT EXISTS request_iterations (
 	request_id TEXT NOT NULL,
 	seq INTEGER NOT NULL,
@@ -536,7 +581,14 @@ type Store struct {
 	schemaErr error
 	// retention is how long the store keeps rows; 0 keeps them forever (SetRetention).
 	retention time.Duration
+	owner     string // OnlyFor
 }
+
+// OnlyFor binds every batch from here on to the calls and requests of session:
+// one that is another session's stays as it is. A program that can take over
+// another's chat, ids and all, writes under it (omp). It is not for a store
+// used by several goroutines.
+func (s *Store) OnlyFor(session string) { s.owner = session }
 
 // SchemaComplete reports whether every table, column and index of schema is
 // present; false only when an open could not add them (a busy store), and a
@@ -1031,10 +1083,12 @@ const callsExpired = "COALESCE(ts, (SELECT r.ts FROM requests r WHERE r.request_
 // pruneTable); any row with no timestamp has no age and stays. missed_counters
 // is not one of them: it says how far missed.count was read, and never ages;
 // nor are ledger_files, ledger_calls and ledger_holds, which say how far the
-// cost ledger and its transcripts were read, and go with their file.
+// cost ledger and its transcripts were read, and go with their file, nor
+// omp_files, which says how far each omp session file was read: a pruned one
+// would be recorded again whole.
 // request_iterations follows requests, its rows aging with their request, the
-// way command_parts ages with its call. command_parts goes last: its rows age
-// with their call. Phase 1 copies a part whose call
+// way command_parts, call_files and call_commits age with their call. command_parts goes
+// last: its rows age with their call. Phase 1 copies a part whose call
 // is expiring or already gone, and phase 2, running after the calls are
 // deleted, removes the parts whose call is gone: an orphan has no cutoff of its
 // own.
@@ -1068,14 +1122,18 @@ var pruneTables = []pruneTable{
 	{name: "stop_hooks", verb: "IGNORE", key: []string{"entry_id"}, expired: "ts < ?"},
 	{name: "stop_hook_runs", verb: "IGNORE", key: []string{"entry_id", "seq"}, expired: "ts < ?"},
 	{name: "turn_durations", verb: "IGNORE", key: []string{"entry_id"}, expired: "ts < ?"},
-	{
-		name:    "command_parts",
-		verb:    "IGNORE",
-		key:     []string{"tool_use_id", "seq"},
-		expired: "tool_use_id NOT IN (SELECT tool_use_id FROM calls)",
-		archived: "tool_use_id NOT IN (SELECT tool_use_id FROM calls) OR tool_use_id IN (SELECT tool_use_id FROM calls WHERE " +
-			callsExpired + ")",
-	},
+	ofCalls("call_files"),
+	ofCalls("call_commits"),
+	ofCalls("command_parts"),
+}
+
+// ofCalls is a table whose rows are parts of a call.
+func ofCalls(name string) pruneTable {
+	const orphan = "tool_use_id NOT IN (SELECT tool_use_id FROM calls)"
+	return pruneTable{
+		name: name, verb: "IGNORE", key: []string{"tool_use_id", "seq"}, expired: orphan,
+		archived: orphan + " OR tool_use_id IN (SELECT tool_use_id FROM calls WHERE " + callsExpired + ")",
+	}
 }
 
 // archivePredicate is the predicate of the rows phase 1 copies.

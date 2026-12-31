@@ -2,6 +2,7 @@ package callmeter
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -240,5 +241,107 @@ func TestIngestUnhookedCountsTheTranscriptsMarkedBeforeAFailure(t *testing.T) {
 	summary, err := store.IngestUnhooked(ctx, UnhookedSearch{Roots: []string{root}, Since: time.Now().Add(-time.Hour), Budget: time.Minute})
 	if marked := count(t, store, "unhooked_files"); err == nil || marked != 1 || summary.Files != marked {
 		t.Errorf("a cut ingest = %+v, %v with %d transcripts marked read; want an error and that 1 counted", summary, err, marked)
+	}
+}
+
+// TestIngestUnhookedTakesTheAccountALaterPinNames: a pin written after an answer
+// was read corrects the account that answer was given.
+func TestIngestUnhookedTakesTheAccountALaterPinNames(t *testing.T) {
+	store := openTestStore(t)
+	week := int64(600_000_000)
+	home := ompHistory(t, []any{int64(1), "anthropic", "acct-1", "anthropic:7d", "Claude 7 Day", "7 Day", 0.4, week},
+		[]any{int64(1), "anthropic", "acct-2", "anthropic:7d", "Claude 7 Day", "7 Day", 0.4, week})
+	pin := func(entry, account string) string {
+		return fmt.Sprintf(`{"type":"credential_pin","id":%q,"timestamp":"2026-09-20T10:00:06.000Z","provider":"anthropic","hash":"%x"}`+"\n", entry,
+			sha256.Sum256([]byte(strings.Join([]string{"anthropic", account, "", "", ""}, "\x00"))))
+	}
+	reply := func(entry string) string {
+		return fmt.Sprintf(`{"type":"message","id":%q,"timestamp":"2026-09-20T10:00:05.000Z","message":{"role":"assistant","provider":"anthropic",`+
+			`"model":"claude-opus-5-5","responseId":%q,"stopReason":"stop","content":[],"usage":{"input":1,"output":5,"cost":{"total":0.25}}}}`+"\n", entry, "resp-"+entry)
+	}
+	path := filepath.Join(home, "sessions", "-w", "2026-09-20T10-00-00-000Z_new.jsonl")
+	text := `{"type":"session","version":3,"id":"new","timestamp":"2026-09-20T10:00:00.000Z","cwd":"/w"}` + "\n" + reply("e1") + pin("p1", "acct-1") + reply("e2")
+	for _, c := range []struct{ more, want string }{
+		{"", "resp-e1 acct-1,resp-e2 acct-1"},
+		{pin("p2", "acct-2"), "resp-e1 acct-1,resp-e2 acct-2"},
+	} {
+		text += c.more
+		writeFile(t, path, text)
+		if _, err := store.IngestUnhooked(context.Background(), UnhookedSearch{Roots: []string{home}, Since: time.Now().Add(-time.Hour), Budget: time.Minute}); err != nil {
+			t.Fatal(err)
+		}
+		if got := keys(t, store.DB(), "SELECT request_id || ' ' || COALESCE(account_uuid, '-') FROM unhooked_requests ORDER BY 1"); got != c.want {
+			t.Errorf("accounts = %s, want %s", got, c.want)
+		}
+	}
+}
+
+// TestIngestUnhookedCountsADiscardedReplyOnce: omp may take an answer out of its
+// file and write its usage again as a side call of another id.
+func TestIngestUnhookedCountsADiscardedReplyOnce(t *testing.T) {
+	store := openTestStore(t)
+	home := ompHistory(t)
+	path := filepath.Join(home, "sessions", "-w", "2026-09-20T10-00-00-000Z_new.jsonl")
+	const usage = `"provider":"anthropic","model":"claude-opus-5-5","stopReason":"stop","usage":{"input":1,"output":5,"cacheRead":2,"cacheWrite":3,"cost":{"total":0.25}}`
+	reply := func(entry, second string) string {
+		return `{"type":"message","id":"` + entry + `","timestamp":"2026-09-20T10:00:0` + second + `.000Z","message":{"role":"assistant","content":[],"responseId":"resp-` + entry + `",` + usage + "}}\n"
+	}
+	head := `{"type":"session","version":3,"id":"new","timestamp":"2026-09-20T10:00:00.000Z","cwd":"/w"}` + "\n" + reply("e1", "4")
+	for _, c := range []struct{ text, want string }{
+		{head + reply("e2", "5"), "resp-e1,resp-e2"},
+		{head + `{"type":"model_usage","id":"e3","timestamp":"2026-09-20T10:00:05.000Z","purpose":"discarded-turn",` + usage + "}\n", "new:e3,resp-e1"},
+	} {
+		writeFile(t, path, c.text)
+		if _, err := store.IngestUnhooked(context.Background(), UnhookedSearch{Roots: []string{home}, Since: time.Now().Add(-time.Hour), Budget: time.Minute}); err != nil {
+			t.Fatal(err)
+		}
+		if got := keys(t, store.DB(), "SELECT request_id FROM unhooked_requests ORDER BY 1"); got != c.want {
+			t.Errorf("requests = %s, want %s", got, c.want)
+		}
+	}
+}
+
+// TestIngestUnhookedReadsTheOmpChatsNothingRecorded: an omp home is found by its
+// folder and database; its unrecorded chats' requests, a sub-agent's and a side
+// call's among them, come with their own account and omp's own price, and its
+// limits are imported. A recorded chat is left alone.
+func TestIngestUnhookedReadsTheOmpChatsNothingRecorded(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	home := ompHistory(t, []any{int64(3_600_000), "anthropic", "acct-1", "anthropic:7d", "Claude 7 Day", "7 Day", 0.4, int64(600_000_000)})
+	reply := func(entry, response, stop string, output int) string {
+		return fmt.Sprintf(`{"type":"message","id":%q,"timestamp":"2026-09-20T10:00:05.000Z","message":{"role":"assistant","provider":"anthropic","credentialId":1,`+
+			`"model":"claude-opus-5-5","responseId":%q,"stopReason":%q,"content":[{"type":"text","text":"private words"}],`+
+			`"usage":{"input":10,"output":%d,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.25}}}}`+"\n", entry, response, stop, output)
+	}
+	head := func(id string) string {
+		return `{"type":"title","v":1,"title":"private title","pad":""}` + "\n" +
+			`{"type":"session","version":3,"id":"` + id + `","timestamp":"2026-09-20T10:00:00.000Z","cwd":"/w"}` + "\n"
+	}
+	chat := filepath.Join(home, "sessions", "-w", "2026-09-20T10-00-00-000Z_new")
+	writeFile(t, chat+".jsonl", head("new")+reply("e1", "resp-1", "stop", 5)+
+		`{"type":"model_usage","id":"e2","timestamp":"2026-09-20T10:00:06.000Z","purpose":"title","provider":"anthropic","model":"claude-haiku-5-5",`+
+		`"usage":{"input":3,"output":2,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.01}}}`+"\n")
+	writeFile(t, filepath.Join(chat, "Anna.jsonl"), head("anna")+reply("e1", "resp-2", "stop", 7))
+	writeFile(t, filepath.Join(home, "sessions", "-w", "2026-09-20T10-00-00-000Z_known.jsonl"), head("known")+reply("e1", "resp-3", "stop", 9))
+	if _, err := store.DB().Exec("INSERT INTO requests (request_id, session_id, ts, seat_dir) VALUES ('resp-3', 'known', 1, ?)", home); err != nil {
+		t.Fatal(err)
+	}
+	search := UnhookedSearch{Roots: []string{home}, Since: time.Now().Add(-time.Hour), Budget: time.Minute}
+	for i, want := range []string{
+		"{Homes:0 Files:1 Unreadable:0 Closed:0 Partial:0 Stopped:false Missing:[] Unrecorded:0}",
+		"{Homes:0 Files:0 Unreadable:0 Closed:0 Partial:0 Stopped:false Missing:[] Unrecorded:0}",
+	} {
+		summary, err := store.IngestUnhooked(ctx, search)
+		if got := fmt.Sprintf("%+v", summary); err != nil || got != want {
+			t.Fatalf("ingest %d = %s, %v; want %s", i+1, got, err, want)
+		}
+	}
+	if got, want := keys(t, store.DB(), "SELECT request_id || ' ' || session_id || ' ' || engine || ' ' || account_uuid || ' ' || output_tokens || ' ' || cost_usd_micros FROM unhooked_requests ORDER BY 1"),
+		"new:e2 new omp acct-1 2 10000,resp-1 new omp acct-1 5 250000,resp-2 new omp acct-1 7 250000"; got != want {
+		t.Errorf("rows = %s, want %s", got, want)
+	}
+	if got := keys(t, store.DB(), "SELECT account_uuid || ' ' || meter || ' ' || CAST(used_percentage AS INTEGER) FROM meter_readings"); got != "acct-1 seven_day 40" {
+		t.Errorf("readings = %s, want the home's one", got)
 	}
 }

@@ -3,7 +3,7 @@
 // stdout, `{ok|WARN|FAIL} {check}: {text}[ — fix: {fix}]`, read-only. The
 // shared base comes first (log-dir, errors, warnings, lock, log-size), then
 // callmeter's own (store, config, missed, binary), then the watch's
-// (default-logs, disk, modes, last-event, lost-events, write-hold, coverage,
+// (default-logs, omp, disk, modes, last-event, lost-events, write-hold, coverage,
 // self-check, redact-check).
 //
 // Entry points:
@@ -125,6 +125,11 @@ var events = map[string]event{
 	"classify-failed":                {Warn, "the msg names the cause"},
 	"redact-failed":                  {Warn, "the msg names the cause; rerun `callmeter redact`"},
 	"redact-check-failed":            {Warn, "the store and logs were not checked; the msg names the cause"},
+	"omp-panic":                      {Fail, "a callmeter bug: report the row's msg with the plugin version"},
+	"omp-ingest-failed":              {Warn, "an omp chat was not read to its end; the next read goes on from there, or run `callmeter omp ingest --all`; the msg names the cause"},
+	"omp-ingest-partial":             {Warn, "an omp chat was recorded with less; the msg names the line or value left out"},
+	"omp-extension-failed":           {Warn, "the omp extension was not written or removed; the msg names the cause"},
+	"omp-failed":                     {Warn, "the msg names the cause; rerun the command"},
 	"trace-panic":                    {Fail, "a callmeter bug: report the row's msg with the plugin version"},
 	"trace-failed":                   {Warn, "the msg names the cause; rerun `callmeter trace {id}`"},
 	"reconcile-failed":               {Warn, "the comparison with transcripts did not run; the msg names the cause, rerun `callmeter reconcile`"},

@@ -25,7 +25,7 @@ func weekOf(n int) time.Time { return reset.Add(-time.Duration(n+1) * 7 * 24 * t
 // usageOf builds one machine's usage in a test.
 type usageOf struct{ Usage }
 
-func machine(host string) *usageOf { return &usageOf{Usage{Host: host}} }
+func machine(host string) *usageOf { return &usageOf{Usage{Host: host, OMP: true}} }
 
 // climb spends usd in 200 equal steps from hour `from` to `to` of the week, the meter
 // going from pct `low` to `high` with it, read at every point unless every
@@ -92,8 +92,8 @@ func weekly(t *testing.T, usages ...*usageOf) *Table {
 }
 
 func TestWeeklyLimitAnswersEachTrap(t *testing.T) {
-	const counted = "counted: Claude Code on mac; use on any other machine or on claude.ai fills the meter unseen, so name each machine you use"
-	const both = "counted: Claude Code on mac, box; use on any other machine or on claude.ai fills the meter unseen, so name each machine you use"
+	const counted = "counted: Claude Code and omp on mac; use on any other machine or on claude.ai fills the meter unseen, so name each machine you use"
+	const both = "counted: Claude Code and omp on mac, box; use on any other machine or on claude.ai fills the meter unseen, so name each machine you use"
 	usual := "|usual limit|$2,000 a week, range $1,800 to $2,200, from 3 weeks"
 	past := func() *usageOf { return machine("mac").cleanWeeks(acctA, 1440, 1600, 1760) }
 	for _, test := range []struct {
@@ -246,7 +246,7 @@ func TestWeeklyLimitAnswersEachTrap(t *testing.T) {
 				"|spent|at least $0.00 so far",
 				"|limit now|no spend is counted for it: 0% to 40%, 2026-09-17 12:00 to 2026-09-21 16:00, $0.00 (since the week began)",
 				"|left|at least about $1,200 at the usual rate"},
-			notes: []string{"account aaaa1111: its meter rose this week with no spend counted for it: that use was on another machine or claude.ai", counted},
+			notes: []string{"account aaaa1111: its meter rose this week with no spend counted for it: that use was on another machine, or outside Claude Code and omp", counted},
 		},
 		{
 			name: "a stray reset time, a late idle reading, and spend after the last reading",
@@ -544,7 +544,7 @@ func TestAccountSpendCountsASideCallOnce(t *testing.T) {
 		exec(t, store, `INSERT INTO unhooked_requests (request_id, ts, model, input_tokens, output_tokens, account_uuid, home_dir, api_request_id)
 			VALUES (?, ?, 'claude-opus-5-5', 1, 1, 'a', '/sandbox', ?)`, "msg_"+id, ms(time.Hour), id)
 	}
-	spends, err := loadSpends(context.Background(), store, spendQuery{From: ms(2 * time.Hour), To: ms(time.Minute), Account: "a"})
+	spends, _, err := loadSpends(context.Background(), store, spendQuery{From: ms(2 * time.Hour), To: ms(time.Minute), Account: "a"})
 	if err != nil {
 		t.Fatalf("loadSpends: %v", err)
 	}
