@@ -43,6 +43,8 @@
 # stdin to stdout unchanged, so the status line command piped after it still
 # draws, writes `callmeter: binary unavailable: {reason}` to stderr, leaves the
 # same missed.log line with the event `meter` and no id, and exits 0.
+# Help never downloads, stamps the cache or records a missed event. Without
+# a binary it shows the short command reference shipped here.
 # Under any other subcommand a failure is `callmeter: binary unavailable: {reason}`
 # on stderr and exit 1. There is no `set -e`: every failure goes through fail().
 
@@ -52,6 +54,27 @@ case ${1-} in
   doctor) mode=doctor ;;
   meter) mode=meter ;;
 esac
+
+# Only the binary parses commands. Recognize discovery before the wrapper's
+# own side effects; never mistake an option value or a literal for a request.
+wants_help() {
+  case ${1-} in
+    help|-h|--help|-help|--h) return 0 ;;
+    omp|report|hook|meter|install-ping|selfcheck|version)
+      if [ "${2-}" = help ]; then return 0; fi ;;
+  esac
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --) break ;;
+      -h|--help|-help|--h) return 0 ;;
+      --since|-since|--project|-project|--agent-type|-agent-type|--session|-session|--limit|-limit|--view|-view|--op|-op|--from|-from|--home|-home|--rules|--sample|-sample|--seed|-seed|--projects|-projects)
+        if [ "$#" -gt 1 ]; then shift; fi ;;
+    esac
+    shift
+  done
+  return 1
+}
+if wants_help "$@"; then mode=help; fi
 
 # Cleanup state: the lock file this run holds and its temp download.
 held=
@@ -251,6 +274,23 @@ say_unrunnable() {
 }
 
 fail() {
+  if [ "$mode" = help ]; then
+    printf '%s\n' 'usage: callmeter COMMAND [options]
+  report TOPIC [--since D] [--json]   e.g. callmeter report weekly-limit
+  trace ID [--json]                   show a chat, agent, call or request
+  omp ingest [--home DIR] [FILE | --all]
+  omp install [--home DIR]            install live recording
+  omp uninstall [--home DIR]          remove live recording
+  hook | meter                        read hook or status-line JSON on stdin
+  import-readings [FILE]              import JSON lines from a file or stdin
+  classify [--rules FILE]             label JSON lines on stdin
+  install-ping                        send the anonymous install count
+  redact [--check]                    rewrite stored data or check only
+  reconcile --session ID | --sample N
+  selfcheck | backfill | doctor | version | help'
+    printf 'Full command help needs the binary (%s). Run "%s" version to install it, then retry with --help.\n' "$1" "$0"
+    exit 0
+  fi
   if [ "$mode" = hook ]; then
     log_missed "$1"
     say_unrunnable
@@ -362,7 +402,7 @@ stamp_version() {
 # run_cached ARGS...: runs the installed binary of this version after
 # refreshing its stamp; it does not return.
 run_cached() {
-  if [ "$mode" != doctor ]; then
+  if [ "$mode" != doctor ] && [ "$mode" != help ]; then
     stamp_version
   fi
   run_bin "$target" "$@"
@@ -373,8 +413,8 @@ if [ -f "$target" ] && [ -x "$target" ]; then
   run_cached "$@"
 fi
 
-# The status line pass-through never downloads.
-if [ "$mode" = meter ]; then
+# Neither status line pass-through nor help triggers an installation.
+if [ "$mode" = meter ] || [ "$mode" = help ]; then
   fail "no callmeter binary for the plugin $version at $target"
 fi
 

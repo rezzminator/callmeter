@@ -149,7 +149,7 @@ var Ops = func() map[string]string {
 var Uncounted = map[string]string{
 	"doctor":  "it reads the outcomes and prints its own answer",
 	"version": "it prints one constant",
-	"help":    "it prints one constant",
+	"help":    "it prints usage without running the command",
 }
 
 // OpOf is the operation a missed.log line's second field names: a hook event,

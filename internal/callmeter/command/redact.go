@@ -23,10 +23,9 @@ import (
 const RedactUsage = `usage: callmeter redact [--check]
   --check: read the text columns of the store and of archive.db, and both logs,
   for an email address, a secret's shape or a field never declared, and print
-  where and how many, never the value; changes nothing. In the store a secret starts a token and has 16 or
-  more characters after its prefix, and an address in a command or a path is not
-  counted: those are stored as typed. Nothing --check finds is ever written: a finding was stored by an
-  older version, or is a bug
+  where and how many, never the value. Save the check summary for doctor and reports
+  without rewriting the data. In the store a secret starts a token and has 16 or more
+  characters after its prefix. Email addresses in commands and paths are not counted.
   without it: remove what --check finds, for good, then check again. Rows are
   rewritten as they are written today (heredoc bodies and
   secrets cut out of Bash commands, free text and tool output replaced by its size), in

@@ -33,23 +33,24 @@ import (
 var version = "dev"
 
 const usage = `usage: callmeter {hook|meter|import-readings|install-ping|report|trace|classify|redact|reconcile|selfcheck|backfill|omp|doctor|version|help}
-  hook      record the hook payload on stdin into the call store
-  meter     pass the status line payload on stdin through to stdout and record its usage meters; always exits 0
-  import-readings  store past usage-meter readings from a JSON-lines file or stdin; a repeat adds nothing
-  install-ping  send the anonymous install count, at most once a UTC day; always exits 0
-  report    print a report over the call store
-  trace     print one chat, agent, call or request: its rows, faults and log rows in time order
-  classify  label the tool calls on stdin by what they did (edit, test, git, ...), optionally with a rules file; only its own run is counted in the store
-  redact    rewrite the rows already stored under the privacy rules (never automatic)
-  reconcile  compare one chat (--session) or a random sample (--sample) with the transcripts
-  selfcheck  the weekly self check: backfill, reconcile --sample 20, redact --check (the hooks start it)
-  backfill  fill the columns of rows stored before them, in small writes; safe to run again
-  omp       record omp (Oh My Pi) chats: ingest their session files, install or uninstall the extension that does it live
-  doctor    check the plugin's health: one ok|WARN|FAIL line per check, read-only
-  version   print the version
-  help      print this text
+  hook                      record a Claude Code hook event from stdin
+  meter                     pass status-line JSON through and record usage meters
+  import-readings [FILE]    import usage readings from JSON lines (default: stdin)
+  install-ping              enable marketplace updates and send the daily install count
+  report TOPIC [options]    report on the store; weekly usage: callmeter report weekly-limit
+  trace ID [--json]         follow a chat, agent, call or request in time order
+  classify [--rules FILE]   label tool calls from JSON lines on stdin
+  redact [--check]          permanently rewrite stored data, or check only
+  reconcile                 compare transcripts: --session ID or --sample N
+  selfcheck                 run backfill, reconcile --sample 20 and redact --check
+  backfill [--limit N]      fill older rows in small writes
+  omp {ingest|install|uninstall}  record omp chats or manage the live extension
+  doctor [--since RFC3339]  check plugin health without making changes
+  version                   print the binary version
+  help [COMMAND [TOPIC]]    or use callmeter COMMAND [TOPIC] --help
 
-` + command.Usage
+usage: callmeter report TOPIC [options]
+  List topics: callmeter report --help`
 
 // hook is the hook entry; a variable so a test can make it panic.
 var hook = hookentry.Callmeter
@@ -80,7 +81,7 @@ func main() {
 	} else if os.Getenv(hookentry.HandedOverLossEnv) != "" {
 		syscall.CloseOnExec(3) // the held line's lock is this run's alone, not its children's
 	}
-	if len(os.Args) > 1 && os.Args[1] == "redact" { // it reads the whole store beside busy chats
+	if len(os.Args) > 1 && os.Args[1] == "redact" && (len(os.Args) == 2 || len(os.Args) == 3 && os.Args[2] == "--check") {
 		selfcheck.LowestPriority(pluginlog.With(context.Background(), pluginlog.Open(version, os.Getenv, os.Stderr).Bind("")))
 	}
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
@@ -90,6 +91,9 @@ func main() {
 // after the program name. It returns the exit code: `hook` always 0, `report`
 // 0, 1 (a failure or a panic) or 2 (a usage error). Other usage errors return 2.
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.Getenv) int {
+	if code, handled := discovery(args, stdout, stderr); handled {
+		return code
+	}
 	log := pluginlog.Open(version, getenv, stderr)
 	if len(args) > 0 {
 		switch args[0] {
@@ -136,13 +140,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv paths.
 		case "version":
 			fmt.Fprintf(stdout, "callmeter %s\n", version)
 			return 0
-		case "help", "-h", "--help":
-			fmt.Fprintln(stdout, usage)
-			return 0
 		}
 		command.Say(stderr, "callmeter: unknown command %q", args[0])
 	}
-	command.Say(stderr, "%v", usage)
+	command.Say(stderr, "%s", usage)
 	log.Record(pluginlog.Row{Level: "info", Event: "usage-refused", Msg: "unknown or missing command", Where: "cmd/callmeter/main.go#run"})
 	return 2
 }

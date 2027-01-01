@@ -618,6 +618,25 @@ func TestCacheHitRunsTheCachedBinary(t *testing.T) {
 	}
 }
 
+func TestHelpNeverInstallsOrRefreshesTheCache(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	for _, args := range [][]string{{"hook", "--help"}, {"meter", "-h"}, {"install-ping", "--help"}, {"help", "omp"}, {"report", "weekly-limit", "--help"}} {
+		res := r.run("private payload", nil, args...)
+		if res.code != 0 || res.stderr != "" || !strings.HasPrefix(res.stdout, "usage: callmeter") || strings.Contains(res.stdout, "private payload") {
+			t.Errorf("%q = %+v", args, res)
+		}
+	}
+	if _, err := os.Stat(r.home); !errors.Is(err, os.ErrNotExist) || r.hits.Load() != 0 {
+		t.Fatalf("help touched cache or downloaded: stat %v, hits %d", err, r.hits.Load())
+	}
+	r.seed(version, fakeBinary)
+	res := r.run("", nil, "omp", "install", "--help")
+	assertEqual(t, "cached help", res.stdout, "fake-callmeter args=omp install --help stdin=\n")
+	if _, err := os.Stat(r.stampPath(version)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("help refreshed the version stamp: %v", err)
+	}
+}
+
 // The doctor never downloads: with no binary for this version it prints the
 // contract's FAIL line on stdout and exits 0, the server untouched.
 func TestDoctorWithoutABinaryPrintsOneFailLine(t *testing.T) {

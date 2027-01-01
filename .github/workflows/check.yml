@@ -21,6 +21,7 @@ env:
   # from go.mod.
   CLAUDE_CODE_VERSION: "2.1.355"
   NODE_VERSION: "22"
+  BUN_VERSION: "1.3.14"
 
 jobs:
   check:
@@ -40,8 +41,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - name: install Claude Code
-        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+      - name: install Claude Code and Bun for the omp extension tests
+        run: |
+          npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "bun@${BUN_VERSION}"
+          bun --version
       - name: leak scan, gofmt, vet, test, validate the plugin
         # Only a writer of this repository can start this run, so the private leak terms reach it.
         env:

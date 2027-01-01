@@ -405,6 +405,16 @@ export function words(text: string): string[] {
 	return Array.from(text.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g), match => match[1] ?? match[2] ?? match[3]);
 }
 
+function reportHelp(args: string[]): boolean {
+	if (args[0] === "help") return true;
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === "--") break;
+		if (/^--?h(elp)?$/.test(args[i])) return true;
+		if (/^--?(since|project|agent-type|session|limit|view|op|from)$/.test(args[i])) i++;
+	}
+	return false;
+}
+
 export default function (pi: Api) {
 	const home = pi.pi.getAgentDir();
 	void binary();
@@ -534,12 +544,20 @@ export default function (pi: Api) {
 		};
 		const bin = await binary();
 		if (!bin) return show("callmeter: no installed version of callmeter knows omp", "error");
-		// What this chat did so far belongs in the report.
-		const chat = place(ctx).chat;
-		const last = chat.run ?? chat.working;
-		finish(home, chat);
-		if (last) await Promise.race([last.done, new Promise(settle => setTimeout(settle, REPORT_WAIT_MS).unref())]);
-		const result = await run(bin, ["report", ...topic, ...words(args)], ctx.cwd);
+		const argv = [...topic, ...words(args)];
+		// A real report needs this chat up to date; help must not trigger an ingest.
+		if (!reportHelp(argv)) {
+			const chat = place(ctx).chat;
+			const last = chat.run ?? chat.working;
+			finish(home, chat);
+			if (last) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				const timer = setTimeout(resolve, REPORT_WAIT_MS).unref();
+				await Promise.race([last.done, promise]);
+				clearTimeout(timer);
+			}
+		}
+		const result = await run(bin, ["report", ...argv], ctx.cwd);
 		if (result.code === 0) show(result.stdout.trimEnd(), "info");
 		else show(result.stderr.trimEnd() || `callmeter report ended with ${result.code}`, "error");
 	};

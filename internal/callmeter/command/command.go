@@ -29,15 +29,27 @@ import (
 
 // Usage is the report action's usage text.
 const Usage = `usage: callmeter report {files|writes|commands|context|sequences|faults|sessions|prompts|effort|tokens|agents|outcomes|coverage|events|compactions|cost|hooks|turns|resumes|waiting|cache|meter|recording|weekly-limit} [--since D] [--project P]
-                       [--agent-type T] [--session S] [--limit N] [--view V] [--json]
-  --since D         a duration (7d, 24h) or a date (2026-09-01); default: the whole store, or with retention_days set in config.json its retention window, which also floors it
+                       [--agent-type T] [--session S] [--limit N] [--view V] [--op O] [--json]
+  --since D         a duration (7d, 24h) or a date (2026-09-01); default: the whole store within retention
+  --project P       working directory P or below
+  --agent-type T    calls by this agent type
+  --session S       one session ID
+  --limit N         rows per table (default 25)
   --op O            recording only: one operation, such as hook.Stop or report.cost
   --view V          cost only: chat (default), agent or call
   --json            one JSON object on stdout instead of the text table
-  weekly-limit [HOST ...] [--from FILE] [--export]
-                    HOST: another machine to count, by its ssh name, beside those in config.json's hosts; --since defaults to 10 weeks
-  --from FILE       weekly-limit only: count another machine's saved export; repeatable
-  --export          weekly-limit only: print this machine's usage for another one's report instead of the table`
+  For topic-specific options: callmeter report TOPIC --help
+
+` + weeklyUsage
+
+const weeklyUsage = `usage: callmeter report weekly-limit [HOST ...] [--from FILE] [--since D] [--json]
+       callmeter report weekly-limit --export [--since D]
+  Estimate each account's weekly limit, spend and remaining usage in API list dollars.
+  HOST              another machine to count over ssh, in addition to configured hosts
+  --from FILE       count a saved export from another machine; repeatable
+  --since D         duration or date (default: 10 weeks unless retention is set)
+  --json            print the report as JSON
+  --export          export only local usage for another machine's --from`
 
 type topicFunc func(context.Context, *callmeter.Store, report.Filter, report.NameOf) (*report.Table, error)
 
@@ -50,6 +62,30 @@ var topics = map[string]topicFunc{
 	"resumes": report.Resumes, "waiting": report.Waiting, "cache": report.Cache, "meter": report.Meter,
 	"recording": report.Recording,
 	weeklyTopic: report.WeeklyLimit,
+}
+
+// TopicUsage gives only the options a topic can apply, or "" for an unknown topic.
+func TopicUsage(topic string) string {
+	if topics[topic] == nil {
+		return ""
+	}
+	if topic == weeklyTopic {
+		return weeklyUsage
+	}
+	var text strings.Builder
+	fmt.Fprintf(&text, "usage: callmeter report %s [options]", topic)
+	flags, _ := newFlags("callmeter report", io.Discard)
+	flags.VisitAll(func(f *flag.Flag) {
+		if f.Name == "export" || f.Name == "from" || !report.Applicable(topic, f.Name) {
+			return
+		}
+		name, desc := flag.UnquoteUsage(f)
+		if name != "" {
+			name = " " + name
+		}
+		fmt.Fprintf(&text, "\n  %-20s %s", "--"+f.Name+name, desc)
+	})
+	return text.String()
 }
 
 // Topic is the topic args, starting with "report", ask for; "" when they name
@@ -102,7 +138,7 @@ func newFlags(name string, stderr io.Writer) (*flag.FlagSet, *flagValues) {
 	flags.StringVar(&values.session, "session", "", "calls in this session")
 	flags.IntVar(&values.limit, "limit", report.DefaultLimit, "rows per table")
 	flags.StringVar(&values.view, "view", "", "cost only: chat (default), agent or call")
-	flags.StringVar(&values.op, "op", "", "recording only: one operation")
+	flags.StringVar(&values.op, "op", "", "one operation, such as hook.Stop or report.cost")
 	flags.BoolVar(&values.json, "json", false, "one JSON object on stdout instead of the text table")
 	flags.BoolVar(&values.export, "export", false, "weekly-limit only: print this machine's usage for another one's report")
 	flags.Func("from", "weekly-limit only: count another machine's saved export; repeatable", func(path string) error {

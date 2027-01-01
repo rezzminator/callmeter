@@ -21,17 +21,32 @@ import (
 	"github.com/rezzminator/callmeter/internal/pluginlog"
 )
 
-// Usage is the command's usage text.
-const Usage = `usage: callmeter omp ingest [--home DIR] [FILE | --all]
-       callmeter omp {install|uninstall} [--home DIR]
-  ingest     record what is new in the omp (Oh My Pi) chat of session file FILE and
-             its sub-agents, with the events of callmeter's omp extension, JSON
-             lines, on stdin; --all reads every chat of every omp home; running it
-             again goes on where it stopped and stores nothing twice
-  install    write the extension that records omp chats as they run into the omp home
-  uninstall  remove it
-  --home     the omp home, a folder with sessions/ in it (default for ingest FILE:
-             the one the file lies in; otherwise every omp home of this user)`
+const (
+	ingestUsage = `usage: callmeter omp ingest [--home DIR] [FILE | --all]
+  Record new entries in an omp session FILE and its sub-agents; without FILE, read
+  extension events alone. Unless --all is set, piped stdin supplies JSON lines of events.
+  --all       read every chat; a repeat resumes where it stopped
+  --home DIR  limit to one omp home (default: FILE's home, or all homes for --all)`
+	installUsage = `usage: callmeter omp install [--home DIR]
+  Install live recording into one omp home or, by default, every detected omp home.`
+	uninstallUsage = `usage: callmeter omp uninstall [--home DIR]
+  Remove the callmeter extension from one omp home or, by default, every detected omp home.`
+	// Usage is the command's usage text.
+	Usage = ingestUsage + "\n" + installUsage + "\n" + uninstallUsage
+)
+
+// VerbUsage returns the named omp command's help, or "" for an unknown command.
+func VerbUsage(verb string) string {
+	switch verb {
+	case "ingest":
+		return ingestUsage
+	case "install":
+		return installUsage
+	case "uninstall":
+		return uninstallUsage
+	}
+	return ""
+}
 
 // CLI is `callmeter omp`; args starts with "omp". It returns 0 done, 1 a
 // failure, 2 usage.

@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -319,15 +320,26 @@ var inapplicable = map[string][]string{
 	"meter": {"project", "agent-type", "session"}, "weekly-limit": {"project", "agent-type", "session"},
 }
 
+// Applicable reports whether a topic can use a common report option.
+func Applicable(topic, flag string) bool {
+	switch flag {
+	case "view":
+		return topic == "cost"
+	case "op":
+		return topic == "recording"
+	}
+	return !slices.Contains(inapplicable[topic], flag)
+}
+
 // InapplicableNotes names every flag set on the command line that topic
 // cannot apply, one `--{flag} does not apply to {topic}` each, so an unnarrowed
 // table is never read as a narrowed one.
 func InapplicableNotes(topic string, f Filter) []string {
 	var notes []string
-	if topic != "cost" && f.CostView != "" {
+	if f.CostView != "" && !Applicable(topic, "view") {
 		notes = append(notes, fmt.Sprintf("--view does not apply to %s", topic))
 	}
-	if topic != "recording" && f.Op != "" {
+	if f.Op != "" && !Applicable(topic, "op") {
 		notes = append(notes, fmt.Sprintf("--op does not apply to %s", topic))
 	}
 	for _, flag := range inapplicable[topic] {

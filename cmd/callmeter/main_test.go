@@ -292,6 +292,40 @@ func TestHelpPrintsUsageOnStdout(t *testing.T) {
 	}
 }
 
+func TestHelpDoesNotRunOrCountCommands(t *testing.T) {
+	for _, invocation := range []string{
+		"hook", "meter", "import-readings", "install-ping", "report", "report cost", "report weekly-limit",
+		"trace", "classify", "redact", "reconcile", "selfcheck", "backfill", "omp", "omp ingest",
+		"omp install", "omp uninstall", "doctor", "version",
+	} {
+		for _, line := range []string{invocation + " --help", invocation + " -h", "help " + invocation} {
+			var out, errs bytes.Buffer
+			input := strings.NewReader("unread")
+			code := run(strings.Fields(line), input, &out, &errs, func(key string) string {
+				t.Fatalf("%s looked up %s before answering help", line, key)
+				return ""
+			})
+			if code != 0 || errs.Len() != 0 || !strings.HasPrefix(out.String(), "usage: callmeter "+invocation) || input.Len() != len("unread") {
+				t.Errorf("%s = %d, stdout %q, stderr %q, unread bytes %d", line, code, out.String(), errs.String(), input.Len())
+			}
+		}
+	}
+}
+
+func TestReportHelpFollowsTopicNotFlagValue(t *testing.T) {
+	c := newCLI(t)
+	code, out, errs := c.run("", "report", "--session", "--help", "cost", "-h")
+	if code != 0 || errs != "" || !strings.HasPrefix(out, "usage: callmeter report cost ") || !strings.Contains(out, "--view") || strings.Contains(out, "--op") {
+		t.Errorf("cost help = %d, stdout %q, stderr %q", code, out, errs)
+	}
+	for _, args := range [][]string{{"report", "cost", "--", "--help"}, {"help", "report", "weekly"}, {"omp", "unknown", "--help"}, {"weekly"}, {"install-ping", "--bad"}} {
+		code, out, errs := c.run("", args...)
+		if code != 2 || out != "" || !strings.Contains(errs, "usage: callmeter") {
+			t.Errorf("%q = %d, stdout %q, stderr %q", args, code, out, errs)
+		}
+	}
+}
+
 func TestInstallPingExitsZeroAndPrintsNothingUnderTest(t *testing.T) {
 	c := newCLI(t)
 	code, stdout, stderr := c.run("", "install-ping")

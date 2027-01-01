@@ -113,6 +113,14 @@ test("limits are a login's, with every window's header and nothing else", async 
 	});
 });
 
+test("report help does not read the open chat to start an ingest", async () => {
+	const { commands, ctx, shown } = await load();
+	const noChat = { ...ctx, sessionManager: { getSessionFile: () => { throw new Error("unexpected chat read"); } } };
+	await commands.callmeter("cost --help", noChat);
+	await commands["weekly-limit"]("-h", noChat);
+	expect(shown.map(line => line.split("args=")[1])).toEqual(["report cost --help", "report weekly-limit -h"]);
+});
+
 test("a report reads the store the ingests write", async () => {
 	const before = process.env.CALLMETER_HOME;
 	delete process.env.CALLMETER_HOME;
