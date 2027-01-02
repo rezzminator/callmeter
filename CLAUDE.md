@@ -76,7 +76,6 @@ Every hook of every live session on the host runs the binary cache: a bad binary
 
 ## Git
 
-- Git writes go through the `gitter` agent.
 - Work lands on `develop`; `develop` is protected by the ruleset `develop keeps its history`: never force-push or delete it.
 - `main` is protected by `main is release-only`: it moves only by merging the `develop` -> `main` pull request with a merge commit, after `ci` passes; never a direct push, never an admin override.
 - Every pull request merged into `main` publishes: its version moves past main's, and a pre-release version (`-dev.N`) is bumped to the real release version in that pull request.
